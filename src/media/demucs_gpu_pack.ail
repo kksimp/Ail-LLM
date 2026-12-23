@@ -1,0 +1,468 @@
+# The splitter's products and attention on Metal without threadgroup memory (`ail-llm demucs --gpu`): products over the packed weights of
+# packed_gpu.ail joined with what follows them (GELU, a gated unit, the scaled sum onto the residual, or keys and values written in the
+# fragments the attention reads), and an attention of one SIMD group a threadgroup that reads each fragment straight from the
+# device. The attention's form is the voice converter's, here with queries and keys of different
+# lengths. `tools/media/demucs_pack_sim.sh` runs the kernels as C++ against a double-precision reference.
+#
+# Defines in front of the source: DP_KT the type of packed keys and values (half or float), DP_HT of the hidden numbers of the
+# feed-forward step (their product's output with DP_OUT 2, its input with DP_IN 1), DP_OUT what a product writes (0 rows of
+# f32, 1 packed keys or values, 2 rows of DP_HT), DP_TR and DP_NB the attention's fragments of 8 queries a threadgroup and of 8
+# positions a block.
+use std.gpu
+
+pub struct DmpKernels
+    pack PkKernels
+    ## Rows of f32 to rows of f32, to packed keys and values, to the hidden numbers, and from those.
+    mm gpu.Pipeline
+    kv gpu.Pipeline
+    hid gpu.Pipeline
+    back gpu.Pipeline
+    attn gpu.Pipeline
+    ## Convolutions (`DmgB.prod` makes their jobs).
+    pub cv gpu.Pipeline
+    tr int
+    ## Whether packed keys and values, and the hidden numbers, are halves.
+    pub kv_half bool
+    pub hid_half bool
+    ## Tokens of a window of the feed-forward step; 0 takes all at once.
+    pub win int
+
+## What `knob` (`AIL_DEMUCS_GPU`) asks for: `kv16` keys and values in half precision, `hid16` hidden numbers in half
+## precision, `trN` and `nbN` the attention's fragments, `winN` the tokens of a window of the feed-forward step.
+pub fn dmp_open(dev gpu.Device, knob List[str]) DmpKernels ! gpu.GpuError
+    tr := dmp_num(knob, "tr", 2).max(1).min(4)
+    nb := if dmp_num(knob, "nb", 4) == 2 then 2 else 4
+    kv_half := knob.contains("kv16")
+    hid_half := knob.contains("hid16")
+    ty := |h bool| if h then "half" else "float"
+    d := "#define DP_KT {ty(kv_half)}\n#define DP_HT {ty(hid_half)}\n#define DP_TR {tr}\n#define DP_NB {nb}\n"
+    a := dev.library("{d}#define DP_OUT 0\n#define DP_IN 0\n{DMP_MSL}")?
+    k := dev.library("{d}#define DP_OUT 1\n#define DP_IN 0\n{DMP_MSL}")?
+    mm := a.pipeline(dev, "dmp_mm")?
+    mut hid := mm
+    mut back := mm
+    if hid_half
+        h := dev.library("{d}#define DP_OUT 2\n#define DP_IN 0\n{DMP_MSL}")?
+        b := dev.library("{d}#define DP_OUT 0\n#define DP_IN 1\n{DMP_MSL}")?
+        hid = h.pipeline(dev, "dmp_mm")?
+        back = b.pipeline(dev, "dmp_mm")?
+    DmpKernels(
+        pack: pk_open(dev)?,
+        mm: mm,
+        kv: k.pipeline(dev, "dmp_mm")?,
+        hid: hid,
+        back: back,
+        attn: a.pipeline(dev, "dmp_attn")?,
+        cv: a.pipeline(dev, "dmp_cv")?,
+        tr: tr,
+        kv_half: kv_half,
+        hid_half: hid_half,
+        win: dmp_num(knob, "win", 0) / 32 * 32,
+    )
+
+## The number after `name` in a word of `knob`, else `other`.
+fn dmp_num(knob List[str], name str, other int) int
+    for w in knob
+        if w.starts_with(name)
+            n := w.chars()[name.len()..].join("").to_int() else continue
+            return n
+    other
+
+@test fn dmp_num_reads_a_knob()
+    k := "pack tr3 win256 trx".split(" ")
+    assert_eq(dmp_num(k, "tr", 2), 3)
+    assert_eq(dmp_num(k, "win", 0), 256)
+    assert_eq(dmp_num(k, "nb", 4), 4)
+
+## Positions `n` keys or values take in their packed form.
+pub fn dmp_kv_len(n int) int
+    (n + 31) / 32 * 32
+
+## What a product writes: rows of f32, rows of f32 times `sc` added to what is there, packed keys, packed values, or the hidden
+## numbers of a feed-forward step.
+pub enum DmpOut
+    Rows
+    Onto
+    Keys
+    Values
+    Hidden
+
+## `n` rows of `x` (from byte `xoff`; `from_hid`: hidden numbers) times the packed `rows` x `cols` matrix `w`, plus `b` when
+## `hasb`, through GELU when `gelu`, into `out` from byte `ooff` as `to` says. Keys and values are heads of 64 numbers.
+pub fn DmpKernels.job(
+    self,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    xoff int,
+    from_hid bool,
+    b gpu.Buffer,
+    hasb bool,
+    sc gpu.Buffer,
+    out gpu.Buffer,
+    ooff int,
+    to DmpOut,
+    gelu bool,
+    rows int,
+    cols int,
+    n int,
+) gpu.Job
+    assert(cols % 8 == 0, "a packed product's rows are whole fragments")
+    p, mode := match to
+        Rows => (if from_hid then self.back else self.mm, 0)
+        Onto => (if from_hid then self.back else self.mm, 2)
+        Keys => (self.kv, 4)
+        Values => (self.kv, 0)
+        Hidden => (self.hid, 0)
+    gpu.Job(
+        p: p,
+        bufs: [w, x, b, out, sc],
+        consts: [rows, cols, n, (if hasb then 1 else 0) + mode + (if gelu then 8 else 0)],
+        n: ((n + 31) / 32) * ((rows + 31) / 32) * 32,
+        tg: 32,
+        offs: [0, xoff, 0, ooff, 0],
+    )
+
+## Attention of `nq` queries `q` (rows of `heads` heads of 64) over `nk` packed keys and values into rows of `out`.
+pub fn DmpKernels.attn_job(
+    self,
+    q gpu.Buffer,
+    k gpu.Buffer,
+    v gpu.Buffer,
+    out gpu.Buffer,
+    nq int,
+    nk int,
+    heads int,
+    scale_bits int,
+) gpu.Job
+    rows := 8 * self.tr
+    gpu.Job(
+        p: self.attn,
+        bufs: [q, k, v, out],
+        consts: [nq, nk, heads, scale_bits],
+        n: heads * ((nq + rows - 1) / rows) * 32,
+        tg: 32,
+    )
+
+DMP_MSL := """
+    #include <metal_stdlib>
+    #include <metal_simdgroup_matrix>
+    using namespace metal;
+    #define DP_UN _Pragma("clang loop unroll(full)")
+    #define DP_EL(m) reinterpret_cast<thread float2 &>((m).thread_elements())
+    #if DP_IN
+    #define DP_X DP_HT
+    #else
+    #define DP_X float
+    #endif
+    #if DP_OUT == 1
+    #define DP_O DP_KT
+    #elif DP_OUT == 2
+    #define DP_O DP_HT
+    #else
+    #define DP_O float
+    #endif
+
+    static inline float dmp_erf(float x) \{
+        float z = fabs(x);
+        float t = 1.0f / (1.0f + 0.5f * z);
+        float r = t * exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f
+            + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
+        return x >= 0.0f ? 1.0f - r : r - 1.0f;
+    }
+    static inline float dmp_gelu(float v) \{ return 0.5f * v * (1.0f + dmp_erf(v * 0.70710678118654752f)); }
+
+    // Row r of token t, the sum over k of w[r][k] * x[t][k], 32 tokens by 32 rows a threadgroup of one SIMD group. A lane holds
+    // numbers (fm, fn) and (fm, fn + 1) of each 8 x 8 fragment. Flags: 1 adds bias[r], 8 GELU after it, 2 adds sc[r] times the
+    // result to what is there; with DP_OUT 1, 4 writes keys, else values.
+    kernel void dmp_mm(device const half *w [[buffer(0)]], device const DP_X *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device DP_O *out [[buffer(3)]], device const float *sc [[buffer(4)]], constant int &rows [[buffer(5)]],
+        constant int &cols [[buffer(6)]], constant int &ntok [[buffer(7)]], constant int &flags [[buffer(8)]],
+        uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
+        int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
+        int nrt = (rows + 31) / 32;
+        int r0 = int(tg) % nrt * 32;
+        int t0 = int(tg) / nrt * 32;
+        simdgroup_float8x8 acc[4][4];
+        DP_UN
+        for (int i = 0; i < 4; i++) \{
+            DP_UN
+            for (int j = 0; j < 4; j++) DP_EL(acc[i][j]) = float2(0.0f);
+        }
+        device const half *wp = w + long(r0 / 32) * long(cols / 8) * 256L + long(lane) * 2L;
+        device const DP_X *xp = x + long(t0 + fm) * long(cols) + long(fn);
+        int left = ntok - (t0 + fm);
+        for (int k = 0; k < cols; k += 8) \{
+            simdgroup_float8x8 a[4];
+            simdgroup_float8x8 b[4];
+            DP_UN
+            for (int i = 0; i < 4; i++) \{
+                float2 v = float2(0.0f);
+                if (8 * i < left) \{
+                    device const DP_X *p = xp + long(i) * long(8 * cols) + long(k);
+                    v = float2(float(p[0]), float(p[1]));
+                }
+                DP_EL(a[i]) = v;
+            }
+            DP_UN
+            for (int j = 0; j < 4; j++) \{
+                device const half *p = wp + (k / 8 * 4 + j) * 64;
+                DP_EL(b[j]) = float2(float(p[0]), float(p[1]));
+            }
+            DP_UN
+            for (int i = 0; i < 4; i++) \{
+                DP_UN
+                for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+        DP_UN
+        for (int i = 0; i < 4; i++) \{
+            int t = t0 + 8 * i + fm;
+    #if DP_OUT != 1
+            if (t >= ntok) continue;
+    #endif
+            DP_UN
+            for (int j = 0; j < 4; j++) \{
+                int r = r0 + 8 * j + fn;
+                float2 s = DP_EL(acc[i][j]);
+    #if DP_OUT == 1
+                // Fragment r / 8 % 8 of positions t / 8 of head r / 64, a lane's numbers side by side; the keys' transposed. Past
+                // the last token, zeros. `rows` is a multiple of 64.
+                if (t >= ntok) s = float2(0.0f);
+                else if ((flags & 1) != 0) s = float2(s.x + bias[r], s.y + bias[r + 1]);
+                long f = ((long(r / 64) * long((ntok + 31) / 32 * 4) + long(t / 8)) * 8L + long(r % 64 / 8)) * 64L;
+                if ((flags & 4) != 0) \{
+                    int c = ((t & 4) * 2 + (t & 3) / 2) * 2 + t % 2;
+                    int m = r % 8;
+                    out[f + long(((m & 4) * 4 + (m & 3) * 2) * 2 + c)] = DP_O(s.x);
+                    m += 1;
+                    out[f + long(((m & 4) * 4 + (m & 3) * 2) * 2 + c)] = DP_O(s.y);
+                } else \{
+                    out[f + long(lane) * 2L] = DP_O(s.x);
+                    out[f + long(lane) * 2L + 1L] = DP_O(s.y);
+                }
+    #else
+                device DP_O *o = out + (long(t) * long(rows) + long(r));
+                DP_UN
+                for (int e = 0; e < 2; e++) \{
+                    if (r + e >= rows) continue;
+                    float v = e == 0 ? s.x : s.y;
+                    if ((flags & 1) != 0) v = v + bias[r + e];
+                    if ((flags & 8) != 0) v = dmp_gelu(v);
+                    if ((flags & 2) != 0) v = float(o[e]) + sc[r + e] * v;
+                    o[e] = DP_O(v);
+                }
+    #endif
+            }
+        }
+    }
+
+    // `dmg_conv`'s product over taps (demucs_gpu.ail) with packed weights: 32 keys by 32 rows a threadgroup, a tap's channels
+    // (a multiple of 8) after another straight from the channels-last input, zeros outside it. A result goes to its phase's
+    // position. Flags: 1 the bias, 4 GELU, 8 the phase moves the row, not the column; 64 a gated unit: of a strip's rows the
+    // first 16 times the sigmoid of the last 16, to 16 columns.
+    kernel void dmp_cv(device const half *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &rows [[buffer(5)]], constant int &cin [[buffer(6)]],
+        constant int &kh [[buffer(7)]], constant int &kw [[buffer(8)]], constant int &wo [[buffer(9)]], constant int &hin [[buffer(10)]],
+        constant int &win [[buffer(11)]], constant int &sh [[buffer(12)]], constant int &sw [[buffer(13)]], constant int &ph [[buffer(14)]],
+        constant int &pw [[buffer(15)]], constant int &dh [[buffer(16)]], constant int &dw [[buffer(17)]], constant int &pwid [[buffer(18)]],
+        constant int &omy [[buffer(19)]], constant int &oay [[buffer(20)]], constant int &omx [[buffer(21)]], constant int &oax [[buffer(22)]],
+        constant int &oh [[buffer(23)]], constant int &ow [[buffer(24)]], constant int &flags [[buffer(25)]],
+        uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
+        int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
+        int nrt = (rows + 31) / 32;
+        int r0 = int(tg) % nrt * 32;
+        int t0 = int(tg) / nrt * 32;
+        simdgroup_float8x8 acc[4][4];
+        int hq[4];
+        int wq[4];
+        DP_UN
+        for (int i = 0; i < 4; i++) \{
+            DP_UN
+            for (int j = 0; j < 4; j++) DP_EL(acc[i][j]) = float2(0.0f);
+            int t = t0 + 8 * i + fm;
+            hq[i] = t / wo * sh - ph;
+            wq[i] = t % wo * sw - pw;
+        }
+        device const half *wp = w + long(r0 / 32) * long(kh * kw * cin / 8) * 256L + long(lane) * 2L;
+        for (int ti = 0; ti < kh; ti++) \{
+            for (int tj = 0; tj < kw; tj++) \{
+                device const float *xp[4];
+                bool in[4];
+                DP_UN
+                for (int i = 0; i < 4; i++) \{
+                    int hi = hq[i] + ti * dh;
+                    int wi = wq[i] + tj * dw;
+                    in[i] = t0 + 8 * i + fm < n && hi >= 0 && hi < hin && wi >= 0 && wi < win;
+                    xp[i] = x + (in[i] ? (long(hi) * long(win) + long(wi)) * long(cin) + long(fn) : 0L);
+                }
+                for (int k = 0; k < cin; k += 8) \{
+                    simdgroup_float8x8 a[4];
+                    simdgroup_float8x8 b[4];
+                    DP_UN
+                    for (int i = 0; i < 4; i++) \{
+                        float2 v = float2(0.0f);
+                        if (in[i]) v = float2(xp[i][k], xp[i][k + 1]);
+                        DP_EL(a[i]) = v;
+                    }
+                    DP_UN
+                    for (int j = 0; j < 4; j++) DP_EL(b[j]) = float2(float(wp[j * 64]), float(wp[j * 64 + 1]));
+                    wp += 256;
+                    DP_UN
+                    for (int i = 0; i < 4; i++) \{
+                        DP_UN
+                        for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+        DP_UN
+        for (int i = 0; i < 4; i++) \{
+            int t = t0 + 8 * i + fm;
+            if (t >= n) continue;
+            int y0 = t / wo * omy + oay;
+            int x0 = t % wo * omx + oax;
+            DP_UN
+            for (int j = 0; j < 4; j++) \{
+                int r = r0 + 8 * j + fn;
+                float2 s = DP_EL(acc[i][j]);
+                if ((flags & 64) != 0) \{
+                    if (j >= 2) continue;
+                    float2 g = DP_EL(acc[i][j ^ 2]);
+                    if ((flags & 1) != 0) \{
+                        s = float2(s.x + bias[r], s.y + bias[r + 1]);
+                        g = float2(g.x + bias[r + 16], g.y + bias[r + 17]);
+                    }
+                    device float *o = out + (long(y0) * long(ow) + long(x0)) * long(rows / 2) + long(r0 / 2 + 8 * j + fn);
+                    o[0] = s.x / (1.0f + exp(-g.x));
+                    o[1] = s.y / (1.0f + exp(-g.y));
+                    continue;
+                }
+                DP_UN
+                for (int e = 0; e < 2; e++) \{
+                    int h = r + e;
+                    if (h >= rows) continue;
+                    int phase = h / pwid;
+                    int y = y0 + ((flags & 8) != 0 ? phase : 0);
+                    int c = x0 + ((flags & 8) != 0 ? 0 : phase);
+                    if (y < 0 || y >= oh || c < 0 || c >= ow) continue;
+                    float v = e == 0 ? s.x : s.y;
+                    if ((flags & 1) != 0) v = v + bias[h];
+                    if ((flags & 4) != 0) v = dmp_gelu(v);
+                    out[(long(y) * long(ow) + long(c)) * long(pwid) + long(h - phase * pwid)] = v;
+                }
+            }
+        }
+    }
+
+    // Attention of nq queries over nk packed keys and values, heads of 64 numbers. A threadgroup is one SIMD group: 8 * DP_TR
+    // queries of one head walk the keys in blocks of 8 * DP_NB, the softmax going along on each lane's two scores as in
+    // `dmg_fl` (demucs_gpu_simd.ail; the walk is MLX's steel attention, MIT licence).
+    #define DP_NEG (-1.0e30f)
+    kernel void dmp_attn(device const float *q [[buffer(0)]], device const DP_KT *k [[buffer(1)]], device const DP_KT *v [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nq [[buffer(4)]], constant int &nk [[buffer(5)]], constant int &nh [[buffer(6)]],
+        constant int &sb [[buffer(7)]], uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
+        int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
+        int h = int(tg) % nh;
+        int t0 = int(tg) / nh * (8 * DP_TR);
+        long wd = long(nh) * 64L;
+        long base = long(h) * long((nk + 31) / 32 * 4) * 512L + long(lane) * 2L;
+        device const DP_KT *kp = k + base;
+        device const DP_KT *vp = v + base;
+        // the scale with log2(e), for `exp2`
+        float qs = as_type<float>(sb) * 1.4426950408889634f;
+        simdgroup_float8x8 mq[DP_TR][8];
+        simdgroup_float8x8 mo[DP_TR][8];
+        float m[DP_TR];
+        float l[DP_TR];
+        DP_UN
+        for (int i = 0; i < DP_TR; i++) \{
+            int t = t0 + 8 * i + fm;
+            device const float *qr = q + (long(t < nq ? t : 0) * wd + long(h * 64 + fn));
+            DP_UN
+            for (int c = 0; c < 8; c++) \{
+                DP_EL(mq[i][c]) = float2(qr[8 * c] * qs, qr[8 * c + 1] * qs);
+                DP_EL(mo[i][c]) = float2(0.0f);
+            }
+            m[i] = DP_NEG;
+            l[i] = 0.0f;
+        }
+        for (int b = 0; b < nk; b += 8 * DP_NB) \{
+            simdgroup_float8x8 s[DP_TR][DP_NB];
+            DP_UN
+            for (int i = 0; i < DP_TR; i++) \{
+                DP_UN
+                for (int j = 0; j < DP_NB; j++) DP_EL(s[i][j]) = float2(0.0f);
+            }
+            DP_UN
+            for (int j = 0; j < DP_NB; j++) \{
+                DP_UN
+                for (int c = 0; c < 8; c++) \{
+                    device const DP_KT *p = kp + ((b / 8 + j) * 8 + c) * 64;
+                    simdgroup_float8x8 mk;
+                    DP_EL(mk) = float2(float(p[0]), float(p[1]));
+                    DP_UN
+                    for (int i = 0; i < DP_TR; i++) simdgroup_multiply_accumulate(s[i][j], mq[i][c], mk, s[i][j]);
+                }
+            }
+            DP_UN
+            for (int i = 0; i < DP_TR; i++) \{
+                float mx = DP_NEG;
+                DP_UN
+                for (int j = 0; j < DP_NB; j++) \{
+                    int p = b + 8 * j + fn;
+                    float2 sv = DP_EL(s[i][j]);
+                    sv.x = p < nk ? sv.x : DP_NEG;
+                    sv.y = p + 1 < nk ? sv.y : DP_NEG;
+                    DP_EL(s[i][j]) = sv;
+                    mx = max(mx, max(sv.x, sv.y));
+                }
+                mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+                mx = max(mx, simd_shuffle_xor(mx, ushort(8)));
+                float mn = max(m[i], mx);
+                float a = exp2(m[i] - mn);
+                float ps = 0.0f;
+                DP_UN
+                for (int j = 0; j < DP_NB; j++) \{
+                    float2 sv = DP_EL(s[i][j]);
+                    sv.x = sv.x > 0.5f * DP_NEG ? exp2(sv.x - mn) : 0.0f;
+                    sv.y = sv.y > 0.5f * DP_NEG ? exp2(sv.y - mn) : 0.0f;
+                    DP_EL(s[i][j]) = sv;
+                    ps += sv.x + sv.y;
+                }
+                ps += simd_shuffle_xor(ps, ushort(1));
+                ps += simd_shuffle_xor(ps, ushort(8));
+                l[i] = l[i] * a + ps;
+                m[i] = mn;
+                DP_UN
+                for (int c = 0; c < 8; c++) DP_EL(mo[i][c]) = DP_EL(mo[i][c]) * a;
+            }
+            DP_UN
+            for (int j = 0; j < DP_NB; j++) \{
+                DP_UN
+                for (int c = 0; c < 8; c++) \{
+                    device const DP_KT *p = vp + ((b / 8 + j) * 8 + c) * 64;
+                    simdgroup_float8x8 mv;
+                    DP_EL(mv) = float2(float(p[0]), float(p[1]));
+                    DP_UN
+                    for (int i = 0; i < DP_TR; i++) simdgroup_multiply_accumulate(mo[i][c], s[i][j], mv, mo[i][c]);
+                }
+            }
+        }
+        DP_UN
+        for (int i = 0; i < DP_TR; i++) \{
+            int t = t0 + 8 * i + fm;
+            if (t >= nq) continue;
+            float inv = 1.0f / l[i];
+            device float *o = out + (long(t) * wd + long(h * 64 + fn));
+            DP_UN
+            for (int c = 0; c < 8; c++) \{
+                float2 r = DP_EL(mo[i][c]) * inv;
+                o[8 * c] = r.x;
+                o[8 * c + 1] = r.y;
+            }
+        }
+    }
+"""
