@@ -450,6 +450,9 @@ own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards
 (`mtp.*`) and the vision tower are not read; weights may have 2 to 6 or 8 bits (below). Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
+Gemma 2's files (`gemma2`) run with the window of every other layer (4,096 tokens), as in llama.cpp and
+Hugging Face; mlx-lm leaves it out, so past the window its text may differ.
+
 Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without experts, run as
 llama.cpp's `gemma4` does (`src/llm/mlx_gemma4.ail`); their vision and audio parts are not read.
 The table of per-layer embeddings (E2B, E4B) stays in the mapped file, a row read at a time.
