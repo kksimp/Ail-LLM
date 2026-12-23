@@ -570,6 +570,14 @@ mode's products are dequantized rows; `--act 8` has its own (`src/llm/trellis_k.
 for states of another width than 15 bits (`agention.trellis.state_bits`, or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
 and are folded.
 
+PTQ1_S, the ternary type of the experts in the Pack of Pups and Ternberry files, is read too
+(`src/llm/ptq1s.ail`, written from the llama.cpp patch beside the files, Apache 2.0): a PTQ1_0 block of 128
+weights and a step of 2 bits for each four of them, 36 bytes. Its number is 146, the same as TQK7's; the room
+a tensor has in the file tells them apart, and other sizes under that number (the Ingot files') are refused.
+The products are the trellis formats': dequantized rows, and 16-bit weights with `--act 8`. These
+files fold their experts with the signs after the transform (`sign_mode` `explicit-post`). A PTQ1_0
+`per_layer_token_embd` table stays as it is in the file and is read a row at a time.
+
 STQ1_0, the ternary type of AngelSlim's Hy4 files, is read too (`src/llm/stq.ail`; llama.cpp itself
 does not have it): 42 bytes for 256 weights, a slot of 4 bits and a flip of one for each four of them,
 one always 0. The matrices stay mapped, and each product rewrites a few rows at a time as TQ2_0

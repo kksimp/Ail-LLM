@@ -1,0 +1,235 @@
+# PTQ1_S, the ternary type of the experts of Pack of Pups' GGUF files, and
+# PTQ1_0 read where it is. llama.cpp has neither; PTQ1_S is described in the
+# llama.cpp patch beside the files (DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF,
+# Apache 2.0) and this code is written from that description.
+#
+# A PTQ1_0 block is 128 ternary weights in 28 bytes: 16, 8 and 2 bytes whose
+# base-3 digits are the weights (byte `j`'s digit `n` is weight
+# `16 n + j` of the first 80, `8 n + j` of the next 40, `2 n + j` of the last
+# 8), then the scale, a half. PTQ1_S adds 8 bytes, a step of 2 bits for each
+# four weights: these are multiplied by a number that the step and the count
+# of nonzero ones among the four give (`PTQ1S_STEPS`).
+#
+# Products are trellis.ail's: dequantized rows in the exact mode, and with
+# `--act 8` the weights as 16-bit numbers (trellis_k.ail).
+
+FMT_PTQ1_S := 34
+FMT_PTQ1_0 := 35
+
+## The multiplier of step `c` where `u` of the four weights are not 0, at
+## `5 c + u`: `1 + L[c] / sqrt(max(u, 1))` for the four levels `L` of the
+## original weights, as the patch has them in 32 bits.
+PTQ1S_STEPS := [
+    5.212848e-01, 5.212848e-01, 6.6149724e-01, 7.236136e-01, 7.606424e-01,
+    8.9164203e-01, 8.9164203e-01, 9.2337936e-01, 9.374395e-01, 9.4582105e-01,
+    1.310256e+00, 1.310256e+00, 1.2193841e+00, 1.1791264e+00, 1.155128e+00,
+    1.8389428e+00, 1.8389428e+00, 1.5932221e+00, 1.4843639e+00, 1.4194714e+00,
+]
+
+## The `cols` weights at byte `at` of `d`, pushed to `w`.
+fn ptq1_row(mut w List[float], d bytes, fmt int, at int, cols int)
+    bs := trellis_bytes(fmt)
+    for b in 0..cols / 128
+        q := at + b * bs
+        s := d.f16_le(q + 26)
+        mut t := List[int]()
+        for n in 0..5
+            for j in 0..16
+                t.push(tq1_digit(d.u8(q + j), POW3[n]))
+        for n in 0..5
+            for j in 0..8
+                t.push(tq1_digit(d.u8(q + 16 + j), POW3[n]))
+        for n in 0..4
+            for j in 0..2
+                t.push(tq1_digit(d.u8(q + 24 + j), POW3[n]))
+        for g in 0..32
+            mut f := s
+            if fmt == FMT_PTQ1_S
+                mut u := 0
+                for e in 0..4
+                    if t[4 * g + e] != 0
+                        u += 1
+                f = s * PTQ1S_STEPS[5 * ((d.u8(q + 28 + g / 4) >> (2 * (g % 4))) & 3) + u]
+            for e in 0..4
+                w.push(t[4 * g + e].to_float() * f)
+
+## What `ptq1_words` looks up. `lo` and `hi`: the two bytes of 8192 times the
+## multiplier of step `c` and count `u` at `4 c + u - 1`. `step`: a byte's
+## four steps, each times 4 and less 1, as the low bytes of four 64-bit
+## words. `tail`: the four digits of a byte, 16 bits each, in every other
+## place.
+struct Ptq1Tab
+    lo lane.U8x32
+    hi lane.U8x32
+    all lane.U8x32
+    tail List[int]
+
+PTQ1_TAB := ptq1_tab()
+
+fn ptq1_tab() Ptq1Tab
+    m := [(PTQ1S_STEPS[5 * ((i % 16) / 4) + i % 4 + 1] * TRELLIS_SCALE + 0.5).floor().to_int() for i in 0..32]
+    mut tail := List[int]()
+    for b in 0..256
+        for h in 0..2
+            a := tq1_digit(b, POW3[2 * h]) & 65535
+            c := tq1_digit(b, POW3[2 * h + 1]) & 65535
+            tail.push(a | (c << 32))
+    Ptq1Tab(
+        lo: lane.U8x32.from_list([v & 255 for v in m]),
+        hi: lane.U8x32.from_list([v >> 8 for v in m]),
+        all: lane.U8x32.from_list([if i % 16 < 8 then 0 else 8 for i in 0..32]),
+        tail: tail,
+    )
+
+## Digit `n` (`p` is its power of 3) of the 16 bytes `x`, less 1.
+fn ptq1_digits(x lane.I16x16, p lane.I16x16) lane.I16x16
+    v := x.wrapping_mul(p).shl(8).as_u8x32().shr16(8).as_i16x16()
+    v.wrapping_mul(lane.I16x16.splat(3)).as_u8x32().shr16(8).as_i16x16().wrapping_sub(lane.I16x16.splat(1))
+
+## The weights of a row of blocks from byte `at` on, 8192 times each without
+## its block's scale, as `i16` in `w` (2 bytes a weight, and 32 bytes of room
+## after them).
+fn ptq1_words(mut w List[u8], d bytes, fmt int, at int, blocks int, tab Ptq1Tab)
+    bs := trellis_bytes(fmt)
+    lo := tab.lo
+    hi := tab.hi
+    all := tab.all
+    one := lane.I16x16.splat(1)
+    whole := lane.I16x16.splat(8192)
+    low := lane.I16x16.splat(255).as_u8x32()
+    less := lane.U8x32.splat(1)
+    for b in 0..blocks
+        q := at + b * bs
+        o := 256 * b
+        x := lane.U8x32.bcast16(d, q).widen(0)
+        y := lane.I16x16.from_words(d.i64_le(q + 16), 0, 0, 0).as_u8x32().widen(0)
+        mut p := 1
+        for n in 0..5
+            v := lane.I16x16.splat(p)
+            ptq1_digits(x, v).store_u8(mut w, o + 32 * n)
+            p = p * 3
+        # Eight at a time: each store's upper half is written over by the next.
+        p = 1
+        for n in 0..5
+            ptq1_digits(y, lane.I16x16.splat(p)).store_u8(mut w, o + 160 + 16 * n)
+            p = p * 3
+        e := 2 * d.u8(q + 24)
+        f := 2 * d.u8(q + 25)
+        lane.I16x16
+            .from_words(tab.tail[e] | (tab.tail[f] << 16), tab.tail[e + 1] | (tab.tail[f + 1] << 16), 0, 0)
+            .store_u8(mut w, o + 240)
+        if fmt == FMT_PTQ1_0
+            for g in 0..8
+                lane.I16x16.load_u8(w, o + 32 * g).wrapping_mul(whole).store_u8(mut w, o + 32 * g)
+            continue
+        for g in 0..8
+            t := lane.I16x16.load_u8(w, o + 32 * g)
+            # The nonzero ones of each two, then of each four in the upper
+            # half of its 64 bits.
+            u := t.madd_i16(t).as_i16x16()
+            c := u.wrapping_add(u.as_u8x32().shl64(32).as_i16x16()).as_u8x32().shr64(32)
+            s := d.u8(q + 28 + g)
+            k := lane.I16x16.from_words(4 * (s & 3), 4 * ((s >> 2) & 3), 4 * ((s >> 4) & 3), 4 * (s >> 6))
+            # With no nonzero one the index may be anything: the weights are 0.
+            i := c.as_i16x16().wrapping_add(k).wrapping_sub(one).as_u8x32().tbl(all)
+            m := lo.tbl(i).bit_and(low).bit_or(hi.tbl(i).shl16(8))
+            t.wrapping_mul(m.as_i16x16()).store_u8(mut w, o + 32 * g)
+
+## GGUF type 146 has more than one meaning: agentionai's TQK7, 30 bytes for
+## 128 weights, PTQ1_S, 36, and in other forks of prism-ml's llama.cpp
+## formats that are not read here. The room a tensor has (`tensor_room`) tells
+## which one a file's is.
+fn ptq1s_retype(mut ts Map[str, TensorInfo], names List[str], size int)
+    if not names.any(|n| ts[n].dtype == "TQK7")
+        return
+    room := tensor_room(ts, names, size)
+    for n in names
+        mut t := ts[n]
+        if t.dtype != "TQK7"
+            continue
+        nb := t.nbytes / 30 * 36
+        r := room[n]
+        # What pads a tensor is less than a block of each of its rows.
+        if r >= nb and r < nb + t.nbytes / 30 + 4096
+            t.dtype = "PTQ1_S"
+            t.nbytes = nb
+        elif r >= nb
+            t.dtype = "GGUF type 146"
+        ts[n] = t
+
+## The bytes from each tensor's start to the next one's (or to `size`, the
+## end of the data).
+fn tensor_room(ts Map[str, TensorInfo], names List[str], size int) Map[str, int]
+    mut offs := [ts[n].off for n in names]
+    offs.sort()
+    mut next := Map[int, int]()
+    for i in 1..offs.len()
+        next[offs[i - 1]] = offs[i]
+    mut out := Map[str, int]()
+    for n in names
+        out[n] = (next.get(ts[n].off) else size) - ts[n].off
+    out
+
+fn ptq1_test_blocks(fmt int, n int) bytes
+    mut b := List[u8]()
+    for k in 0..n
+        for j in 0..26
+            # ggml's form of five digits: the number over 243, of 256.
+            v := (j * 73 + k * 151 + j * j * 7) % 243
+            b.push(((v * 256 + 242) / 243).to_u8())
+        b.push_f16_le((k + 1).to_float() / 8.0)
+        if fmt == FMT_PTQ1_S
+            for j in 0..8
+                b.push(((j * 57 + k * 91 + 27) & 255).to_u8())
+    bytes.from_list(b)
+
+@test fn ptq1_rows()
+    d := ptq1_test_blocks(FMT_PTQ1_0, 6)
+    q4 := bytes.from_list(ptq1_as_q4_0(d, TensorInfo(dtype: "PTQ1_0", shape: [6, 128], off: 0, nbytes: d.len())))
+    for r in 0..6
+        mut w := List[float]()
+        ptq1_row(mut w, d, FMT_PTQ1_0, 28 * r, 128)
+        assert_eq(w, dequant_row(q4, test_glin(0, 6, 128, FMT_Q4_0, 0, 0), f16_table(), r))
+    # With steps: the same signs, and each four's size by its step and count.
+    s := ptq1_test_blocks(FMT_PTQ1_S, 6)
+    for r in 0..6
+        mut w := List[float]()
+        mut p := List[float]()
+        ptq1_row(mut w, d, FMT_PTQ1_0, 28 * r, 128)
+        ptq1_row(mut p, s, FMT_PTQ1_S, 36 * r, 128)
+        for g in 0..32
+            mut u := 0
+            for e in 0..4
+                if w[4 * g + e] != 0.0
+                    u += 1
+            c := (s.u8(36 * r + 28 + g / 4) >> (2 * (g % 4))) & 3
+            for e in 0..4
+                assert_eq(p[4 * g + e], w[4 * g + e] * PTQ1S_STEPS[5 * c + u])
+
+@test fn ptq1_products_match_the_rows()
+    for fmt in [FMT_PTQ1_S, FMT_PTQ1_0]
+        d := ptq1_test_blocks(fmt, 6)
+        for act8 in [false, true]
+            mut m := test_glin(0, 3, 256, fmt, 0, 0)
+            m.act8 = act8
+            m.bias = [0.5, -0.25, 0.0]
+            xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..256] for n in 0..5]
+            ys := dq_matvecs(d, m, xs)
+            for n in 0..5
+                assert_eq(dq_matvec(d, m, xs[n]), ys[n])
+                x := if act8 then llama_input(xs[n], FMT_Q8_0) else xs[n]
+                for r in 0..3
+                    w := dq_row(d, m, r)
+                    mut size := 0.0
+                    for j in 0..256
+                        size += (w[j] * x[j]).abs()
+                    assert((ys[n][r] - x.dot(w) - m.bias[r]).abs() <= 2e-4 * size)
+
+@test fn type_146_by_its_room()
+    mut ts := Map[str, TensorInfo]()
+    ts["a"] = TensorInfo(dtype: "TQK7", shape: [64, 128], off: 0, nbytes: 1920)
+    ts["b"] = TensorInfo(dtype: "TQK7", shape: [64, 128], off: 1920, nbytes: 1920)
+    ts["c"] = TensorInfo(dtype: "TQK7", shape: [1024, 128], off: 1920 + 2304, nbytes: 30720)
+    ptq1s_retype(mut ts, ["a", "b", "c"], 1920 + 2304 + 51200)
+    assert_eq([ts[n].dtype for n in ["a", "b", "c"]], ["TQK7", "PTQ1_S", "GGUF type 146"])
+    assert_eq(ts["b"].nbytes, 2304)
