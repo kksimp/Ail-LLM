@@ -2838,6 +2838,7 @@ Its five networks are read from one single-precision safetensors file that
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0] [--gpu]
 ./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]   # the engine's worker (vc_run.py's jobs file)
 ./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
+./run.sh seedvc train seedvc.safetensors job.json [--gpu]   # fine-tuning on one voice (vc_train.py's job file)
 ```
 
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
@@ -2924,6 +2925,26 @@ A whole step of a 6 s clip takes 4.5 s there (10.5 s before 2026-12-22): 1.7 s f
 the content encoder, which always runs a whole 30 s window, and 1.3 s for the trainer. The training loads no vocoder,
 packs the diffusion transformer once, lets the pitch tracker go after the clips are read and keeps the content
 encoder's packed weights between steps: a run peaks at 3.9 GB (4.7 GB before). `SV_PROF=1` prints each step's parts.
+
+With the real weights and 12 clips of 5 to 29 s (one LibriSpeech speaker, 10.9 s on average; 2026-12-23, the same 4
+cores) a step takes 7.8 s on average: 2.9 s for the other voice's sound, 1.6 s for its content, 1.5 s forward, 1.5 s
+backward. `tools/media/seedvc_step_ref.py` times the reference's step in PyTorch on the same clips with the real
+weights, all but the tone-color converter: 4.0 s (the speech encoder twice, 0.9 s each, since the reference reads the
+clip's own content, pitch and speaker style again every step; pitch 0.4 s; forward 0.9 s; backward 0.6 s; the update
+0.1 s). A product alone is close: `mm32_conv` over 1,600 tokens of 768 by 2,048 rows runs at 205-230 GMAC/s on the
+four cores, PyTorch's at 240-270.
+
+`ail-llm seedvc train WEIGHTS JOB.json --gpu` (or `"gpu": true` in the job) runs two parts on the system's GPU, as the
+reference trains on it: the speech encoder (`seedvc_content_gpu.ail`, up once for the run: the clips' own content
+and every step's other voice) and the estimator's frozen layers (`SvGpu.low`: the layers below the trainable ones
+in one pass, their last state and the skips the trainable layers take read back). The tone-color converter, the
+trainable layers, their gradients and the update stay on the CPU. A device that cannot run them, or a pass that fails
+(`SV_GPU_FAIL=content`, `SV_GPU_FAIL=dit` to try it), goes back to the CPU with a line on stderr; the last line says
+`"gpu": true` when either part ran there. The device's sums are f32 in its own order, over half-precision weights where
+its products read those, so the losses are not the CPU run's bits. On Mesa's lavapipe (single precision, real
+weights, one 5 s clip, 11 steps) the smoothed loss is 0.43428455 against the CPU's 0.43428460, and no trained weight
+ends more than 1.5e-5 from the CPU run's (the largest move in 11 steps is 1.1e-4). `SV_GPU_CHECK=1` prints how far
+each window's content is from the CPU's (114-116 dB there). Not timed on a real GPU yet.
 `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
 shapes for testing where the real ones are not at hand.
 
