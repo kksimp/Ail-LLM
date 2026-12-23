@@ -838,7 +838,7 @@ fn moe_tokens_in(
     # In the 8-bit mode each token's input is packed once for every expert's
     # gate and up (`pk`), not once a pick.
     pk := if packed_ok(mo, h2.len()) then [
-        tok_pack(he[j], expert_gate(mo, 0)) par
+        tok_pack(he[j], pack_form(expert_gate(mo, 0))) par
         for j in 0..nt
     ] else []
     ys := [
@@ -946,11 +946,12 @@ fn tok_pack(x List[float], q QLin) TokPack
 
 ## Whether `moe_tokens` packs each token once (`expert_task_pk`): the 8-bit
 ## mode packing one plane (`gpack_rows`), the experts' inputs not weighted,
-## gate, up and down GGUF block matrices without biases that pack alike.
+## gate, up and down GGUF block matrices or I-quants (`iq_lanes_ok`) without
+## biases that pack alike.
 fn packed_ok(mo Moe, nt int) bool
-    g := expert_gate(mo, 0)
-    u := expert_up(mo, 0)
-    dn := expert_down(mo, 0)
+    g := pack_form(expert_gate(mo, 0))
+    u := pack_form(expert_up(mo, 0))
+    dn := pack_form(expert_down(mo, 0))
     nt > 1
         and not mo.weight_before
         and gpack_rows(g)
@@ -964,6 +965,20 @@ fn packed_ok(mo Moe, nt int) bool
         and dn.bias.len() == 0
         and steps_max(g.act8) <= 16
 
+## Whether several tokens of `q` go in lanes on AIL's I-quant kernels: the
+## 8-bit mode's one plane, the input as it is.
+fn iq_lanes_ok(q QLin) bool
+    iq_kernel(q) and q.act8 and not q.llr and not q.accel
+
+## `q` as its inputs are packed: an I-quant's as Q8_0's (`iqk_as_q8`).
+fn pack_form(q QLin) QLin
+    if iq_lanes_ok(q) then iqk_as_q8(q) else q
+
+## All of `q`'s rows against the tokens of the one-plane block `gb` on this
+## thread, a row's tokens side by side, no bias.
+fn lanes_rows(d bytes, q QLin, bf List[float], gb GBlock) List[float]
+    if iq_lanes_ok(q) then iqk_call(d, q, gb.runs[0], gb.sx[0], 0, q.rows) else gstack_k(d, [q], bf, 0, q.rows, [gb])
+
 ## `expert_task` for the tokens `tj` from their packed inputs `pk`: the same
 ## numbers. The block of gate and up is the tokens' bytes side by side in the
 ## lanes (`block_i8`, type.bytes.24) with their scales and corrections at
@@ -976,7 +991,7 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     u := expert_up(mo, e)
     dn := expert_down(mo, e)
     nt := tj.len()
-    groups := g.cols / agroup(g)
+    groups := g.cols / agroup(pack_form(g))
     mut buf := List[u8]()
     buf.reserve(nt * g.cols)
     for j in tj
@@ -993,14 +1008,14 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     # Gate's and up's outputs each a list of its own (one `gstack_k` call a
     # matrix, the same rows' numbers): no slices of a joined list.
     n := dn.cols * nt
-    acts := moe_act(mo, gstack_k(m.d, [g], m.bf, 0, rows, [gb]), gstack_k(m.d, [u], m.bf, 0, rows, [gb]))
+    acts := moe_act(mo, lanes_rows(m.d, g, m.bf, gb), lanes_rows(m.d, u, m.bf, gb))
     mut flat := List[float]()
     flat.reserve(n)
     for t in 0..nt
         flat_col(mut flat, acts, t, nt, dn.cols)
     exp_turn(mo, mut flat)
-    db := gkblock_flat_one(flat, nt, dn)
-    od := gstack_k(m.d, [dn], m.bf, 0, dn.rows, [db])
+    db := gkblock_flat_one(flat, nt, pack_form(dn))
+    od := lanes_rows(m.d, dn, m.bf, db)
     [od_col(od, t, nt, dn.rows) for t in 0..nt]
 
 ## The numbers of the tokens `tj` from their packs `pk` at `at..at + groups`,
@@ -1076,6 +1091,15 @@ fn seq_products(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) Li
             outs.push(mo)
             at += q.rows
         return outs
+    if nt > 1 and nt <= 16 and ms.any(|q| iq_lanes_ok(q))
+        if ms.len() > 1
+            return [seq_products(d, [q], bf, xs)[0] for q in ms]
+        q := ms[0]
+        all := lanes_rows(d, q, bf, gkblock_seq(xs, pack_form(q)))
+        return [[
+            [all[r * nt + t] + (if q.bias.len() > 0 then q.bias[r] else 0.0) for r in 0..q.rows]
+            for t in 0..nt
+        ]]
     mut outs := [List[List[float]]() for _i in 0..ms.len()]
     # F16, BF16 and F32 matrices in the 8-bit mode: `dq_matvec`'s single-precision
     # product (`half32_matvecs`), for all the tokens at once (a token's numbers
@@ -1170,7 +1194,11 @@ MOE_PASS := 128
 ## of 5) 4% slower in 256. 2026-12-18 (same box): Granite MoE Q4_K_M, 684
 ## tokens, 420 tok/s in 128, 446 in 256, 458 in 512; 2,154 tokens 390, 408,
 ## 412; OLMoE level (226, 228) from 256 to 1024: so `MOE_FILL` 128, the
-## experts' 16-token chunks full and fewer passes' tails.
+## experts' 16-token chunks full and fewer passes' tails. At most
+## `MOE_PASS_MAX`: a pass's lists take memory, and 512 tokens against 256
+## (2026-12-23, 506-token prompt, 4 threads, same box, Granite MoE) peaked at
+## 1,027 and 958 MiB in Q4_K_M, 857 and 774 in IQ3_XS, 944 and 867 in IQ4_XS,
+## 617 and 517 in IQ2_XXS, the prompt no slower beyond the noise.
 fn moe_pass(m Model) int
     if not m.act8
         return MOE_PASS
@@ -1183,7 +1211,7 @@ fn moe_pass(m Model) int
 
 MOE_FILL := 128
 
-MOE_PASS_MAX := 512
+MOE_PASS_MAX := 256
 
 ## A prompt of Qwen3 0.6B Q4_K_M (425 tokens, 4 cloud x86 cores) took 97 tok/s
 ## in passes of 16 and 113 in passes of 128 with `--act 8`, 43 and 53 exact;
@@ -1520,3 +1548,30 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
         ch_group: if v := g.meta.get("{arch}.experts_per_group") then v.i else 1,
         ch_scale: meta_float(g, "{arch}.expert_group_scale", 1.0),
     )
+
+@test fn i_quant_experts_give_a_token_its_numbers_in_any_company()
+    # One row of each I-quant format in the 8-bit mode: 1 to 16 tokens in lanes, as `seq_products` packs them and as
+    # `expert_task_pk` lays packed tokens, against each token alone.
+    for blk in IQ_TEST_BLOCKS
+        d := bytes.from_hex(blk.1) else b""
+        mut m := test_glin(0, 1, 256, blk.0, 1, 0)
+        m.group = GBLOCK
+        assert(iq_lanes_ok(m))
+        for nt in [2, 3, 5, 9, 16]
+            xs := [[((j * 37 + 11 * k) % 101 - 50).to_float() / 7.0 for j in 0..256] for k in 0..nt]
+            want := [iqk_matvec(d, m, x) for x in xs]
+            assert_eq(seq_products(d, [m], [], xs)[0], want)
+            assert_eq(seq_products(d, [m, m], [], xs), [want, want])
+            ps := [tok_pack(x, pack_form(m)) for x in xs]
+            mut buf := List[u8]()
+            for p in ps
+                buf.push_bytes(p.b)
+            gb := GBlock(
+                runs: [bytes.from_list(buf).block_i8(256)],
+                n: [nt],
+                sx: [pk_numbers(ps, [k for k in 0..nt], 0, 1)],
+                cx: [pk_numbers(ps, [k for k in 0..nt], 1, 1)],
+                planes: 1,
+                nt: nt,
+            )
+            assert_eq(lanes_rows(d, m, [], gb), want.flatten())
