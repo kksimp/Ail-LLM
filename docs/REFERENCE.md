@@ -373,6 +373,9 @@ other engine ran in the same session.
 | words of a 10.4 s clip | 3.89, 2.78 s | 3dfe958a | mlx-whisper 0.4.3: 8.24, 8.31 s | same session |
 | words of a 90 s song | 26.5, 26.8 s | a7d24c74 | mlx-whisper 29.2, 26.5 s | same session |
 | the same, no fallback | 13.9 s | a7d24c74, one run | mlx-whisper 18.2 s | same session |
+| words of the song, decoder on the GPU too (#580), no previous text | 14.49, 14.15, 14.51 s (without loading 14.09, 13.94, 14.17); footprint 620 to 624 MB | cfc6d752 | mlx-whisper 0.4.3, mlx 0.32.4: 28.12, 28.58, 28.48 s (transcribing 23.51, 24.09, 23.85); 3,148 to 3,211 MB | same session, alternating |
+| the same, decoder on the CPU | 21.72, 21.71, 22.16 s; 832 to 856 MB | cfc6d752, `AIL_LLM_WHISPER_GPU_DEC=0` | as above | same session |
+| the song at temperature 0 | 10.51 s | cfc6d752, one run | not timed | - |
 | align 180 s of speech, 427 words | 2.88 s | 76aa2c80, median of 3 | PyTorch 2.10, CPU: 4.91 s | same session |
 | the same | 3.09 s | a69483f4, one run | as above | as above |
 | align 139 s of singing, 265 words | 2.20 s | 76aa2c80, median of 3 | PyTorch 4.10 s | same session |
@@ -416,6 +419,18 @@ each loading. Its first transcription then took 4.48 and 4.99 s; in a
 process that had already transcribed, with its fallback on, 2.30 and 2.33 s (speech) and 2.81 s twice (song, encoder
 1.04 s). ail-llm's words and word times on the GPU are its CPU path's. Against openai-whisper the words of the speech are
 the same, and 113 of the song's 116.
+
+With the decoder on the GPU and the faster attention (#580, timed at 793e9074, same day, PC idle, one run each):
+
+| clip | engine | whole command | loading | transcribing | encoder | decoder |
+|---|---|---|---|---|---|---|
+| 60 s of speech | ail-llm CUDA | 4.87 | 0.86 | 3.73 | 2.65 | 0.88 |
+| 60 s of speech | ail-llm Vulkan | 5.19 | 1.06 | 3.77 | 2.67 | 0.91 |
+| 90 s song | ail-llm CUDA | 5.96 | 0.88 | 4.77 | 3.54 | 1.01 |
+| 90 s song | ail-llm Vulkan | 6.22 | 1.03 | 4.81 | 3.55 | 1.04 |
+
+openai-whisper in that session: loading 8.03 and 8.15 s, transcribing 5.33 and 5.86 s; in a process that had already
+transcribed, 2.34 and 2.85 s. All of ail-llm's words and word times are its CPU path's.
 
 ## Cloud box (4-core x86, noisy by about 10%)
 

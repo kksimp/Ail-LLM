@@ -1,14 +1,17 @@
 # The speech recognizer's audio encoder on the GPU (`whisper --gpu`): the two convolutions, every block and the final
-# norm of a window, with the activations on the device from the mel frames to the encoder's output. The decoder stays on
-# the CPU. The layer norms are std.gpu.dit's `ln_mod` with the weight less one as the scale. Two forms of the products:
+# norm of a window, with the activations on the device from the mel frames to the encoder's output, then the decoder's
+# (whisper_gpu_dec.ail). AIL_LLM_WHISPER_GPU_ENC=0 leaves the encoder on the CPU. The layer norms are std.gpu.dit's `ln_mod` with the weight less one as the scale. Two forms of the products:
 # - half precision (the default where `dev.msl_simd()`): std.gpu.dense's and `conv.open2`'s products read the file's
 #   half-precision weights where they lie, one buffer over the encoder's part of the file (on Metal its own pages, no
 #   copy). The GELU is in the product, and a block's two residuals are added by the products that end them.
+#   AIL_LLM_WHISPER_GPU_W=half also rounds a product's activations to half precision (`dense.Kind.half`; sums stay f32).
 # - single precision (elsewhere, or AIL_LLM_WHISPER_GPU_W=f32): std.gpu.conv's windowed product with `step` = the row, over
 #   weights widened at load, twice the encoder's size in the file. `WHG_MSL` holds its two extra steps, the widening and
 #   the exact GELU.
-# The attention is Metal's flash attention (keys and values in half precision, every query over every key; on an M2 six
-# times faster a window), elsewhere std.gpu.dit's in single precision; AIL_LLM_WHISPER_GPU_ATT=flash or f32 chooses. f32
+# The attention is a flash attention (keys and values in half precision, every query over every key): Metal's own (on an M2 a
+# window is six times faster with it), or elsewhere with SIMD groups std.gpu.quant's `attn_flash_tok` (on an RTX 3070 2.3 ms
+# a layer where std.gpu.dit's takes 45.6). Without SIMD groups it is std.gpu.dit's in single precision;
+# AIL_LLM_WHISPER_GPU_ATT=flash or f32 chooses. f32
 # sums in the GPU's order: not the CPU path's bits.
 use std.env
 use std.gpu
@@ -53,7 +56,7 @@ pub struct WhGpu
     gelu_p gpu.Pipeline
     ## The half-precision form's products; empty: the single-precision form.
     hp List[WhgHalf]
-    ## The flash attention (Metal), else empty: `dit_attn`.
+    ## The flash attention (Metal's or `attn_flash_tok`), else empty: `dit_attn`.
     flash List[gpu.Pipeline]
     c1 WhgLin
     c2 WhgLin
@@ -79,6 +82,8 @@ pub struct WhGpu
     ns int
     nh int
     nm int
+    ## The decoder (whisper_gpu_dec.ail); empty: the CPU's.
+    dec List[WhGpuDec] = List[WhGpuDec]()
 
 fn whg_err(e gpu.GpuError) Fail
     Fail(msg: "whisper --gpu: {e.why}")
@@ -150,14 +155,26 @@ fn whg_file(dev gpu.Device, m WhWModel, names List[str]) List[WhgLin] ! Fail
     out
 
 ## The products over half-precision weights.
-fn whg_half(dev gpu.Device) WhgHalf ! Fail
-    p := dense.open(dev, dense.Kind()) else e
+fn whg_half(dev gpu.Device, half bool) WhgHalf ! Fail
+    p := dense.open(dev, dense.Kind(half: half)) else e
         return whg_err(e)
-    up := dense.open(dev, dense.Kind(gelu: true)) else e
+    up := dense.open(dev, dense.Kind(gelu: true, half: half)) else e
         return whg_err(e)
     c := conv.open2(dev, conv.Kind2(f16: true)) else e
         return whg_err(e)
     WhgHalf(p: p, up: up, cv: c)
+
+## SIMD groups a threadgroup of `attn_flash_tok`, with blocks of 64 positions: the fastest on an RTX 3070 with CUDA and with
+## Vulkan (kksimp/ail#2784).
+WHG_NSG := 1
+
+fn whg_flash(dev gpu.Device, hd int, nt int) gpu.Pipeline ! Fail
+    if dev.spirv()
+        p := quant.attn_flash_pipeline(dev, hd, 64, WHG_NSG) else e
+            return whg_err(e)
+        return p
+    quant.attn_flash_mx_pipeline(dev, hd, quant.flash_mx_knob(nt)) else e
+        return whg_err(e)
 
 ## The kernels of an encoder of `nt` positions and heads of `hd` numbers.
 struct WhgKit
@@ -169,6 +186,7 @@ struct WhgKit
     flash List[gpu.Pipeline]
 
 fn whg_kit(dev gpu.Device, hd int, nt int) WhgKit ! Fail
+    wform := env.get("AIL_LLM_WHISPER_GPU_W") else ""
     cv := conv.open(dev) else e
         return whg_err(e)
     dk := dit.open(dev) else e
@@ -180,31 +198,34 @@ fn whg_kit(dev gpu.Device, hd int, nt int) WhgKit ! Fail
     gelu_p := lib.pipeline(dev, "whg_gelu") else e
         return whg_err(e)
     mut hp := List[WhgHalf]()
-    if dev.msl_simd() and (env.get("AIL_LLM_WHISPER_GPU_W") else "") != "f32"
-        hp.push(whg_half(dev)?)
+    if dev.msl_simd() and wform != "f32"
+        hp.push(whg_half(dev, wform == "half")?)
     mut flash := List[gpu.Pipeline]()
     want := env.get("AIL_LLM_WHISPER_GPU_ATT") else ""
-    if want == "flash" or (want == "" and not dev.spirv())
-        fp := quant.attn_flash_mx_pipeline(dev, hd, quant.flash_mx_knob(nt)) else e
-            return whg_err(e)
-        flash.push(fp)
+    if want == "flash" or (want == "" and dev.msl_simd())
+        if not dev.msl_simd()
+            return Fail(msg: "whisper --gpu: the flash attention needs SIMD groups of 32 lanes; AIL_LLM_WHISPER_GPU_ATT=f32 does without")
+        flash.push(whg_flash(dev, hd, nt)?)
     WhgKit(cv: cv, dk: dk, widen: widen, gelu_p: gelu_p, hp: hp, flash: flash)
 
 ## An encoder of `ws` (the two convolutions, then a block's query, key, value, output and MLP matrices), `norms` (a
-## block's two, then the final one) and the positions `pos` (`nt` rows of the width), with `nh` heads over `nm` mels.
-fn whg_new(dev gpu.Device, kit WhgKit, ws List[WhgLin], norms List[gpu.Buffer], pos List[float], nt int, nh int, nm int) WhGpu ! Fail
+## block's two, then the final one) and the positions `pos` (`nt` rows of the width), with `nh` heads over `nm` mels, and
+## the decoder `dec`. Without blocks the encoder is the CPU's.
+fn whg_new(dev gpu.Device, kit WhgKit, ws List[WhgLin], norms List[gpu.Buffer], pos List[float], nt int, nh int, nm int, dec List[WhGpuDec]) WhGpu ! Fail
     nf := WH_N_FRAMES
-    ns := ws[0].rows
-    if ws[0].cols != 3 * nm or ws[1].cols != 3 * ns
+    ns := pos.len() / nt
+    with_enc := norms.len() > 1
+    if with_enc and (ws[0].cols != 3 * nm or ws[1].cols != 3 * ns)
         return Fail(msg: "whisper --gpu: unsupported convolutions")
     mut blocks := List[WhgBlock]()
     for l in 0..norms.len() / 2
         i := 2 + 6 * l
         blocks.push(WhgBlock(ln1: norms[2 * l], q: ws[i], k: ws[i + 1], v: ws[i + 2], o: ws[i + 3],
             ln2: norms[2 * l + 1], up: ws[i + 4], down: ws[i + 5]))
-    if blocks.is_empty()
+    if blocks.is_empty() and dec.is_empty()
         return Fail(msg: "whisper --gpu: no encoder blocks")
-    nh2 := if kit.flash.is_empty() then 1 else nt * ns / 2
+    # `attn_flash_tok` reads 8 positions at a time.
+    nh2 := if kit.flash.is_empty() then 1 else (nt + 7) / 8 * 8 * ns / 2
     WhGpu(
         dev: dev,
         cv: kit.cv,
@@ -212,6 +233,7 @@ fn whg_new(dev gpu.Device, kit WhgKit, ws List[WhgLin], norms List[gpu.Buffer], 
         gelu_p: kit.gelu_p,
         hp: kit.hp,
         flash: kit.flash,
+        # Without the encoder nothing reads the convolutions.
         c1: ws[0],
         c2: ws[1],
         blocks: blocks,
@@ -225,7 +247,7 @@ fn whg_new(dev gpu.Device, kit WhgKit, ws List[WhgLin], norms List[gpu.Buffer], 
         kf: whg_buf(dev, nt * ns)?,
         vf: whg_buf(dev, nt * ns)?,
         att: whg_buf(dev, nt * ns)?,
-        g: whg_buf(dev, nt * blocks[0].up.rows)?,
+        g: whg_buf(dev, if with_enc then nt * blocks[0].up.rows else 1)?,
         kh: whg_buf(dev, nh2)?,
         vh: whg_buf(dev, nh2)?,
         zero: whg_buf(dev, 64)?,
@@ -233,6 +255,7 @@ fn whg_new(dev gpu.Device, kit WhgKit, ws List[WhgLin], norms List[gpu.Buffer], 
         ns: ns,
         nh: nh,
         nm: nm,
+        dec: dec,
     )
 
 ## The encoder of `m` on the system's GPU.
@@ -249,31 +272,41 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     if hd * m.n_head != ns or hd > 256 or nf != 2 * nt
         return Fail(msg: "whisper --gpu: unsupported shape")
     kit := whg_kit(dev, hd, nt)?
-    # The two convolutions, then six matrices a block.
-    mut names := ["encoder.conv1", "encoder.conv2"]
-    for l in 0..m.n_enc
-        for part in ["attn.query", "attn.key", "attn.value", "attn.out", "mlp1", "mlp2"]
-            names.push("encoder.blocks.{l}.{part}")
+    half := not kit.hp.is_empty()
+    with_enc := (env.get("AIL_LLM_WHISPER_GPU_ENC") else "") != "0"
+    with_dec := wh_gpu_dec_on(half)
+    if not with_enc and not with_dec
+        return Fail(msg: "whisper --gpu: neither the encoder nor the decoder is to run on it")
+    # The encoder's two convolutions and six matrices a block, then the decoder's.
+    mut names := List[str]()
+    mut norms := List[gpu.Buffer]()
+    if with_enc
+        names.extend(["encoder.conv1", "encoder.conv2"])
+        for l in 0..m.n_enc
+            for part in ["attn.query", "attn.key", "attn.value", "attn.out", "mlp1", "mlp2"]
+                names.push("encoder.blocks.{l}.{part}")
+            norms.push(whg_norm(dev, m, "encoder.blocks.{l}.attn_ln")?)
+            norms.push(whg_norm(dev, m, "encoder.blocks.{l}.mlp_ln")?)
+    norms.push(whg_norm(dev, m, "encoder.ln_post")?)
+    n_enc := names.len()
+    if with_dec
+        names.extend(whd_names(m))
     mut ws := List[WhgLin]()
-    if kit.hp.is_empty()
-        # A block at a time, so the half-precision copies of one block at most are up at once.
+    if half
+        ws = whg_file(dev, m, names)?
+    else
+        # A block's worth at a time, so few of the half-precision copies are up at once.
         mut i := 0
         while i < names.len()
-            j := if i == 0 then 2 else i + 6
+            j := names.len().min(i + 6)
             ws.extend(whg_lins(dev, kit.widen, m, names[i..j])?)
             i = j
-    else
-        ws = whg_file(dev, m, names)?
-    mut norms := List[gpu.Buffer]()
-    for l in 0..m.n_enc
-        norms.push(whg_norm(dev, m, "encoder.blocks.{l}.attn_ln")?)
-        norms.push(whg_norm(dev, m, "encoder.blocks.{l}.mlp_ln")?)
-    norms.push(whg_norm(dev, m, "encoder.ln_post")?)
-    g := whg_new(dev, kit, ws, norms, wh_sinusoid_rows(nt, ns).flatten(), nt, m.n_head, m.n_mels)?
+    dec := if with_dec then [whd_open(dev, m, ws[n_enc..])?] else List[WhGpuDec]()
+    g := whg_new(dev, kit, ws, norms, wh_sinusoid_rows(nt, ns).flatten(), nt, m.n_head, m.n_mels, dec)?
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
         att := if g.flash.is_empty() then "f32" else "flash"
         wt := if g.hp.is_empty() then "f32" else "f16"
-        io.eprint("whisper --gpu: {dev.name()}, {m.n_enc} layers up in {time.since_ms(t0)} ms, weights {wt}, attention {att}")
+        io.eprint("whisper --gpu: {dev.name()}, {g.blocks.len()} layers and {if with_dec then m.n_dec else 0} of the decoder up in {time.since_ms(t0)} ms, weights {wt}, attention {att}")
     g
 
 ## The rows of `xb` by `a` plus its bias into `out`, and with `res` onto what `out` holds.
@@ -311,22 +344,30 @@ fn WhGpu.attention(self) List[gpu.Job]
     sc := 1.0 / hd.to_float().sqrt()
     if self.flash.is_empty()
         return [self.dk.attn(self.qf, self.kf, self.vf, self.att, nt, nt, nh, 1, hd, sc, 0, ns, 0, ns, 0, ns, 0)]
-    f := quant.flash_mx_knob(nt)
-    mut sb := List[u8]()
-    sb.push_f32_le(sc)
-    sbits := bytes.from_list(sb).i32_le(0)
-    # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
     [
         self.dk.half(self.kf, self.kh, ns, 0, ns, nt),
         self.dk.half(self.vf, self.vh, ns, 0, ns, nt),
-        gpu.Job(
-            p: self.flash[0],
-            bufs: [self.qf, self.kh, self.vh, self.att, self.zero],
-            consts: [nt - 1, nt, nh, 1, sbits, ns, 1, nt],
-            n: quant.attn_flash_mx_tgs(f, nt, nh, 1, 1) * 32 * f.nsg,
-            tg: 32 * f.nsg,
-        ),
+        self.flash_job(self.qf, self.kh, self.vh, self.att, nt),
     ]
+
+## The flash attention of `n` queries over all `nt` half-precision keys, scores times `1 / sqrt(hd)`.
+fn WhGpu.flash_job(self, q gpu.Buffer, k gpu.Buffer, v gpu.Buffer, out gpu.Buffer, n int) gpu.Job
+    nt := self.nt
+    nh := self.nh
+    f := quant.flash_mx_knob(nt)
+    plain := self.dev.spirv()
+    nsg := if plain then WHG_NSG else f.nsg
+    tgs := if plain then nh * (((n + 7) / 8 + nsg - 1) / nsg) else quant.attn_flash_mx_tgs(f, n, nh, 1, 1)
+    mut sb := List[u8]()
+    sb.push_f32_le(1.0 / (self.ns / nh).to_float().sqrt())
+    # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
+    gpu.Job(
+        p: self.flash[0],
+        bufs: [q, k, v, out, self.zero],
+        consts: [nt - 1, n, nh, 1, bytes.from_list(sb).i32_le(0), self.ns, 1, nt],
+        n: tgs * 32 * nsg,
+        tg: 32 * nsg,
+    )
 
 fn WhGpu.block_jobs(self, b WhgBlock) List[gpu.Job]
     mut js := [
@@ -379,6 +420,15 @@ pub fn wh_gpu_encode(g WhGpu, mel List[float]) List[float] ! Fail
 
 ## The first `n` rows of `wh_gpu_encode`.
 pub fn wh_gpu_first(g WhGpu, mel List[float], n int) List[float] ! Fail
+    wh_gpu_window(g, mel)?
+    g.n.read_f32(n * g.ns)
+
+## Whether the encoder runs on the device.
+pub fn WhGpu.encodes(self) bool
+    not self.blocks.is_empty()
+
+## `wh_gpu_encode` with the output left on the device, and with the decoder there the window's cross keys and values made.
+pub fn wh_gpu_window(g WhGpu, mel List[float]) ! Fail
     mut rows := [0.0 for _i in 0..g.nm]
     rows.extend(mel)
     g.mel.write_f32(rows)
@@ -386,9 +436,16 @@ pub fn wh_gpu_first(g WhGpu, mel List[float], n int) List[float] ! Fail
     for b in g.blocks
         chunks.push(g.block_jobs(b))
     chunks.push([g.norm(g.ln_post)])
+    if not g.dec.is_empty()
+        chunks.push(g.cross_jobs())
     g.dev.run_chunks(chunks) else e
         return whg_err(e)
-    g.n.read_f32(n * g.ns)
+
+## A window whose encoder output `y` the CPU made, for the decoder on the device.
+pub fn wh_gpu_window_of(g WhGpu, y List[float]) ! Fail
+    g.n.write_f32(y)
+    g.dev.run_all(g.cross_jobs()) else e
+        return whg_err(e)
 
 ## Frees the encoder's buffers (device buffers are freed only by `release`, std.gpu.3). Not for one over the file's own
 ## buffer.
