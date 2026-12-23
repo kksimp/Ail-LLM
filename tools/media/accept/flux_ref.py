@@ -190,7 +190,7 @@ if 'dit' in stages:
         np.save(f"{out}/lat{st}.npy", lat.numpy())
         print("step", st, time.time() - T0, flush=True)
     del w
-else:
+elif 'vae' in stages:
     lat = torch.from_numpy(np.load(f"{out}/lat{steps-1}.npy"))
 
 # ---------------- VAE decode ----------------
