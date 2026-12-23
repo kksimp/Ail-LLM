@@ -2,7 +2,8 @@
 """Loads damaged model files and reports every load that does not end well.
 
     tools/fuzz/files.py BIN [--runs N] [--seed S] [--jobs N] [--base FILE.gguf...]
-                        [--only gguf|bytes|dir] [--corpus DIR] [--out DIR]
+                        [--only gguf|bytes|dir] [--out DIR]
+    tools/fuzz/files.py BIN --kept [--verbose]
 
 Starts from small valid models made here (gguf_file.py: qwen2, llama and a mixture, in
 several weight types, with byte-level and SentencePiece vocabularies; an MLX directory)
@@ -14,7 +15,8 @@ error message of our own and an answer both pass, since damage can leave a file 
 
 Run number I of seed S is the same file and command each time (`--runs 1 --first I`).
 Findings go to --out (default build/fuzz), one of each trap site: the file, the command
-and what it printed. --corpus runs the kept files of tools/fuzz/corpus instead. Exits 1
+and what it printed. --kept runs the inputs of cases.py instead, the smallest one of each
+thing found so far, and checks each for its message. Exits 1
 with findings. Standard library only.
 """
 import argparse
@@ -399,20 +401,33 @@ def one(a, bases, i, work):
     return (site(why, text) if why else ""), "; ".join(did), cmd, text
 
 
-def corpus(a, tmp):
-    """Runs every kept file: DIR/*.gguf and DIR/*/ with each command."""
-    bad = n = 0
-    for name in sorted(os.listdir(a.corpus)):
-        p = os.path.join(a.corpus, name)
-        if not (name.endswith(".gguf") or os.path.isdir(p)):
-            continue
-        for c in (["info", p], ["template", p], [p, "hello the end", "-n", "3"], [p, "hello the end", "-n", "3", "--act", "8"]):
-            n += 1
-            why, text = run([a.bin, *c], tmp)
-            if why:
-                bad += 1
-                print(f"{' '.join(c)}: {site(why, text)}")
-    print(f"files.py: {n - bad} of {n} runs over the kept files end well")
+def kept(a, tmp):
+    """Runs every input of cases.py: the smallest one of each finding."""
+    import cases
+    bad = 0
+    for name, make, want in cases.FILES:
+        x = make()
+        path = f"{tmp}/model" + (".gguf" if isinstance(x, bytes) else "")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        if isinstance(x, bytes):
+            with open(path, "wb") as f:
+                f.write(x)
+        else:
+            write_dir(path, x)
+        texts, why = "", ""
+        for c in ([path, "hello the end", "-n", "3"], [path, "hello the end", "-n", "3", "--act", "8"], [path, "hello", "-n", "3", "--chat", "--sample"]):
+            w, t = run([a.bin, *c], tmp)
+            texts += t
+            why = why or (site(w, t) if w else "")
+        if not why and want not in texts:
+            why = f"no message with {want!r}: {texts[-200:]}"
+        if why:
+            bad += 1
+            print(f"{name}: {why}")
+        elif a.verbose:
+            print(f"{name}: {next((ln for ln in texts.splitlines() if want and want in ln), 'an answer').replace(path, 'model')[:200]}")
+    print(f"files.py: {len(cases.FILES) - bad} of {len(cases.FILES)} kept inputs end well")
     return bad
 
 
@@ -425,14 +440,15 @@ def main():
     p.add_argument("--jobs", type=int, default=os.cpu_count())
     p.add_argument("--base", nargs="*", default=[])
     p.add_argument("--only", choices=["gguf", "bytes", "dir"])
-    p.add_argument("--corpus")
+    p.add_argument("--kept", action="store_true")
+    p.add_argument("--verbose", action="store_true")
     p.add_argument("--out", default="build/fuzz")
     a = p.parse_args()
     a.bin = os.path.abspath(a.bin)
     tmp = tempfile.mkdtemp(prefix="ail-fuzz-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
     try:
-        if a.corpus:
-            sys.exit(1 if corpus(a, tmp) else 0)
+        if a.kept:
+            sys.exit(1 if kept(a, tmp) else 0)
         bases = {"qwen2-f32": gf.small(), "qwen2-q4_0": gf.small(ty=2), "qwen2-q8_0": gf.small(ty=8), "llama-spm": gf.small("llama", 8, spm=True),
                  "moe-q4_0": gf.small("qwen3moe", 2, moe=True), "qwen2-q4_k": gf.small(ty=12)}
         bases = {k: v.to_bytes() for k, v in bases.items()}
