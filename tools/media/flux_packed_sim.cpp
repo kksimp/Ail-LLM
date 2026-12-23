@@ -12,7 +12,12 @@ namespace plain {
 #undef FK_UN
 #undef FK_MAT
 #undef FK_PAIR
-#undef FK_C
+#undef FK_C3
+#undef FK_C4
+#undef FK_C5
+#undef FK_C6
+#undef FK_C7
+#undef FK_C8
 }
 namespace gated {
 #define FK_FORM 1
@@ -21,7 +26,12 @@ namespace gated {
 #undef FK_UN
 #undef FK_MAT
 #undef FK_PAIR
-#undef FK_C
+#undef FK_C3
+#undef FK_C4
+#undef FK_C5
+#undef FK_C6
+#undef FK_C7
+#undef FK_C8
 }
 namespace summed {
 #define FK_FORM 2
