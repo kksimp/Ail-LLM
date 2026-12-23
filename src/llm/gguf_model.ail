@@ -117,7 +117,7 @@ fn glin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
 
 ## `g`, or why it cannot run where a tensor is in a type that llama.cpp has no
 ## number for: a fork's own format, which nothing in the file describes (the
-## fork formats read here have names: PTQ1_0, PQ2_0, STQ1_0 and trellis.ail's).
+## fork formats read here have names: PTQ1_0, PTQ1_S, PQ2_0, STQ1_0, I2_S and trellis.ail's).
 fn known_types(g Gguf) Gguf ! Fail
     for n in g.names
         if g.tensors[n].dtype.starts_with("GGUF type ")
@@ -161,6 +161,10 @@ fn gguf_fmt(dtype str) int
         "TQP6" => FMT_TQP6
         "TQP7" => FMT_TQP7
         "STQ1_0" => FMT_STQ1_0
+        "I2_S" => FMT_I2_S
+        "PTQ1_S" => FMT_PTQ1_S
+        "PTQ1_0" => FMT_PTQ1_0
+        "FQ4_G256" => FMT_FQ4
         _ => -1
 
 ## `glin_t`, with the copies some formats keep for products where `copies`.
@@ -173,7 +177,7 @@ fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
     if fmt < 0
         return Fail(msg: "{wn}: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ1_S to IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
     mut per := GBLOCK
-    if is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0 or fmt == FMT_STQ1_0
+    if is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0 or as_tq2(fmt) or fmt == FMT_FQ4
         per = 256
     elif is_trellis(fmt)
         per = TRELLIS_BLOCK
@@ -190,7 +194,8 @@ fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
         bias = gvec(d, g, "{name}.bias")?
     q := QLin(
         woff: w.off,
-        soff: 0,
+        # I2_S's scale comes after the last row.
+        soff: if fmt == FMT_I2_S then w.off + rows * w.shape[nd - 1] / 4 else 0,
         boff: 0,
         rows: rows,
         cols: w.shape[nd - 1],
@@ -991,11 +996,12 @@ fn join_pairs(ps List[bytes]) bytes
 ## Whether the tensor `n` is a table read a row at a time (never multiplied) in a format read in place:
 ## as Q8_0, the one of a Qwen 4 35B would take 21 GB.
 fn table_stays(n str, dtype str) bool
-    n == "per_layer_token_embd.weight" and ["Q5_0", "IQ4_NL", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"].contains(dtype) and not widen_all()
+    n == "per_layer_token_embd.weight" and ["Q5_0", "IQ4_NL", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "PTQ1_0"].contains(dtype) and not widen_all()
 
 @test
 fn a_row_table_stays_as_it_is()
     assert(table_stays("per_layer_token_embd.weight", "Q5_0"))
+    assert(table_stays("per_layer_token_embd.weight", "PTQ1_0"))
     assert(not table_stays("per_layer_token_embd.weight", "TQ1_0"))
     assert(not table_stays("token_embd.weight", "Q5_0"))
 
@@ -1008,7 +1014,7 @@ fn wide_set(d bytes, g Gguf, max int, wide_iq bool) Set[str]
     mut experts := List[str]()
     for n in g.names
         t := g.tensors[n]
-        if widens(d, t, wide_iq) and not table_stays(n, t.dtype)
+        if widens(d, t, wide_iq) and not table_stays(n, t.dtype) or i2s_widens(g, n, wide_iq)
             if t.shape.len() == 3 and not wide_must(t)
                 experts.push(n)
             else
@@ -1231,7 +1237,7 @@ fn wide_dtype(t TensorInfo) str
         return t.wide
     if ["Q1_0", "Q2_0", "PQ2_0"].contains(t.dtype)
         return "Q4_0"
-    if t.dtype == "TQ1_0" and not tq2_widen()
+    if t.dtype == "I2_S" or t.dtype == "TQ1_0" and not tq2_widen()
         return "TQ2_0"
     if t.dtype.starts_with("TQ")
         return if t.shape.len() == 3 then "Q2_K" else "Q4_0"
@@ -1272,6 +1278,8 @@ fn wide_nbytes(t TensorInfo) int
         return (t.nbytes / 18) * 34
     if t.dtype == "PTQ1_0"
         return (t.nbytes / 28) * 72
+    if t.dtype == "I2_S"
+        return (t.nbytes / 64) * 66
     blocks := t.nbytes / gguf_nbytes(t.dtype, 256)
     if t.dtype == "TQ1_0" and not tq2_widen()
         return blocks * 66
@@ -1439,6 +1447,8 @@ fn widen_part(d bytes, t TensorInfo, wide bool, tq2w bool) bytes
         return b""
     if t.dtype == "TQ1_0" and not tq2w
         return bytes.from_list(tq1_as_tq2(d, t))
+    if t.dtype == "I2_S"
+        return bytes.from_list(i2s_tq2(d, t))
     if t.dtype == "PTQ1_0"
         return bytes.from_list(ptq1_as_q4_0(d, t))
     if t.dtype.starts_with("TQ")
@@ -1706,6 +1716,7 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     # `widen_gguf` copies the file where it widens any tensor.
     d, gw, mapped := widen_gguf(d0, g0, path, wide_iq)
     mut g := nv_done(gw, g0)
+    i2s_fold(mut g, d0, g0)?
     # A copy read into memory is not a view `fs.drop` may let go.
     g.d_map = mapped and not read
     g.act8 = wide_iq
@@ -2465,7 +2476,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         eos: eos,
         arch: arch,
         rope_perm: rope_norm(g, arch),
-        act: if gemma then ACT_GELU_TANH elif arch == "spark2_5" then ACT_GELU_ERF else ACT_SILU,
+        act: if gemma then ACT_GELU_TANH elif arch == "spark2_5" then ACT_GELU_ERF elif arch == "bitnet" then bitnet_act(g) else ACT_SILU,
         emb_scale: if (gemma or arch == "afmoe") and not g.meta.contains("{arch}.embedding_scale") then dim.to_float().sqrt() else nonzero(meta_float(
             g,
             "{arch}.embedding_scale",
