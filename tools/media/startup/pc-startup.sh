@@ -21,10 +21,10 @@ OLD="$WORK/bin/old"; NEW="$WORK/bin/new"
 # clap and dereverb have --gpu only in Ail-LLM PR 597: the small-audio lane's build, where it is
 SA="${SA:-$ROOT/small-audio-gpu/Ail-LLM/build/ail-llm}"
 
-# have NAME MIN_BYTES URL: $M/NAME, a link to another lane's file of that name, or the download
+# have NAME MIN_BYTES URL: $M/NAME, a link to another lane's file of that name (with its folder, where NAME has one: many models are a model.safetensors), or the download
 have() {
     [ -s "$M/$1" ] && return 0
-    local f; f="$(find "$ROOT" -maxdepth 5 -name "$(basename "$1")" -size "+$2c" -not -path "$WORK/*" 2>/dev/null | head -1)"
+    local f; f="$(find "$ROOT" -maxdepth 5 -path "*/$1" -size "+$2c" -not -path "$WORK/*" 2>/dev/null | head -1)"
     mkdir -p "$(dirname "$M/$1")"
     if [ -n "$f" ]; then ln -sf "$f" "$M/$1"; log "using $f"; return 0; fi
     curl -fsSL --retry 6 --retry-delay 20 --retry-all-errors -C - -o "$M/$1.part" "$3" && mv "$M/$1.part" "$M/$1" || { log "no $1"; return 1; }
