@@ -96,19 +96,21 @@ fn gather_rows(sc ref Scratch, rs int, base int, n int, bias List[float]) List[f
         pi := r / rs
         e := (base + n).min((pi + 1) * rs)
         b := sc.bufs[pi]
-        mut i := r - pi * rs
-        if bias.is_empty() and i == 0 and e - r == b.ys.len()
+        i := r - pi * rs
+        if i == 0 and e - r == b.ys.len()
             y.extend(b.ys)
-        elif bias.is_empty()
-            for _r in r..e
-                y.push(b.ys[i])
-                i += 1
         else
-            for k in r - base..e - base
-                y.push(b.ys[i] + bias[k])
-                i += 1
+            y.extend(b.ys[i..i + e - r])
         r = e
+    add_rows(mut y, bias)
     y
+
+## Adds the bias `b` to the rows `y` of a product, where it has one.
+fn add_rows(mut y List[float], b List[float])
+    if b.is_empty()
+        return
+    for i in 0..y.len()
+        y[i] = y[i] + b[i]
 
 ## `split_1` of the parts in the scratch.
 fn split_s(sc ref Scratch, rs int, ms List[QLin]) List[List[float]]
@@ -167,9 +169,9 @@ fn iqk_stack_rows_s(b ref TaskBuf, d bytes, ms List[QLin], ps List[GPack], a int
 
 ## `matvec` with its parts in the scratch: the same numbers.
 pub fn matvec_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float]) List[float]
-    ms := [m]
+    ms := [q_bare(m)]
     if iqk_scr_ok(ms)
-        return iqk_s(sc, d, ms, x)[0]
+        return iqk_s(sc, d, [m], x)[0]
     if not scr_ok(ms)
         return matvec(d, m, bf, x)
     xs := if m.fmt == FMT_MLX then group_sums(x, agroup(m)) else []
@@ -179,19 +181,22 @@ pub fn matvec_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float]) 
 ## `argmax(matvec_s(sc, d, m, bf, x))` for a matrix with no bias: the rows stay in the
 ## scratch's task lists (no list of every row is made) and each list's largest is found on
 ## the pool. The same index: the first of the largest rows, NaN never larger than another
-## row, and row 0 when row 0 is NaN (`argmax`).
-pub fn argmax_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float]) int
+## row, and row 0 when row 0 is NaN (`argmax`). With `ls` not 1 each row is divided by it
+## first (`Config.logit_scale`): the index `argmax` of `cap_logits`' list gives, also where
+## two rows round to one number.
+pub fn argmax_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float], ls float) int
     requires m.bias.is_empty()
     if not scr_ok([m])
-        return argmax(matvec(d, m, bf, x))
+        ys := matvec(d, m, bf, x)
+        return if ls == 1.0 then argmax(ys) else argmax([v / ls for v in ys])
     xs := if m.fmt == FMT_MLX then group_sums(x, agroup(m)) else []
     rs := products_s(sc, d, [m], bf, pack(x, m), xs, m.rows)
     steps := (m.rows + rs - 1) / rs
     bs := sc.bufs
+    tops := [part_top_div(bs[i], ls) par for i in 0..steps]
     first := bs[0].ys[0]
     if first != first
         return 0
-    tops := [part_top(bs[i]) par for i in 0..steps]
     mut best := 0
     mut bv := first
     for i in 0..steps
@@ -200,6 +205,64 @@ pub fn argmax_s(sc ref Scratch, d bytes, m QLin, bf List[float], x List[float]) 
             best = i * rs + t
             bv = bs[i].ys[t]
     best
+
+## `argmax` of `cap * tanh(y / cap)` for the rows `argmax_s` left in the scratch, `at` its
+## pick: Gemma 2's and 4's soft cap without a capped copy of the 262,144 logits. The cap
+## keeps the order but for its rounding, so only rows within a thousandth of the largest can
+## be the first largest after it (all rows where the cap is flat), and only those are capped.
+fn argmax_cap_s(sc ref Scratch, rows int, rs int, at int, cap float) int
+    top := sc.bufs[at / rs].ys[at % rs]
+    if top != top
+        return at
+    lo := if (top / cap).abs() < 8.0 then top - 0.001 else -1.0e300
+    steps := (rows + rs - 1) / rs
+    bs := sc.bufs
+    ts := [part_cap_top(bs[i], lo, cap) par for i in 0..steps]
+    mut best := at
+    mut bv := -1.0e300
+    for i in 0..steps
+        t := ts[i]
+        if t >= 0
+            v := cap * (bs[i].ys[t] / cap).tanh()
+            if v > bv
+                best = i * rs + t
+                bv = v
+    best
+
+## The first index of the largest `cap * tanh(y / cap)` among the numbers of `b.ys` from
+## `lo` up, -1 for none.
+fn part_cap_top(b ref TaskBuf, lo float, cap float) int
+    mut best := -1
+    mut bv := 0.0
+    for i in 0..b.ys.len()
+        if b.ys[i] >= lo
+            v := cap * (b.ys[i] / cap).tanh()
+            if best < 0 or v > bv
+                best = i
+                bv = v
+    best
+
+@test fn a_capped_argmax_is_the_capped_lists()
+    for k in 0..6
+        # Logits with near ties, then a flat stretch far past the cap.
+        s := if k < 3 then 1.0 else 40.0
+        ys := [((i * 37 + k) % 64).to_float() * s - 20.0 + (if i % 5 == 0 then 1.0e-15 else 0.0) for i in 0..200]
+        sc := new_scratch()
+        bs := scr_bufs(sc, 4)
+        for i in 0..200
+            bs[i / 64].ys.push(ys[i])
+        want := argmax([30.0 * (y / 30.0).tanh() for y in ys])
+        assert(argmax_cap_s(sc, 200, 64, argmax(ys), 30.0) == want)
+
+## `part_top` of `b.ys` with each number divided by `ls` in place.
+fn part_top_div(b ref TaskBuf, ls float) int
+    if ls != 1.0
+        div_all(mut b.ys, ls)
+    part_top(b)
+
+fn div_all(mut ys List[float], ls float)
+    for i in 0..ys.len()
+        ys[i] = ys[i] / ls
 
 ## The first index of the largest number of `b.ys` that is not NaN, -1 when all are NaN.
 fn part_top(b ref TaskBuf) int
@@ -219,7 +282,7 @@ pub fn matvecs_s(sc ref Scratch, d bytes, ms List[QLin], bf List[float], x List[
     if not scr_ok(ms)
         return matvecs(d, ms, bf, x)
     m0 := ms[0]
-    if ms.len() > 1 and ms.any(|m| m.fmt != m0.fmt)
+    if ms.len() > 1 and (ms.any(|m| m.fmt != m0.fmt) or mlx_mixed(ms))
         if ms.all(|m| m.fmt != FMT_MLX)
             return gmixed_s(sc, d, ms, bf, x)
         return matvecs(d, ms, bf, x)
@@ -229,6 +292,17 @@ pub fn matvecs_s(sc ref Scratch, d bytes, ms List[QLin], bf List[float], x List[
         total += m.rows
     rs := products_s(sc, d, ms, bf, pack(x, m0), xs, total)
     split_s(sc, rs, ms)
+
+## `matvecs_s` of q, k and v, the biases added after (`q_bare`): the same sums.
+fn qkv_s(sc ref Scratch, d bytes, q QLin, k QLin, v QLin, bf List[float], x List[float]) List[List[float]]
+    ms := [q_bare(q), q_bare(k), q_bare(v)]
+    if iqk_scr_ok(ms) or not scr_ok(ms)
+        return matvecs_s(sc, d, [q, k, v], bf, x)
+    mut out := matvecs_s(sc, d, ms, bf, x)
+    add_rows(mut out[0], q.bias)
+    add_rows(mut out[1], k.bias)
+    add_rows(mut out[2], v.bias)
+    out
 
 ## `gmixed_matvecs` with its parts in the scratch.
 fn gmixed_s(sc ref Scratch, d bytes, ms List[QLin], bf List[float], x List[float]) List[List[float]]
@@ -391,10 +465,16 @@ fn pmlp_ok(m Model, l Layer) bool
         and not l.gated
         and l.sub2.is_empty()
         and l.xielu.is_empty()
-        and [up, dn].all(|q| q.fmt != FMT_MLX and not is_dq(q.fmt) and not no_kernel(q.fmt) and not q.accel and q.dv == none)
+        and pmlp_mat(up)
+        and pmlp_mat(dn)
         and dn.cols == up.rows
         and up.rows % 256 == 0
         and (env.get("AIL_LLM_GMLP") else "") != "0"
+
+## Whether `q` is a matrix `pmlp_s` takes. Not a list of the two with `all`:
+## the list would copy both biases, each token.
+fn pmlp_mat(q QLin) bool
+    q.fmt != FMT_MLX and not is_dq(q.fmt) and not no_kernel(q.fmt) and not q.accel and q.dv == none
 
 ## One task of `pmlp_s`: rows `r0` to `r1 - 1` of up times `p` with their
 ## bias (`split_one`'s sum), the activation (`act_plain`), packed for down
@@ -426,7 +506,7 @@ fn pmlp_s(sc ref Scratch, m Model, l Layer, h List[float]) List[float]
     pd := if is_q6f(dn) then q6f_join(ffn, parts) else gpack_join(ffn, dn, parts)
     no8 := PackedX(pk: [], sx: [])
     no4 := Planes(xt: b"", raw: b"", sx: [], planes: 0, cx: [], xp: [])
-    ds := [dn]
+    ds := [q_bare(dn)]
     rd := products_s(sc, m.d, ds, m.bf, Packed(p8: no8, p4: no4, pg: pd), [], dn.rows)
     gather_rows(sc, rd, 0, dn.rows, dn.bias)
 
@@ -476,6 +556,8 @@ fn mlp_part_s(
 ## `pack(sc.a, dn)` for a 4-bit MLX `dn` where packing is the runtime's
 ## (`pack_std`): `pack_act8` in the 8-bit mode, else `planes_kf`.
 fn pack_a(sc ref Scratch, dn QLin) Packed
+    if dn.w8
+        return pack(pairs(sc.a), as4(dn))
     no8 := PackedX(pk: [], sx: [])
     nog := no_gpack()
     if dn.act8
