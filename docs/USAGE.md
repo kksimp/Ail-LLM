@@ -118,6 +118,18 @@ Vulkan device that has doubles. `./run.sh kernels FILE.gguf --gpu-moe exact [REP
 the first mixture layer's MLP for one token and for a pass of four, on the CPU and with the
 experts on the device, and whether the bits agree.
 
+`--gpu-moe cache:MIB` is for a mixture larger than the device's memory: the shared experts go
+whole, and the rest of the MIB MiB holds the same number of routed experts of every layer, the
+ones the router picks most. There is no calibration file: each layer counts its picks, decayed
+by `AIL_LLM_XCACHE_DECAY` (0.97) a token, and up to `AIL_LLM_XCACHE_UP` (2) picked experts a
+layer and token replace the least picked ones. The others run on the CPU, as does a prompt
+pass, which then refills each layer with its most picked experts. In the exact mode the logits
+are the CPU's for any MIB. With `--act 8`, both `cache:MIB` and `exact` run the experts with the
+device's folds, on the CPU too (those of `AIL_LLM_Q8F=0` and `AIL_LLM_Q6SB=0`), so the last
+digits can differ from a run without `--gpu-moe`. `AIL_LLM_XCACHE_SUBMIT=1` runs the CPU's experts while a
+CUDA device runs its own (Metal always does; `0` never). `AIL_LLM_XCACHE_LOG=N` prints the hit
+rate, the bytes moved and the time by stage every N tokens.
+
 On a model with recurrent layers (Mamba and Mamba 2, Granite 4.0 H, Falcon-H1, Jamba, RWKV 6
 and 7, ARWKV 7, RWKV6Qwen2, LFM2, Qwen3-Next, Qwen 3.5, Kimi Linear) `--gpu-layers exact` puts those layers' recurrent
 part on the GPU instead (`src/llm/grec.ail`): the convolutions, the selective scan, the delta
@@ -743,7 +755,7 @@ the first pass in 16 command buffers (same day, medians of three, the same loops
 1043 tokens 4.04 s (4.27 s), loading 2.5 to 2.6 s (4.2 to 4.6 s before, mlx-lm 2.2 to 2.5 s), peak memory 1.8 to
 2.0 GB (3.1 GB before).
 
-`./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
+`./run.sh kernels MODEL_DIR [--act 8] [--q6 fast] [--kv f16|f64] [--at N] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact|cache:MIB] [--gpu-token f32|f32-fused|f32-plain|std|std1] [--dump-plan DIR] [REPS]` times each one-token product of the first
 layer and the head alone, best of REPS (ns a row, and the total for one token), then a whole
 token and one layer's parts outside the products, with attention over N positions (default
 64; past 64 the keys and values are made up) on the cache of `--kv` (default f16, as
@@ -2630,7 +2642,7 @@ The server takes the command line's model flags, at startup, for every request:
 ```
 ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
     [--bf16-fold kernel|ail] [--full-head] [--stepwise]
-    [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
+    [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact|cache:MIB]
     [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh [--gpu-ctx N]]
     [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
     [--helper MODEL_DIR|mtp [--helper-k K] [--helper-p P] [--helper-threads N]
