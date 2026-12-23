@@ -1,8 +1,9 @@
 # F16 / BF16 prompts on native Windows (Ryzen 9 5900X): main, Ail-LLM PR 654, 654 + AIL PR 3090's kernel, llama.cpp.
 # Run from anywhere (Windows PowerShell 5 or pwsh):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File f16.ps1 [-Models a.gguf,b.gguf] [-Reps 5] [-Threads 1,8,12] [-LlamaBench path]
-# Three builds in E:\AIL\f16pp, one after the other: $Main, $Commit, and $Commit with HALF32_CHUNK_COLS 16384 on the
-# pinned AIL with compiler/rt/native/nn32.ail of $Kernel (that one file; its own checkout, .ail-src, put back after).
+# Four builds in E:\AIL\f16pp, one after the other: $Main, $Commit, then with the F16 kernel of AIL $Kernel put on the
+# pinned AIL (two files and three lines in the run's own .ail-src, put back after): $Commit with HALF32_CHUNK_COLS
+# 16384 (both) and $Main (kern).
 # Models: the Qwen2.5 1.5B F16 .gguf and any BF16 .gguf of 1-4 GB under E:\AIL\models (or -Models). Runs interleaved.
 # Installs nothing, deletes nothing outside its folder. Writes E:\AIL\f16pp\f16pp-STAMP.md and prints it.
 param(
@@ -12,7 +13,7 @@ param(
     [string]$Branch = 'claude/project-thread-8camsg',
     [string]$Commit = 'bec80910d661af680b89df5868ca8da34628964f',
     [string]$Main = '13e2990e9e88e447a47a98b83d812a92994481fe',
-    [string]$Kernel = '9fb2c9a4516cb55d92b7da810239b9c7fa9c3c6f',
+    [string]$Kernel = 'e718a6919429a49a8f0db45bf0b14b1a8c742673',
     [string]$LlamaBench = '',
     [string]$Work = 'E:\AIL\f16pp'
 )
@@ -54,12 +55,18 @@ function Build([string]$c, [string]$tag) {
     $got = (git rev-parse HEAD)
     if ($got -ne $c) { throw "checked out $got, wanted $c" }
     # A run that stopped half way may have left the kernel changed.
-    if (Test-Path .ail-src\.git) { git -C .ail-src checkout -q HEAD -- compiler/rt/native/nn32.ail 2>&1 | Out-Null }
+    if ((Test-Path .ail-src\.git) -and ($tag -eq 'main' -or $tag -eq 'new')) { git -C .ail-src checkout -q HEAD -- compiler 2>&1 | Out-Null }
     if ($tag -eq 'both') {
         # .ail-src is at the pin (the build before this one put it there), so run.ps1 leaves the changed file alone.
         git -C .ail-src fetch -q origin claude/project-thread-8camsg 2>&1 | Out-Null
-        git -C .ail-src checkout -q $Kernel -- compiler/rt/native/nn32.ail 2>&1 | Out-Null
-        if (-not (Select-String -Quiet -Path .ail-src\compiler\rt\native\nn32.ail -Pattern 'S32_SLICE_HEADS')) { throw 'the AIL kernel change is not in .ail-src' }
+        git -C .ail-src checkout -q $Kernel -- compiler/rt/native/nn32.ail compiler/x64/kernels_s32.ail 2>&1 | Out-Null
+        if (-not (Select-String -Quiet -Path .ail-src\compiler\rt\native\nn32.ail -Pattern 'fn s32_keys')) { throw 'the AIL kernel change is not in .ail-src' }
+        $kf = Join-Path $src '.ail-src\compiler\x64\kernels.ail'
+        $kt = [IO.File]::ReadAllText($kf)
+        $old = '"rt.vec_s32x4" => gen_s32_kernel(mut a)'
+        if (-not $kt.Contains($old)) { throw 'the kernel line is not in kernels.ail' }
+        $k2 = $kt.Replace($old, '"rt.vec_s32x4" => gen_s32_kernel(mut a, 2)' + "`n        " + '"rt.vec_s32x4h" => gen_s32_kernel(mut a, 0)' + "`n        " + '"rt.vec_s32x4b" => gen_s32_kernel(mut a, 1)')
+        [IO.File]::WriteAllText($kf, $k2, (New-Object System.Text.UTF8Encoding($false)))
         $hf = Join-Path $src 'src\llm\half32.ail'
         $ht = [IO.File]::ReadAllText($hf)
         $h2 = $ht.Replace('HALF32_CHUNK_COLS := 4096', 'HALF32_CHUNK_COLS := 16384')
@@ -78,9 +85,9 @@ function Build([string]$c, [string]$tag) {
 $ExeMain = Build $Main 'main'
 $ExeNew = Build $Commit 'new'
 $ExeBoth = Build $Commit 'both'
+$ExeKern = Build $Main 'kern'
 $ErrorActionPreference = 'Continue'
-git -C .ail-src checkout -q HEAD -- compiler/rt/native/nn32.ail 2>&1 | Out-Null
-git checkout -q -- src/llm/half32.ail 2>&1 | Out-Null
+git -C .ail-src checkout -q HEAD -- compiler 2>&1 | Out-Null
 $ErrorActionPreference = 'Stop'
 $sha = $Commit
 $AilCommit = (Get-Content (Join-Path $src '.ail-version') -Raw).Trim()
@@ -140,13 +147,13 @@ function Mx($xs) { ($xs | Measure-Object -Maximum).Maximum }
 $cpuName = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 Put "# F16 / BF16 prompts on native Windows, $env:COMPUTERNAME, $stamp"
 Put ''
-Put "$cpuName. Ail-LLM $Branch $sha on AIL $($AilCommit.Substring(0,9)), ``--act 8 --no-lookup``, ~450-token prompt, $Reps interleaved runs a variant and thread count. main = $Main, new = the branch, both = the branch with HALF32_CHUNK_COLS 16384 on the pin with the nn32.ail of AIL $Kernel, per1 = both with one task a worker (AIL_LLM_HALF32_PER=1), llama = llama-bench -p N on the CPU, llama0 = the same with --repack 0. Log: ``$log``."
+Put "$cpuName. Ail-LLM $Branch $sha on AIL $($AilCommit.Substring(0,9)), ``--act 8 --no-lookup``, ~450-token prompt, $Reps interleaved runs a variant and thread count. main = $Main, new = the branch, both = the branch with HALF32_CHUNK_COLS 16384 on the pin with the F16 kernel of AIL $Kernel, kern = main with that kernel, llama = llama-bench -p N on the CPU, llama0 = the same with --repack 0. Log: ``$log``."
 function V($h) { $o = @{ 'AIL_LLM_TIME_PROMPT' = '1' }; foreach ($k in $h.Keys) { $o[$k] = $h[$k] }; $o }
 $vars = [ordered]@{
     'main'   = (V @{})
     'new'    = (V @{})
     'both'   = (V @{})
-    'per1'   = (V @{ 'AIL_LLM_HALF32_PER' = '1' })
+    'kern'   = (V @{})
     'llama'  = $null
     'llama0' = $null
 }
@@ -160,6 +167,7 @@ foreach ($model in $Models) {
     $warm = Ours $ExeMain $model 8 @{}
     $null = Ours $ExeNew $model 8 @{}
     $null = Ours $ExeBoth $model 8 @{}
+    $null = Ours $ExeKern $model 8 @{}
     foreach ($t in $Threads) {
         Wait-Quiet
         $res = @{}
@@ -171,7 +179,7 @@ foreach ($model in $Models) {
                     $res[$v] += [pscustomobject]@{ pp = (Llama $model $t $warm.n $more); line = '' }
                     continue
                 }
-                $ex = if ($v -eq 'main') { $ExeMain } elseif ($v -eq 'new') { $ExeNew } else { $ExeBoth }
+                $ex = if ($v -eq 'main') { $ExeMain } elseif ($v -eq 'new') { $ExeNew } elseif ($v -eq 'kern') { $ExeKern } else { $ExeBoth }
                 $r = Ours $ex $model $t $vars[$v]
                 $line = ($r.err -split "`r?`n" | Where-Object { $_ -match '^(passes|prompt blocks)' } | Select-Object -First 1)
                 $res[$v] += [pscustomobject]@{ pp = $r.pp; line = $line }
