@@ -45,6 +45,8 @@ struct SvGpuTile
 
 pub struct SvVocGpu
     dev gpu.Device
+    # The products over packed weights (pconv_gpu.ail); where they are, `mm` and `cs` are empty.
+    pk Pconv?
     # `av_mm`'s tiles, the narrowest first; empty where std.gpu.conv does the convolutions.
     mm List[SvGpuTile]
     # Where `mm` is empty, std.gpu.conv's kernels: where `sv_gpu_wide`, and elsewhere.
@@ -65,12 +67,13 @@ pub struct SvVocGpu
     post_act gpu.Buffer
     post SvGpuConv
 
-## The layers of one pass, each of `cap` rows of the vocoder's widest stage: the stage's input, a block's running
-## result, the sum of the blocks, an activation's result, a first convolution's.
+## The layers of one pass. Whole: a stage's input and its output, the sum of its blocks. In windows (`pconv_cut`): the
+## upsampled input, a block's running result, an activation's result, a first convolution's.
 struct SvGpuBufs
+    acc gpu.Buffer
+    next gpu.Buffer
     x gpu.Buffer
     r gpu.Buffer
-    acc gpu.Buffer
     a gpu.Buffer
     t gpu.Buffer
 
@@ -93,8 +96,9 @@ struct SvGpuLoad
     half bool
     # Numbers a row's length is a multiple of.
     to int
+    pk Pconv?
 
-fn sv_gpu_load(dev gpu.Device, wt SvWeights, simd bool) SvGpuLoad ! Fail
+fn sv_gpu_load(dev gpu.Device, wt SvWeights, simd bool, pk Pconv?) SvGpuLoad ! Fail
     mut top := 4
     for name in wt.names()
         if name.starts_with("voc.")
@@ -112,6 +116,7 @@ fn sv_gpu_load(dev gpu.Device, wt SvWeights, simd bool) SvGpuLoad ! Fail
         stage: sv_gpu_buf(dev, top / 4)?,
         half: half,
         to: if simd then 16 else 1,
+        pk: pk,
     )
 
 ## Tensor `name` as rows of `wst` numbers: number `j * ci + c` of row `r * co + o` is the file's number
@@ -143,7 +148,13 @@ fn SvGpuLoad.weights(
         n: n,
     )]) else err
         return Fail(msg: "{name} on the GPU: {err.why}")
-    b
+    pk := self.pk else return b
+    m := pk.len(heads, kk * ci)
+    o := sv_gpu_buf(self.dev, if self.half then (m + 1) / 2 else m)?
+    self.dev.run_all([pk.pack_job(b, o, heads, kk * ci, wst)]) else err
+        return Fail(msg: "{name} on the GPU: {err.why}")
+    b.release()
+    o
 
 ## The length of a row of `n` numbers.
 fn SvGpuLoad.stride(self, n int) int
@@ -226,6 +237,16 @@ fn sv_gpu_mm(dev gpu.Device) List[SvGpuTile]
         out.push(SvGpuTile(p: p, bn: bn))
     out
 
+## The products over packed weights, where `dev` runs them (Metal with SIMD-group matrices) and `SV_GPU_MM` is not set or
+## starts with `packed`; `half` in it rounds the weights to half precision, and pconv_gpu.ail says what else it can hold.
+fn sv_gpu_pk(dev gpu.Device) Pconv?
+    knob := env.get("SV_GPU_MM") else ""
+    if (knob != "" and not knob.starts_with("packed")) or not pconv_ok(dev, knob)
+        return none
+    pconv_open(dev, if knob.contains("half") then 2 else 1, false, knob) else err
+        io.eprint("seedvc: the packed products do not compile here: {err.why}")
+        return none
+
 ## Whether `heads` outputs leave no more of tiles of 128 heads empty than of tiles of 64.
 fn sv_gpu_wide(heads int) bool
     (heads + 127) / 128 * 2 == (heads + 63) / 64
@@ -241,10 +262,11 @@ fn sv_gpu_kernels(dev gpu.Device, with_conv bool)(
 
 ## The vocoder of the weights `wt` on the device `dev` (`sv_gpu_dev`), read from the file straight into device buffers.
 pub fn sv_voc_gpu(dev gpu.Device, wt SvWeights) SvVocGpu ! Fail
-    mm := sv_gpu_mm(dev)
-    ks := sv_gpu_kernels(dev, mm.is_empty()) else err
+    pk := sv_gpu_pk(dev)
+    mm := if pk != none then List[SvGpuTile]() else sv_gpu_mm(dev)
+    ks := sv_gpu_kernels(dev, pk == none and mm.is_empty()) else err
         return Fail(msg: "the vocoder's GPU kernels: {err.why}")
-    l := sv_gpu_load(dev, wt, not mm.is_empty())?
+    l := sv_gpu_load(dev, wt, pk != none or not mm.is_empty(), pk)?
     mut ups := List[SvGpuConv]()
     mut rates := List[int]()
     mut chans := List[int]()
@@ -287,6 +309,7 @@ pub fn sv_voc_gpu(dev gpu.Device, wt SvWeights) SvVocGpu ! Fail
     l.stage.release()
     SvVocGpu(
         dev: dev,
+        pk: pk,
         mm: mm,
         cs: ks.0,
         act: ks.1,
@@ -341,6 +364,26 @@ fn SvVocGpu.product(
     s conv.Shape,
 ) gpu.Job
     at := SV_GPU_AT * 4
+    if pk := self.pk
+        flags := PC_OUT + (if s.res then PC_RES else 0) + (if s.bias then PC_BIAS else 0)
+        return pk.job(
+            PconvBufs(w: c.w, x: x, bias: c.b, sa: c.b, sib: c.b, sc: c.b, res: res, out: out, act: out, res_at: at, out_at: at),
+            PconvShape(
+                n: s.n,
+                heads: s.heads,
+                taps: s.k / s.ch,
+                ch: s.ch,
+                step: s.step,
+                xbase: s.xbase,
+                rj: s.rj,
+                ostride: s.ostride,
+                om: s.om,
+                oa: s.oa,
+                orows: s.orows,
+                pw: s.pw,
+                flags: flags,
+            ),
+        )
     if self.mm.is_empty()
         j := self.tiles(c).job(c.w, x, c.b, c.b, c.b, res, out, s)
         return gpu.Job(
@@ -407,14 +450,14 @@ fn SvVocGpu.conv_job(
     self.product(c, x, res, out, s)
 
 ## Upsampler `c` by `u` of the `n` rows of `x` into `out`.
-fn SvVocGpu.up_job(self, c SvGpuConv, x gpu.Buffer, n int, u int, out gpu.Buffer) gpu.Job
+fn SvVocGpu.up_job(self, c SvGpuConv, x gpu.Buffer, from int, n int, u int, out gpu.Buffer) gpu.Job
     co := c.heads / u
     s := conv.Shape(
         n: n + 1,
         heads: c.heads,
         k: 2 * c.ci,
         step: c.ci,
-        xbase: SV_GPU_AT - c.ci,
+        xbase: SV_GPU_AT + (from - 1) * c.ci,
         ch: c.ci,
         rj: c.ci,
         ostride: co,
@@ -439,15 +482,26 @@ fn SvVocGpu.act_job(self, f gpu.Buffer, x gpu.Buffer, n int, ch int, out gpu.Buf
         offs: [at, 0, at],
     )
 
-## Adds the `n` rows of `x` to `out` (over it when `first`), divided by `div`, zeros in the row after.
-fn SvVocGpu.sum_job(self, x gpu.Buffer, n int, ch int, first bool, div int, out gpu.Buffer) gpu.Job
+## Adds `n` rows of `x`, from row `xr`, to `out`'s from row `outr` (over them when `first`), divided by `div`, zeros in the
+## row after.
+fn SvVocGpu.sum_job(
+    self,
+    x gpu.Buffer,
+    xr int,
+    n int,
+    ch int,
+    first bool,
+    div int,
+    out gpu.Buffer,
+    outr int,
+) gpu.Job
     at := SV_GPU_AT * 4
     gpu.Job(
         p: self.sum,
         bufs: [x, out],
         consts: [n * ch / 4, if first then 1 else 0, div],
         n: (n + 1) * ch / 4,
-        offs: [at, at],
+        offs: [at + xr * ch * 4, at + outr * ch * 4],
     )
 
 ## Runs `jobs`; with `SV_PROF=gpu` each alone, with a line of its time.
@@ -469,48 +523,68 @@ fn SvVocGpu.go(self, jobs List[gpu.Job]) ! Fail
 ## Frames a pass runs in one command buffer; a longer one waits after every stage, so no command buffer runs for seconds.
 SV_GPU_ONE := 256
 
-## `nf` frames of mels in the buffers `b` to samples.
-fn SvVocGpu.pass(self, b SvGpuBufs, mel List[float], nf int) List[float] ! Fail
+## Rows a stage's output reaches: for each dilation, two activations (6 rows) and two convolutions of 11 taps.
+SV_GPU_REACH := 96
+
+## How stage `i`, of `n` rows, is cut: `SV_GPU_SLICE` is the bytes of a layer in a window (0, whole
+## layers, without the packed products: untried there). Windows start
+## at rows whose bytes are a multiple of 256, an offset a buffer can take, 24 channels wide.
+fn SvVocGpu.cut(self, i int, n int) PconvCut
+    size := (env.get("SV_GPU_SLICE") else (if self.pk == none then "0" else "1500000")).to_int() else 0
+    pconv_cut(n, self.chans[i], SV_GPU_REACH, 8 * self.rates[i], size)
+
+## `nf` frames of mels in the buffers `b0` to samples. A stage runs in windows of its rows whose layers stay in the GPU's
+## cache; only its input and output are whole. The samples are the same as with whole layers, to the bit.
+fn SvVocGpu.pass(self, b0 SvGpuBufs, mel List[float], nf int) List[float] ! Fail
+    mut b := b0
     u8s := sv_gpu_bytes(mel, nf * self.mels, SV_GPU_PAD * self.mels)
-    b.a.put_range(SV_GPU_AT * 4, u8s, 0, u8s.len())
+    b.next.put_range(SV_GPU_AT * 4, u8s, 0, u8s.len())
     mut jobs := [
-        self.conv_job(self.pre, b.a, nf, 1, b.t, false, b.t),
-        self.sum_job(b.t, nf, self.pre.heads, true, 1, b.acc),
+        self.conv_job(self.pre, b.next, nf, 1, b.t, false, b.t),
+        self.sum_job(b.t, 0, nf, self.pre.heads, true, 1, b.acc, 0),
     ]
     mut n := nf
     nb := self.dils.len() / self.ups.len()
     for i in 0..self.ups.len()
         ch := self.chans[i]
-        jobs.push(self.up_job(self.ups[i], b.acc, n, self.rates[i], b.x))
-        n *= self.rates[i]
-        for k in i * nb..(i + 1) * nb
-            for j in 0..self.dils[k].len()
-                from := if j == 0 then b.x else b.r
-                jobs.push(self.act_job(self.a1[k][j], from, n, ch, b.a))
-                jobs.push(self.conv_job(self.c1[k][j], b.a, n, self.dils[k][j], b.t, false, b.t))
-                jobs.push(self.act_job(self.a2[k][j], b.t, n, ch, b.a))
-                jobs.push(self.conv_job(self.c2[k][j], b.a, n, 1, from, true, b.r))
-            jobs.push(self.sum_job(
-                b.r,
-                n,
-                ch,
-                k == i * nb,
-                if k == (i + 1) * nb - 1 then nb else 1,
-                b.acc,
-            ))
+        u := self.rates[i]
+        n *= u
+        cut := self.cut(i, n)
+        for q in 0..cut.windows()
+            w := cut.at(q)
+            m := cut.rows
+            jobs.push(self.up_job(self.ups[i], b.acc, w.0 / u, m / u, u, b.x))
+            for k in i * nb..(i + 1) * nb
+                for j in 0..self.dils[k].len()
+                    from := if j == 0 then b.x else b.r
+                    jobs.push(self.act_job(self.a1[k][j], from, m, ch, b.a))
+                    jobs.push(self.conv_job(self.c1[k][j], b.a, m, self.dils[k][j], b.t, false, b.t))
+                    jobs.push(self.act_job(self.a2[k][j], b.t, m, ch, b.a))
+                    jobs.push(self.conv_job(self.c2[k][j], b.a, m, 1, from, true, b.r))
+                jobs.push(self.sum_job(
+                    b.r,
+                    w.1 - w.0,
+                    w.2 - w.1,
+                    ch,
+                    k == i * nb,
+                    if k == (i + 1) * nb - 1 then nb else 1,
+                    b.next,
+                    w.1,
+                ))
+        b = SvGpuBufs(acc: b.next, next: b.acc, x: b.x, r: b.r, a: b.a, t: b.t)
         if nf > SV_GPU_ONE
             self.go(jobs)?
             jobs = []
-    jobs.push(self.act_job(self.post_act, b.acc, n, self.post.ci, b.a))
+    jobs.push(self.act_job(self.post_act, b.acc, n, self.post.ci, b.next))
     # The samples go to the start of their buffer, where `read_f32` reads.
-    y := self.conv_job(self.post, b.a, n, 1, b.t, false, b.t)
+    y := self.conv_job(self.post, b.next, n, 1, b.t, false, b.t)
     jobs.push(gpu.Job(
         p: y.p,
         bufs: y.bufs,
         consts: y.consts,
         n: y.n,
         tg: y.tg,
-        offs: [0, 0, 0, 0, 0, 0, 0],
+        offs: [],
     ))
     self.go(jobs)?
     b.t.read_f32(n).map(|v| v.max(-1.0).min(1.0))
@@ -530,21 +604,25 @@ pub fn SvVocGpu.run_many(self, ms List[List[float]], nfs List[int]) List[List[fl
     mut top := 1
     for n in nfs
         top = top.max(n)
-    # The numbers of the largest layer.
-    mut size := top * self.pre.heads
+    # The numbers of the largest whole layer, and of the largest window of one. The samples and the first convolution's
+    # output go through a window's layer too.
+    mut whole := top * self.pre.heads
+    mut part := whole
     mut n := top
     for i in 0..self.ups.len()
         n *= self.rates[i]
-        size = size.max(n * self.chans[i])
-    size += 2 * SV_GPU_AT + 64 * self.pre.heads
+        whole = whole.max(n * self.chans[i])
+        # A shorter segment may be cut where a longer one is not, never into longer windows.
+        part = part.max(self.cut(i, n).rows * self.chans[i])
+    part = part.max(n)
     mut bs := List[gpu.Buffer]()
-    for _i in 0..5
-        b := sv_gpu_buf(self.dev, size) else err
+    for i in 0..6
+        b := sv_gpu_buf(self.dev, (if i < 2 then whole else part) + 2 * SV_GPU_AT + 64 * self.pre.heads) else err
             for q in bs
                 q.release()
             return Fail(msg: err.msg)
         bs.push(b)
-    b := SvGpuBufs(x: bs[0], r: bs[1], acc: bs[2], a: bs[3], t: bs[4])
+    b := SvGpuBufs(acc: bs[0], next: bs[1], x: bs[2], r: bs[3], a: bs[4], t: bs[5])
     mut out := List[List[float]]()
     mut why := ""
     # `SV_GPU_FAIL=1` fails the last segment, to try the caller's way back to the CPU.
@@ -562,7 +640,7 @@ pub fn SvVocGpu.run_many(self, ms List[List[float]], nfs List[int]) List[List[fl
     if why != ""
         return Fail(msg: why)
     if (env.get("SV_PROF") else "") == "1"
-        io.eprint("vocoder on {self.dev.name()}: {ms.len()} segments, {5 * size * 4 / 1000000} MB of layers, {time.since_ms(t0)} ms")
+        io.eprint("vocoder on {self.dev.name()}: {ms.len()} segments, {(2 * whole + 4 * part) * 4 / 1000000} MB of layers, {time.since_ms(t0)} ms")
     out
 
 ## The vocoder on the GPU, or nothing (said on stderr) where it can't run there.
@@ -592,8 +670,14 @@ using namespace metal;
     a0 = o0 * d0 + o1 * d1;
 static inline float4 sv_snake(float4 v, float4 ae, float4 ib) \{
     v = v * 2.0f;
+    // sin(pi a)^2 to 4e-7 by a polynomial: std.gpu compiles with precise mathematics, where sin() costs several times this
     float4 a = v * ae;
-    float4 s = sin((a - rint(a)) * 3.14159265359f);
+    float4 r = a - rint(a);
+    float4 q = r * r;
+    float4 s = q * 0.07722016423940659f + float4(-0.5980451703071594f);
+    s = s * q + float4(2.5500314235687256f);
+    s = s * q + float4(-5.1677069664001465f);
+    s = (s * q + float4(3.141592502593994f)) * r;
     return v + s * s * ib;
 }
 kernel void sv_act_f32(
