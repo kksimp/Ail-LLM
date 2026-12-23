@@ -1424,7 +1424,8 @@ fn scan2_heads32(
     ng := s.n_group
     n := (h1 - h0) * hd * ds
     mut ns := List[f32]()
-    ns.reserve(n)
+    # And the room a step in place takes after it (`scan2_inplace32`).
+    ns.reserve(n + hd)
     mut acc := [0.0.to_f32() for _p in 0..hd]
     mut xdt := [0.0.to_f32() for _p in 0..hd]
     mut col := [0.0.to_f32() for _p in 0..hd]
@@ -2011,22 +2012,13 @@ fn scan2_fused_all(
     ssm_home(st)
     di := s.d_inner
     nh := s.rank
-    bcc, cbc := conv_part(s, st, proj, di, di, ssm_channels(s))
+    bc := scan2_bc(s, st, proj, ssm_channels(s))
     np := ssm_parts().min(nh)
-    rs := [scan2_fused(s, st, proj, bcc, sp, p, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
-    mut parts := List[ref SsmPart]()
-    mut conv := List[float]()
-    conv.reserve(ssm_channels(s) * (s.d_conv - 1))
-    mut y := List[float]()
-    y.reserve(di)
+    rs := [scan2_fused(s, st, proj, bc.bc, sp, p, p * nh / np, (p + 1) * nh / np) par for p in 0..np]
     # Each part's lists read through its cell: a tuple taken apart would be
     # copied first.
-    for r in rs
-        parts.push(r.part)
-        conv.extend(r.conv)
-        y.extend(r.y)
-    conv.extend(cbc)
-    (y, ref SsmState(conv: conv, s: [], rows: parts, rd: s.d_state, cols: di / nh))
+    t := scan2_joined(s, rs, bc, 0, np)
+    (t.y, t.st)
 
 ## A part's results in `scan2_fused_all`: its scan part, its channels'
 ## convolution state and its gated outputs, in a cell so that the join reads
@@ -2059,6 +2051,83 @@ fn scan2_fused(
     y0 := part_y0(part, (h1 - h0) * hd * s.d_state)
     ys := part.v[y0..y0 + nx]
     ref Scan2Out(part: part, conv: cs, y: silu_gate(proj, c0, ys, s.act32))
+
+## A token's convolved B and C and what their convolution keeps (`conv_part`),
+## in a cell that the parts' tasks read.
+struct Scan2Bc
+    bc List[float]
+    conv List[float]
+
+fn scan2_bc(s Ssm, st ref SsmState, proj List[float], nc int) ref Scan2Bc
+    bc, conv := conv_part(s, st, proj, s.d_inner, s.d_inner, nc)
+    ref Scan2Bc(bc: bc, conv: conv)
+
+## A token's gated outputs and its state after it (`scan2_joined`).
+struct Scan2Tok
+    y List[float]
+    st ref SsmState
+
+## The `np` parts of one token from `rs[at]` on, joined as `scan2_fused_all`
+## joins them, `bc` its B and C.
+fn scan2_joined(s Ssm, rs List[ref Scan2Out], bc ref Scan2Bc, at int, np int) ref Scan2Tok
+    mut parts := List[ref SsmPart]()
+    mut conv := List[float]()
+    conv.reserve(ssm_channels(s) * (s.d_conv - 1))
+    mut y := List[float]()
+    y.reserve(s.d_inner)
+    for r in rs[at..at + np]
+        parts.push(r.part)
+        conv.extend(r.conv)
+        y.extend(r.y)
+    conv.extend(bc.conv)
+    ref Scan2Tok(
+        y: y,
+        st: ref SsmState(conv: conv, s: [], rows: parts, rd: s.d_state, cols: s.d_inner / s.rank),
+    )
+
+## Whether every token of a pass is of another stream (`owner` ascends).
+fn lone_tokens(owner List[int]) bool
+    for t in 1..owner.len()
+        if owner[t] == owner[t - 1]
+            return false
+    true
+
+## `ssm_mid` of a Mamba-2 layer for one token of each of several streams,
+## `sts[t]` and `projs[t]` those of stream `t`: the parts of all of them in
+## one parallel region (`scan2_fused`), so that the workers wait once a layer
+## and not once a stream, and mostly keep to one stream's state. The numbers
+## and states `ssm_mid` gives.
+fn ssm2_streams(
+    m Model,
+    s Ssm,
+    sts List[ref SsmState],
+    projs List[List[float]],
+)(List[List[float]], List[ref SsmState])
+    di := s.d_inner
+    nh := s.rank
+    nc := ssm_channels(s)
+    n := sts.len()
+    np := ssm_parts().min(nh)
+    for st in sts
+        ssm_home(st)
+    bcs := [scan2_bc(s, sts[t], projs[t], nc) par for t in 0..n]
+    sps := [dt_softplus(s, p, di + nc) for p in projs]
+    rs := [
+        scan2_fused(
+            s,
+            sts[j / np],
+            projs[j / np],
+            bcs[j / np].bc,
+            sps[j / np],
+            j % np,
+            j % np * nh / np,
+            (j % np + 1) * nh / np,
+        ) par
+        for j in 0..n * np
+    ]
+    outs := [scan2_joined(s, rs, bcs[t], t * np, np) par for t in 0..n]
+    ys := [ssm2_norm(m, s, o.y) par for o in outs]
+    (ys, [o.st for o in outs])
 
 ## The width of the convolution `ssm2_tok` takes.
 SSM_TOK_TAPS := 4
@@ -2582,15 +2651,22 @@ fn ssm_layer_multi(
             for t in 0..nt
                 if keep[t]
                     pend[t][li] = nsts[t]
+    elif s.v2 and lone_tokens(owner)
+        # One token a stream: every stream's step in one parallel region.
+        ys2, nsts := ssm2_streams(m, s, [caches[o].ss[li] for o in owner], projs)
+        ys = ys2
+        for t in 0..nt
+            caches[owner[t]].ss[li] = nsts[t]
+            pend[t][li] = nsts[t]
     else
         for t in 0..nt
             y, nst := ssm_mid(m, s, caches[owner[t]].ss[li], projs[t])
             ys.push(y)
             caches[owner[t]].ss[li] = nst
-            if keep.is_empty() or keep[t]
+            if owner.count(|o| o == owner[t]) > 1
                 # Kept for the token: the pass's next token must not step it in place.
                 nst.shared = true
-                pend[t][li] = nst
+            pend[t][li] = nst
     mut ms := matvecs_k_ns(m.d, [s.out], m.bf, ys, mut ns)[0]
     if s.attn
         aw := ssm_att_multi(m, l, hs, mut caches, li, owner, at, cs, sn, mut ns)

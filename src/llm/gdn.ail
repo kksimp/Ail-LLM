@@ -1258,20 +1258,79 @@ fn gdn_fuses(g Gdn, st ref GdnState) bool
 ## only the inputs' push is left to one thread. The numbers are those of
 ## `gdn_advance` and `gdn_gate_out`.
 fn gdn_token32(g Gdn, p List[List[float]], st ref GdnState, eps float) List[float]
+    gb := gdn_tok_in(g, p, st)
+    ys := gdn_heads_tok(g, mut st.s32, mut st.hist32, st.n - st.h0, gb, p[1], eps)
+    gdn_tok_done(g, st)
+    ys
+
+## A token's inputs pushed on the histories of `st`; its gates, then its rates.
+fn gdn_tok_in(g Gdn, p List[List[float]], st ref GdnState) List[float]
     gdn_hmode(g, st)
     # As `gdn_r32` and `gdn_hpush` round it.
     st.hist32.push([x.to_f32() for x in p[0]])
     st.gb.extend(gdn_gb(g, p[2]))
     gdn_to32(g, st)
     at := (st.n - st.h0) * gdn_gbw(g)
-    gb := st.gb[at..at + 2 * g.nv]
-    ys := gdn_heads_tok(g, mut st.s32, mut st.hist32, st.n - st.h0, gb, p[1], eps)
+    st.gb[at..at + 2 * g.nv]
+
+## Moves `st` past the token its heads have taken, with a copy where one is due.
+fn gdn_tok_done(g Gdn, st ref GdnState)
     st.n += 1
     if st.un >= 0 and st.n - st.un > GDN_UNDO
         gdn_un_drop(st)
     if gdn_copy_due(st, st.n)
         gdn_keep_s(st, st.n, g.dc - 1)
-    ys
+
+## `gdn_token32` for one token of each of several streams (`ps[t]` on
+## `sts[t]`): the heads of all of them in one parallel loop, so that the
+## workers wait once a layer and not once a stream. The same numbers.
+fn gdn_tokens32(
+    g Gdn,
+    ps List[List[List[float]]],
+    sts List[ref GdnState],
+    eps float,
+) List[List[float]]
+    n := sts.len()
+    nv := g.nv
+    le := if g.l2 > 0.0 then g.l2 else eps
+    scale := 1.0 / g.hv.to_float().sqrt()
+    gbs := [gdn_tok_in(g, ps[t], sts[t]) for t in 0..n]
+    # Each stream's last inputs and its heads' states, moved here (pops: no
+    # copy), the last first, and back after the loop.
+    mut rows := List[List[f32]]()
+    mut heads := List[List[f32]]()
+    for st in sts
+        for _i in 0..4
+            rows.push(st.hist32.pop() else [])
+        for _h in 0..nv
+            heads.push(st.s32.pop() else [])
+    mut outs := [List[float]() for _j in 0..n * nv]
+    par for j in 0..n * nv
+        t := j / nv
+        h := nv - 1 - j % nv
+        outs[j] = gdn_head_tok(
+            g,
+            mut heads[j],
+            rows[4 * t + 3],
+            rows[4 * t + 2],
+            rows[4 * t + 1],
+            rows[4 * t],
+            h,
+            gbs[t][h],
+            gbs[t][nv + h],
+            ps[t][1],
+            le,
+            eps,
+            scale,
+        )
+    for k in 0..n
+        t := n - 1 - k
+        for _h in 0..nv
+            sts[t].s32.push(heads.pop() else [])
+        for _i in 0..4
+            sts[t].hist32.push(rows.pop() else [])
+        gdn_tok_done(g, sts[t])
+    [[outs[(t + 1) * nv - 1 - h] for h in 0..nv].flatten() for t in 0..n]
 
 ## `gdn_head_tok` of every value head on the pool, position `i` of the
 ## history `hist` (both lent out of their cell, no copy), its gates and then
@@ -2248,8 +2307,12 @@ fn rec_layer_multi(
                 cfg.eps,
             )
         else
-            for j in 0..nt
-                ys.push(gdn_token(g, pjs[j], caches[owner[j]].gdn[li], cfg.eps))
+            sts := [caches[o].gdn[li] for o in owner]
+            if lone_tokens(owner) and sts.all(|st| gdn_fuses(g, st))
+                ys = gdn_tokens32(g, pjs, sts, cfg.eps)
+            else
+                for j in 0..nt
+                    ys.push(gdn_token(g, pjs[j], sts[j], cfg.eps))
         return gdn_tail(m, l, xs, ys, mut ns)
     xs
 
@@ -2553,6 +2616,10 @@ fn gdn_test_layer(g Gdn) Layer
         l := gdn_test_layer(g)
         a := ref new_gdn_state(l)
         b := ref new_gdn_state(l)
+        d := ref new_gdn_state(l)
+        e := ref new_gdn_state(l)
+        mut last := List[List[float]]()
+        mut ye := List[float]()
         for t in 0..70
             p := [
                 [((t * 13 + i * 5) % 11).to_float() / 5.3 - 1.0 for i in 0..40],
@@ -2560,12 +2627,25 @@ fn gdn_test_layer(g Gdn) Layer
                 [((t * 3 + i * 2) % 9).to_float() / 4.0 - 1.0 for i in 0..8],
             ]
             assert_eq(gdn_fuses(g, a), t >= 3)
+            # Two streams at once, the second a token behind.
+            if t > 40
+                yd := gdn_tokens32(g, [p, last], [d, e], 0.000001)
+                assert_eq(yd[1], ye)
+                ye = yd[0]
+            else
+                ye = gdn_token(g, p, d, 0.000001)
+                if t > 0
+                    _y := gdn_token(g, last, e, 0.000001)
+            last = p
             ya := gdn_token(g, p, a, 0.000001)
+            assert_eq(ya, ye)
             gdn_catch_up(g, b, 0.000001)
             n := gdn_push(g, p, b)
             assert_eq(ya, gdn_gate_out(g, gdn_advance(g, b, n, 0.000001), p[1], 0.000001))
         assert_eq(gdn_s(a), gdn_s(b))
+        assert_eq(gdn_s(a), gdn_s(d))
         assert_eq(gdn_flat(a, 0, gdn_hlen(a)), gdn_flat(b, 0, gdn_hlen(b)))
+        assert_eq(gdn_flat(a, 0, gdn_hlen(a)), gdn_flat(d, 0, gdn_hlen(d)))
         assert(a.gb == b.gb and a.n == b.n and a.h0 == b.h0 and a.ckp == b.ckp)
         assert_eq(gdn_ck_at(a, 1), gdn_ck_at(b, 1))
 
