@@ -1210,8 +1210,8 @@ Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
 token give the same bits as each other, inside the mode, but not the default path's (outputs within
-about 5e-6 relative; greedy tokens may part where two are close). The options that reshape scores (a
-cap, a window, ALiBi, sinks) keep the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
+about 5e-6 relative; greedy tokens may part where two are close). Attention sinks (gpt-oss) take their
+share after each head: `attend_f16` also gives a row's largest score and sum. ALiBi keeps the default path. Measured on 4 cloud threads, `--act 8`: 993 tokens
 71.6 to 88.8 tok/s, 4,452 tokens 49.2 to 80.3 tok/s (processor time 290 s to 181 s; attention 41.3 s to
 9.2 s); 2026-12-13, 1.5B Q4_K_M `--act 8` on 4 cloud threads, single precision as the 8-bit default:
 2,042 tokens 81 to 111 tok/s, 4,086 tokens 57 to 80 (decode at that length 14.6 to 18.8), the same greedy
