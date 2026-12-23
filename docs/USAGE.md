@@ -1237,6 +1237,12 @@ lie beside it under their own names. The parts are mapped as one view; on Window
 instead, so join them there. `join` takes the path of the first part and writes OUT.gguf, which must not exist;
 it needs room on the disk for a second copy, and the parts can go afterwards.
 
+`--shard FILE,...` (or `--ple FILE,...`, the same option as in llama.cpp, any number of times) adds files
+from anywhere to the model, in every command: their tensors join the model's. A file whose only tensor is the table of
+per-layer embeddings (`per_layer_token_embd.weight`: Gemma 4's and Gemma 3n's `-PLE` files) takes the place of the
+model's own table, and the part of a split model that holds the table may then be missing. A tensor
+that is in two files otherwise is an error.
+
 The file is mapped, and its pages come in as the first prompt touches them. On Linux and Windows a file
 that is not in memory yet is also read from start to end, by a task beside the load and the prompt, up to
 three quarters of the free memory (Windows: 80% of the memory), so a first prompt waits less for the disk
