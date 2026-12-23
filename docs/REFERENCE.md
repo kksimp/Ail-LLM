@@ -293,6 +293,12 @@ exact and 32.1 ms with `--act 8`. The run before it ("chain 42", AIL 48ec4a51) h
 19.6 and 27.7 tok/s, prompts 23.0, 32.4, 27.5 and 38.4. Exact prompts are still under the
 seed 29b run (27.4 and 33.6 tok/s), reported on kksimp/ail issue 1698.
 
+GPU, longer prompts, 2026-12-10 (AIL ca3ce57e3, ail-llm da93911, `--gpu-token stdh --gpu-ctx 8192`, load 2.2 to 2.7): about
+800 tokens 737.3 and 738.0 tok/s, decode 90.8 and 90.8, footprint 1,433 MB; about 4,000 tokens 692.6 and 692.8, decode
+68.3 and 68.3. The day's earlier build 7ef290342 in one window with mlx-lm 0.32.2: 736.7 and 738.0 against 678.9 and 695.3
+at 800 tokens, 666.9 and 691.1 against 660.3 and 664.2 at 4,000, where mlx-lm's decode was 68.6 and 68.5 over 21 tokens;
+657.6 and 657.5 at 6,000 (mlx-lm not run).
+
 ## Mac (M2, 8 GB), Q4_K_M file
 
 The public 1.5B coder model as a Q4_K_M GGUF file (no GGUF of the trained model exists).
@@ -381,6 +387,7 @@ other engine ran in the same session.
 | stems of 180 s | 9.77 s | the options 8ff581be makes the default, median of 4 | demucs-mlx 10.6 s, one run | earlier the same day |
 | the same | 10.47 s | a69483f4, one run | as above | as above |
 | the same | 10.20, 10.22, 10.43, 10.19, 9.99 s | f7e737e9 | demucs-mlx 1.6.1: 10.90, 11.43, 10.97 s | same session, alternating |
+| the same, activations placed by lifetime (PR 597) | 10.07 s, median of 3; before 10.25 | 5daddae against 6b32ab9d | footprint 1.53 GB, before 1.93 | 2026-12-23, quiet Mac, alternating |
 | words of a 10.4 s clip | 3.89, 2.78 s | 3dfe958a | mlx-whisper 0.4.3: 8.24, 8.31 s | same session |
 | words of a 90 s song | 26.5, 26.8 s | a7d24c74 | mlx-whisper 29.2, 26.5 s | same session |
 | the same, no fallback | 13.9 s | a7d24c74, one run | mlx-whisper 18.2 s | same session |
