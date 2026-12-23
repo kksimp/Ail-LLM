@@ -54,8 +54,9 @@ pub fn mlx_arch(model_type str) str
         "inkling2_loop_text" => "inkling2_loop"
         "laguna" => "laguna"
         # Phi 3 and 4, Hunyuan, LFM2 (mlx_small.ail); DeepSeek 2 and 3 and
-        # GLM 4.7 Flash (mlx_mla.ail).
-        _ => MLX_SMALL.get(model_type) else (MLX_MLA.get(model_type) else "")
+        # GLM 4.7 Flash (mlx_mla.ail); Nemotron-H and Granite 4.0
+        # (mlx_ssm.ail).
+        _ => MLX_SMALL.get(model_type) else (MLX_MLA.get(model_type) else (MLX_SSM.get(model_type) else ""))
 
 ## The MLX `model_type`s of the plain decoder's own loader (`load_model`):
 ## Qwen 2's and Llama's layout, nothing more in a layer.
@@ -80,6 +81,8 @@ pub fn mlx_why(c Json) str
             return mlx_mla_why(tc, mt)
         if mt == "laguna"
             return mlx_lag_why(tc, mt)
+        if MLX_SSM.contains(mt)
+            return mlx_ssm_why(tc, mt)
         if mlx_arch(mt) == "mistral3"
             return mlx_m3_why(tc, mt)
         if mlx_arch(mt) == "gemma3n"
@@ -167,7 +170,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     text := fs.read_text("{dir}/config.json") else return Fail(msg: "cannot read {dir}/config.json")
     top := parse_json(text) else return Fail(msg: "{dir}/config.json is not JSON")
     mt := top.str("model_type") else return Fail(msg: "{dir}/config.json: no model_type")
-    arch := mlx_arch(mt)
+    ssm := MLX_SSM.contains(mt)
+    arch := if ssm then mlx_ssm_arch(top, mt) else mlx_arch(mt)
     if arch == ""
         return Fail(msg: "{dir}: MLX model_type {mt} is not read as a GGUF file")
     fit_config(top)?
@@ -198,7 +202,7 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     group.low = mw.low
     # The language model's tensors, under any of MLX's prefixes.
     pre := mlx_prefix(h)?
-    last := if q4 then "{pre}hyper_connection_mixer.hc_norm.weight" elif is_lfm(arch) then "{pre}embedding_norm.weight" else "{pre}norm.weight"
+    last := if q4 then "{pre}hyper_connection_mixer.hc_norm.weight" elif is_lfm(arch) then "{pre}embedding_norm.weight" elif mt == "nemotron_h" then "{pre}norm_f.weight" else "{pre}norm.weight"
     ft := need(h, last)?.dtype
     if ft != "BF16" and ft != "F16"
         return Fail(msg: "{last}: expected BF16 or F16, found {ft}")
@@ -208,7 +212,7 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
     g.hf_heads = true
     g.d_map = mw.mapped
     g.d_path = if mw.own then "{dir}/model.safetensors" else ""
-    n_layers := member_int(c, "num_hidden_layers") else return Fail(msg: "config: no num_hidden_layers")
+    n_layers := if mt == "nemotron_h" then hyb_kinds(c).len() else (member_int(c, "num_hidden_layers") else return Fail(msg: "config: no num_hidden_layers"))
     dim := member_int(c, "hidden_size") else return Fail(msg: "config: no hidden_size")
     heads := member_int(c, "num_attention_heads") else return Fail(msg: "config: no num_attention_heads")
     if heads < 1
@@ -268,6 +272,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
         mlx_mla_meta(mut g, c, mla_split(h, pre))
     if arch == "laguna"
         mlx_lag_meta(mut g, c, hd)
+    if ssm
+        mlx_ssm_meta(mut g, c, arch)
     if glim
         mlx_glim_meta(mut g, c, n_layers, hd)
     if q4
@@ -285,7 +291,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
         set_ints(mut g, "mlx.eos_token_ids", eoss)
     # The tensors: one table from MLX's names to the converter's.
     mut ts := List[(str, str)]()
-    ts.push(("{pre}embed_tokens", "token_embd"))
+    ts.push((if mt == "nemotron_h" then "{pre}embeddings" else "{pre}embed_tokens", "token_embd"))
+    experts := (mlx_expert_count(c) else 0) > 0
     if q4
         hm := "{pre}hyper_connection_mixer."
         ts.push(("{hm}hc_norm.weight", "output_hc_norm.weight"))
@@ -315,6 +322,8 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
             ts.extend(mlx_mla_names(a, b))
         if arch == "laguna"
             ts.extend(mlx_lag_names(a, b))
+        if ssm
+            ts.extend(mlx_ssm_names(a, b, mt, experts))
         ts.extend([
             ("{a}input_layernorm.weight", "{b}attn_norm.weight"),
             (
@@ -390,8 +399,10 @@ pub fn mlx_gguf(dir str)(bytes, Gguf) ! Fail
             g.tensors[name] = TensorInfo(dtype: "F32", shape: [v.len()], off: -1, nbytes: 4 * v.len())
             g.names.push(name)
     for i in 0..n_layers
-        for s in [("mlp", "switch_mlp"), ("block_sparse_moe", "switch_mlp"), ("experts", "switch_glu"), ("feed_forward", "switch_mlp")]
+        for s in [("mlp", "switch_mlp"), ("block_sparse_moe", "switch_mlp"), ("experts", "switch_glu"), ("feed_forward", "switch_mlp"), ("mixer", "switch_mlp")]
             mlx_experts(d, bf, h, mut g, "{pre}layers.{i}.{s.0}", s.1, "blk.{i}", mlx_expert_count(c) else 0, group, ft)?
+    if ssm
+        mlx_ssm_cut(mut g, n_layers, experts)
     if q4
         mlx_q4_rest(d, bf, h, mut g, pre, n_layers, group, ft)?
     (d, g)
@@ -415,17 +426,21 @@ fn mlx_experts(
     group MlxGroups,
     half str,
 ) ! Fail
-    stacked := h.contains("{src}.{st}.down_proj.weight")
+    # Experts with no gate (Nemotron-H's): `fc1` up and `fc2` down, the gate's
+    # places those of the up matrix, which the loader reads for both.
+    plain := h.contains("{src}.{st}.fc2.weight")
+    stacked := plain or h.contains("{src}.{st}.down_proj.weight")
     if not stacked and not h.contains("{src}.experts.0.down_proj.weight")
         return
     mut xo := [0 for _i in 0..9 * n]
     kinds := ["gate", "up", "down"]
+    parts := if plain then ["fc1", "fc1", "fc2"] else ["gate_proj", "up_proj", "down_proj"]
     for k in 0..3
         name := "{p}.ffn_{kinds[k]}_exps"
         mut m0 := List[QLin]()
         for e in 0..n
             m := if stacked
-                mlx_qlin_at(d, bf, h, "{src}.{st}.{kinds[k]}_proj", group, half, e, n)?
+                mlx_qlin_at(d, bf, h, "{src}.{st}.{parts[k]}", group, half, e, n)?
             else
                 mlx_qlin(d, bf, h, "{src}.experts.{e}.{kinds[k]}_proj", group, half)?
             if m.bias.len() > 0
@@ -443,6 +458,8 @@ fn mlx_experts(
         # The rows of all the experts, for the loader's checks; a product
         # takes an expert's from `Moe.xo`.
         q.rows = n * q.rows
+        if plain and k == 0
+            continue
         g.mlx[name] = q
         g.tensors["{name}.weight"] = TensorInfo(dtype: "MLX", shape: [q.rows, q.cols], off: q.woff, nbytes: 0)
         g.names.push("{name}.weight")
@@ -527,6 +544,8 @@ fn mlx_unread(h Map[str, TensorInfo], pre str, ts List[(str, str)]) str
     assert_eq(mlx_head(Map[str, TensorInfo](), "model."), none)
 
 fn mlx_prefix(h Map[str, TensorInfo]) str ! Fail
+    if h.contains("backbone.norm_f.weight")
+        return "backbone."
     for p in ["language_model.model.", "model.language_model.", "model."]
         if h.contains("{p}norm.weight") or h.contains("{p}embedding_norm.weight") or h.contains("{p}hyper_connection_mixer.hc_norm.weight")
             return p
@@ -615,7 +634,7 @@ fn set_ints(mut g Gguf, key str, v List[int])
         "\{\"model_type\": \"gemma4\", \"text_config\": \{\"rope_parameters\": \{\"full_attention\": \{\"rope_type\": \"yarn\"}}}}",
         "\{\"model_type\": \"qwen3\", \"rope_scaling\": \{\"type\": \"mrope\", \"mrope_section\": [16, 24, 24]}}",
         "\{\"model_type\": \"qwen3_vl\", \"text_config\": \{\"use_sliding_window\": true}}",
-        "\{\"model_type\": \"granitemoehybrid\"}",
+        "\{\"model_type\": \"falcon_h1\"}",
         "\{\"model_type\": \"llama\", \"rope_scaling\": \{\"type\": \"linear\", \"factor\": 2.0}}",
         "\{\"model_type\": \"qwen3\", \"rope_scaling\": \{\"type\": \"yarn\", \"factor\": 4.0}}",
         "\{\"model_type\": \"qwen2\", \"use_sliding_window\": true}",
