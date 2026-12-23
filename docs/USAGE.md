@@ -209,8 +209,8 @@ stacked MLX matrix stays in its mapped parts and runs a product a part. On an M2
 2 to 4% slower decoding. `AIL_LLM_GPU_MAP=0` copies every matrix as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
 blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) runs too:
 its q and k rows are copied in Hugging Face's order at upload (the rest maps as it is).
-A GGUF file whose matrices are all Q4_K or Q6_K (a Q4_K_M file) runs in these two forms as
-well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
+A GGUF file in the K-quants, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, F16, BF16 or F32 runs in these
+two forms as well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's.
 
 The dense families run there through std.gpu.token's model options (AIL's std.gpu.62;
@@ -221,8 +221,9 @@ partial rotation (the q and k rows put so the rotated pairs are the device's, th
 at frequency 0), layers without positions (a table of zeros) and a rotation magnitude on every
 feature (joined to the attention's scale). A file whose graph needs more says why and stays on
 the CPU. A residual scale and layers without a norm before the attention or the MLP run through
-AIL's std.gpu.63, LayerNorm (with biases), parallel blocks and plain MLPs (GELU, ReLU squared)
-through std.gpu.64, ALiBi through std.gpu.65. Learned positions are added to the embedding row
+AIL's std.gpu.63, LayerNorm (with biases), parallel blocks and plain MLPs (both forms of GELU,
+ReLU, ReLU squared, SiLU) through std.gpu.64, ALiBi through std.gpu.65, and a mixture's experts
+through `TokenLayer.moe`. Learned positions are added to the embedding row
 before it goes to the device.
 `AIL_LLM_TOKEN_CPU=1` with such a file runs the device's plan on the CPU in double precision
 (the rows in the device's order, its tables, scale and window, the caches in half precision):
@@ -1274,6 +1275,9 @@ same bits alone, in a draft pass, in a prompt block or after a prefix file.
 are the same, and so are the prefix files. It needs single precision with no window chunks, ALiBi, sinks,
 8-bit cache or GPU forms, and it turns the chunked split of long attention (`AIL_LLM_ATT_SPLIT`) off.
 Measured on cloud x86-64 it is level with the default (Qwen2.5 3B, 18,149 tokens, 4 threads).
+The half cache keeps a layer's keys head by head inside each block of 16 positions when the model has four or more
+key heads and runs on the CPU, so a head reads one run of memory instead of 16 short ones; `AIL_LLM_KV_HEAD=0` keeps
+them position by position. The numbers, the prefix files and the memory are the same.
 Single precision is
 (AIL's `attend_f16`, type.bytes.65: scores with fused multiply-adds, an online softmax with a fixed
 `exp`, assembled for AVX2/FMA and NEON with the same bits): a prompt block's tiles (16 tokens) and one
@@ -3106,30 +3110,24 @@ compares): every start and end the same, 749 of the 752 ctc values the same and 
 0.001 (the model's sums in another order). Through Lyric Studio's whole fine
 pass (`studio words fine`, 806 words with ad-libs) every time matches `fa.py` and 3 ctc
 values differ in the third place. The convolutions, products and attention run in single
-precision (`std.audio.conv`, `scores32_f32`), norms, softmax and GELU in double.
+precision; the sums of the norms, GELU and the softmax are taken in double.
 
-Attention is one fused pass a head (`attend_f32`); the first convolution takes each block of
-256 frames' windows (10 taps padded to 16) against the 512 filters in one product, and its
-group norm runs by blocks of frames; GELU uses a rational erf in vector lanes (Eigen's
-single-precision erf in doubles, within 5e-8; `AIL_W2V_ERF=exact` takes `erf`); the layer
-products take tiles of about 320 KiB of tokens (`AIL_W2V_TOKB`). Speed on 4 x86-64 cores
-(cloud Xeon, 180 s of LibriVox speech, 32 line windows, 427 words): 19.0 s, from 36.7 s,
-PyTorch 11.0 s (12.2 s AVX2 only); every word time the same as before and as torchaudio's.
-Peak memory 0.83 GB, PyTorch 0.95 GB. `AIL_W2V_PROF=1` times each stage.
+On the CPU every number between two steps is a single, and every product is one `mm32_conv`
+(type.bytes.103) that reads its input where it lies. The convolutions are the same product: a
+window's taps are one row of it, so no window is copied out. The weights are packed once at load
+into panels of 16 rows, a few at a time, and their file pages given back (`fs.drop`), so they are
+in memory once. A task takes 96 rows by 256 outputs. The first convolution's group norm is over
+time, so its blocks of 256 frames are made again for each pass of the norm instead of keeping the
+whole output, and the last pass takes a block straight through the second convolution. Attention
+is one fused pass a head (`attend_full_f32`). GELU uses a rational erf in vector lanes (Eigen's
+single-precision erf in doubles, within 5e-8).
 
-The layer products run on AIL's register-tiled `mm32_panels` (type.bytes.100), with each
-weight packed once at load into panels of 16 rows: one chain of fused multiply-adds per
-number instead of `scores32_f32`'s 16 partial sums, so the log-probabilities move in the
-last bits. Every word time stays the same as torchaudio's on the speech take (427 of 427)
-and a sung carol (265 of 265), and ctc values stay within the reference's 0.001 rounding.
-Tiles are 48 tokens by 256 outputs (best on the PC; level with 96 on the cloud) (`AIL_W2V_PT`, `AIL_W2V_PO`). Loading
-packs a few weights at a time and gives their file pages back (`fs.drop`), so they are in memory once, and
-the first convolution makes its blocks again for each pass of its group norm instead of keeping the whole
-output. Peak on 4 cloud cores: 0.96 GB on the carol (windows of up to 21 s), 0.71 GB on the speech (8 s).
-The collector runs at half the live bytes, with 128 MB or more between two runs; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace that. The convolutions with 16k output channels and few
-taps a step (convs 1-6) run on the same register tiles inside `std.audio.conv`. `AIL_W2V_PANELS=0` keeps `scores32_f32`.
-Cloud, 4 cores: speech 22.7 -> 21.1 s, carol 17.7 -> 15.5 s. `--check` also prints the
-largest ctc difference.
+On a processor with AVX-512 the product has its own kernel, with the same bits; `AIL_AVX512=0`
+turns it off. `AIL_W2V_PROF=1` times each stage. The collector runs at half the live bytes, with
+128 MB or more between two runs; `AIL_GC_GOAL_MB` or `AIL_GC_GROWTH` in the environment replace
+that. `--check` also prints the largest ctc difference: every word time is the same as
+torchaudio's on a speech take (427 of 427) and a sung carol (265 of 265), and ctc values stay
+within the reference's 0.001 rounding.
 
 `--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
 through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and

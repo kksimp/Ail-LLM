@@ -348,13 +348,15 @@ def whisper_case(name, src, stem, mode, temperature=None):
     t = "" if temperature is None else f"-t{temperature}"
     want = ref("whisper", f"whisper-{stem}-{mode}{t}.json", src, d, mode, env={} if temperature is None else {"TEMPERATURE": str(temperature)})
     label = f"whisper {mode}{'' if temperature is None else f' at temperature {temperature}'} {name}"
-    if want is None or r.rc != 0:
+    if (want is None and not A.no_ref) or r.rc != 0:
         return report(label, (r.rc != 0) == (want is None) and not crashed(r), f"exit {r.rc}, reference {'failed' if want is None else 'ran'}: {tail(r)}", r.secs, r.mb)
     try:
         g = json.loads(r.out)
     except ValueError as e:
         return report(label, False, f"not JSON: {e}: {r.out[:200]}", r.secs, r.mb)
     open(os.path.join(OUT, f"whisper-{stem}-{mode}{t}.json"), "w").write(r.out)
+    if A.no_ref:
+        return
     w = json.load(open(want))
     ok, detail = same_words(g, w)
     report(label, ok, detail, r.secs, r.mb)
