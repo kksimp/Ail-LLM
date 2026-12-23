@@ -1,0 +1,205 @@
+## The histories of DeepSeek V4 and V4.1 (`Cache.conv`: `ds4_row`, `ds41_row`) in the forms of the attention cache.
+##
+## Their numbers: keys and the compressed blocks' keys are rounded as they enter a row, to half precision with
+## `--kv f16` and to AIL's Q8_0 blocks (32 numbers, one half-precision scale) with `--kv i8`, so an answer does not
+## depend on when a row is packed.
+##
+## Their size: a row (compressor outputs and gates beside the key) is read again only while its position is in the
+## window or its block, or the next one, is being compressed. After each part of a prompt the rows further back leave
+## (`hist_drop`, from the switch of winkv.ail) and each block's keys stay in packed form (`ConvHist.bk`, `ConvHist.bi`).
+## A cut back to a place whose rows are gone starts again (`conv_reach`).
+
+## The forms of a history's numbers (`hist_form`).
+HF_F64 := 0
+
+HF_F16 := 1
+
+HF_Q8 := 2
+
+## The rows kept before those the next token reads, and dropped at once.
+HIST_BACK := 256
+
+## The form of `c`'s histories.
+fn hist_form(c Cache) int
+    if c.i8 then HF_Q8 elif c.f16 then HF_F16 else HF_F64
+
+## The first `n` numbers of `xs` as form `hf` keeps them (`n` a multiple of 32 for `HF_Q8`).
+fn hist_vals(xs List[float], n int, hf int) List[float]
+    if hf == HF_F64
+        return xs[0..n]
+    if hf == HF_F16
+        return f16_vals(xs, 0, n)
+    mut o := List[u8]()
+    hist_q8(mut o, xs[0..n])
+    hist_unpack(bytes.from_list(o), 0, n, hf)
+
+## Appends `xs` as Q8_0 blocks: 32 numbers, a half-precision scale and an `i8` each. The scale is the largest
+## magnitude over 127, at least 2^-14 (`HIST_Q8_MIN`), so it comes back from a block's own numbers, and packing those
+## gives the same block.
+fn hist_q8(mut o List[u8], xs List[float])
+    for j in 0..xs.len() / 32
+        mut mx := 0.0
+        for i in 0..32
+            mx = mx.max(xs[32 * j + i].abs())
+        mut h := List[u8]()
+        h.push_f16_le((mx / 127.0).max(HIST_Q8_MIN))
+        s := bytes.from_list(h).f16_le(0)
+        o.push_f16_le(s)
+        for i in 0..32
+            o.push_i8(round_to(xs[32 * j + i] / s, Q8_MAX))
+
+HIST_Q8_MIN := 0.00006103515625
+
+## `xs`, numbers of form `hf` already, packed: `hist_unpack` gives them back.
+fn hist_pack(mut o List[u8], xs List[float], hf int)
+    if hf == HF_Q8
+        hist_q8(mut o, xs)
+    else
+        for x in xs
+            if hf == HF_F16
+                o.push_f16_le(x)
+            else
+                o.push_f64_le(x)
+
+## The bytes of `n` packed numbers.
+fn hist_bytes(n int, hf int) int
+    if hf == HF_Q8 then n / 32 * 34 elif hf == HF_F16 then 2 * n else 8 * n
+
+## The `n` numbers packed at byte `at` of `b`.
+fn hist_unpack(b bytes, at int, n int, hf int) List[float]
+    if hf == HF_F64
+        return [b.f64_le(at + 8 * i) for i in 0..n]
+    if hf == HF_F16
+        return b.f16s_le(at, n)
+    mut out := List[float]()
+    out.reserve(n)
+    for j in 0..n / 32
+        o := at + 34 * j
+        s := b.f16_le(o)
+        for i in 0..32
+            out.push(s * b.i8(o + 2 + i).to_float())
+    out
+
+## Numbers `at..at + n` of position `p`'s row in `h` (`w` numbers a row).
+fn hist_at(h ref ConvHist, p int, w int, at int, n int) List[float]
+    b := (p - h.h0) * w + at
+    h.v[b..b + n]
+
+## The key of block `j` (`r` positions a block): from `at` of the row that completes it, or once that row is gone from
+## the packed keys, the main ones or with `index` the indexer's.
+fn hist_block(h ref ConvHist, j int, r int, w int, at int, n int, index bool, hf int) List[float]
+    p := (j + 1) * r - 1
+    if p >= h.h0
+        return hist_at(h, p, w, at, n)
+    hist_unpack(if index then h.bi else h.bk, j * hist_bytes(n, hf), n, hf)
+
+## Drops the rows of `c`'s histories that no token from `c.pos` on reads, but for the last `HIST_BACK`.
+fn hist_drop(m Model, mut c Cache)
+    if m.win_head < 0
+        return
+    if d := m.ds4
+        w := ds4_row(d)
+        for li in 0..c.conv.len()
+            dl := d.layers[li]
+            hist_drop_layer(
+                c.conv[li],
+                c.pos,
+                w,
+                dl.ratio,
+                d.win,
+                0,
+                if dl.comp != none then (5 * d.hd, d.hd) else (0, 0),
+                if dl.icomp != none then (6 * d.hd + 4 * d.ihd, d.ihd) else (0, 0),
+                hist_form(c),
+            )
+    if d := m.ds41
+        hd := m.cfg.hd
+        w := ds41_row(d, hd)
+        for li in 0..c.conv.len()
+            dl := d.layers[li]
+            src := dl.ckv != none
+            hist_drop_layer(
+                c.conv[li],
+                c.pos,
+                w,
+                dl.ratio,
+                d.win,
+                d.ngram,
+                if src then (3 * hd, hd) else (0, 0),
+                if src then (4 * hd, d.ihd) else (0, 0),
+                hist_form(c),
+            )
+
+## `hist_drop` of one layer at position `pos`: `r` positions a block (0 for none), a window of `win`, `ng` earlier
+## tokens read, the place and width of a completed block's keys in its row (`ck`, `ik`; width 0 for none).
+fn hist_drop_layer(
+    h ref ConvHist,
+    pos int,
+    w int,
+    r int,
+    win int,
+    ng int,
+    ck (int, int),
+    ik (int, int),
+    hf int,
+)
+    rr := r.max(1)
+    need := win.max(2 * rr).max(ng) + rr
+    to := (pos - need - HIST_BACK) / rr * rr
+    if to < h.h0 + HIST_BACK
+        return
+    ca, cn := ck
+    ia, inn := ik
+    if cn + inn > 0
+        mut bk := List[u8]()
+        mut bi := List[u8]()
+        for j in h.h0 / rr..to / rr
+            p := (j + 1) * rr - 1
+            hist_pack(mut bk, hist_at(h, p, w, ca, cn), hf)
+            hist_pack(mut bi, hist_at(h, p, w, ia, inn), hf)
+        h.bk = h.bk.concat(bytes.from_list(bk))
+        h.bi = h.bi.concat(bytes.from_list(bi))
+    # Room for the rows until the next drop.
+    mut nv := List[float]()
+    nv.reserve((pos - to + 2 * HIST_BACK) * w)
+    nv.extend(h.v[(to - h.h0) * w..])
+    h.v = nv
+    h.h0 = to
+    h.tl = need
+
+@test fn packed_numbers_come_back_and_packing_twice_changes_nothing()
+    # The second block's numbers are all tiny.
+    xs := [
+        (((i * 37) % 101).to_float() * 0.013 - 0.6) * (if i < 32 then 1.0 else 0.001)
+        for i in 0..64
+    ]
+    for hf in [HF_F64, HF_F16, HF_Q8]
+        v := hist_vals(xs, 64, hf)
+        mut o := List[u8]()
+        hist_pack(mut o, v, hf)
+        assert_eq(o.len(), hist_bytes(64, hf))
+        assert_eq(hist_unpack(bytes.from_list(o), 0, 64, hf), v)
+
+@test fn a_dropped_row_leaves_its_blocks_keys()
+    # Rows of a key (32), a block key (32), an indexer key (32); blocks of 4.
+    w := 96
+    row := |p int| hist_vals(
+        [((p * 31 + i * 17) % 97).to_float() * 0.02 - 1.0 for i in 0..w],
+        w,
+        HF_Q8,
+    )
+    full := ref ConvHist(v: [row(p) for p in 0..900].flatten())
+    h := ref ConvHist(v: full.v)
+    hist_drop_layer(h, 700, w, 4, 16, 0, (32, 32), (64, 32), HF_Q8)
+    hist_drop_layer(h, 900, w, 4, 16, 0, (32, 32), (64, 32), HF_Q8)
+    assert_eq(h.h0, 424)
+    for j in 0..225
+        assert_eq(
+            hist_block(h, j, 4, w, 32, 32, false, HF_Q8),
+            hist_block(full, j, 4, w, 32, 32, false, HF_Q8),
+        )
+        assert_eq(
+            hist_block(h, j, 4, w, 64, 32, true, HF_Q8),
+            hist_block(full, j, 4, w, 64, 32, true, HF_Q8),
+        )
+    assert_eq(hist_at(h, 500, w, 0, 32), hist_at(full, 500, w, 0, 32))
