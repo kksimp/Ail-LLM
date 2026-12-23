@@ -211,6 +211,8 @@ def main():
         return inkling(arch, out, vocab_from, seed)
     if arch == "sensenova_loop":
         return snloop(out, vocab_from, seed, "--fixed" in sys.argv)
+    if arch == "raon1nano":
+        return rnano(out, vocab_from, seed)
     if arch == "nemochonk":
         return nemochonk(out, vocab_from, seed, "logit" if "--logit-bias" in sys.argv else "score")
     s = dict(BASE)
@@ -581,7 +583,7 @@ def inkling(arch, out, vocab_from, seed):
     nk = nkv * hd
     for i in range(nl):
         p = f"blk.{i}"
-        nhi = s["heads_arr"][i] if s["heads_arr"] else nh
+        nhi = nh
         nq = nhi * hd
         t(f"{p}.attn_q.weight", nq, dim)
         t(f"{p}.attn_k.weight", nk, dim)
@@ -806,6 +808,96 @@ def snloop(out, vocab_from, seed, fixed):
             for n in ("attn", "ffn"):
                 t(f"{p}.hc_{n}_fn.weight", rows, hc * dim)
                 t(f"{p}.hc_{n}_fn.bias", rows, sd=1.0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def rnano(out, vocab_from, seed):
+    """Raon-1 nano: 6 layers of 64 in 4 streams (delta attention of 2 heads of 16, latent attention of 4
+    heads on layers 2 and 5, 8 of a head's 24 key features shared), MLPs of 128, per-layer inputs of 8."""
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    arch, dim, nl, hc, hk, rk, lat, pl = "raon1nano", 64, 6, 4, 16, 8, 32, 8
+    att = [i % 3 == 2 for i in range(nl)]
+    w = gguf.GGUFWriter(out, arch)
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", nl),
+                    ("feed_forward_length", 128), ("attention.layer_norm_rms_epsilon", 1e-6),
+                    ("attention.key_length", lat + 8), ("attention.value_length", lat), ("ssm.conv_kernel", 4),
+                    ("ssm.time_step_rank", rk), ("kda.head_dim", hk), ("kda.gate_lower_bound", -5.0),
+                    ("attention.q_lora_rank", 32), ("attention.kv_lora_rank", lat), ("rope.dimension_count", 8),
+                    ("attention.key_length_mla", 24), ("attention.value_length_mla", 16),
+                    ("attention.latent_norm_rms_epsilon", 1e-6), ("embedding_length_per_layer_input", pl),
+                    ("hyper_connection.count", hc), ("hyper_connection.epsilon", 1e-5),
+                    ("hyper_connection.magnitude", 1.0)]:
+        w.add_key_value(f"{arch}.{name}", x, kind(x))
+    for name, x in (("head_count", [4 if a else 2 for a in att]), ("head_count_kv", [int(a) for a in att])):
+        w.add_key_value(f"{arch}.attention.{name}", x, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT32)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        if one:
+            a = 1.0 + 0.1 * rng.standard_normal(shape)
+        else:
+            a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    def chart(name, gm):
+        """The table of Raon-1's stream mix with step `gm`: E's weights, -1 / (gm B), (1 - gm) I + gm B."""
+        q = np.zeros((hc, hc - 1))
+        for j in range(1, hc):
+            q[:j, j - 1], q[j, j - 1] = 1.0, -j
+            q[:, j - 1] /= np.sqrt(j * (j + 1))
+        a = np.zeros((hc * hc, 2 * hc + (hc - 1) ** 2))
+        a[:, 2 * hc:] = gm * np.einsum("im,jk->jimk", q, q).reshape(hc * hc, -1)
+        b = 0.5 * np.eye(hc) + 0.5 / hc
+        tab = np.concatenate([a.ravel(), -1.0 / (gm * b.ravel()), ((1 - gm) * np.eye(hc) + gm * b).ravel()])
+        w.add_tensor(name, tab.astype(np.float32))
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output_norm.weight", dim, one=True)
+    t("per_layer_token_embd.weight", vocab, nl * pl, sd=0.3)
+    t("per_layer_model_proj.weight", nl * pl, dim)
+    t("per_layer_proj_norm.weight", pl, one=True)
+    for i in range(nl):
+        p = f"blk.{i}"
+        t(f"{p}.attn_norm.weight", dim, one=True)
+        t(f"{p}.ffn_norm.weight", dim, one=True)
+        t(f"{p}.ffn_up.weight", 256, dim)
+        t(f"{p}.ffn_down.weight", dim, 128)
+        t(f"{p}.inp_gate.weight", pl, dim)
+        t(f"{p}.proj.weight", dim, pl)
+        t(f"{p}.post_norm.weight", dim, sd=0.3)
+        for n in ("attn", "ffn"):
+            t(f"{p}.hc_{n}_fn.weight", 2 * hc + (hc - 1) ** 2, hc * dim)
+            t(f"{p}.hc_{n}_base.weight", 2 * hc + (hc - 1) ** 2, sd=1.0)
+            chart(f"{p}.hc_{n}_chart.weight", 0.1 + 0.8 * rng.random())
+        if att[i]:
+            t(f"{p}.attn_q_a.weight", 32, dim)
+            t(f"{p}.attn_q_a_norm.weight", 32, one=True)
+            t(f"{p}.attn_q_b.weight", 4 * 24, 32)
+            t(f"{p}.attn_kv_a_mqa.weight", lat + 8, dim)
+            t(f"{p}.attn_kv_a_norm.weight", lat, one=True)
+            t(f"{p}.attn_k_b.weight", 4, lat, 16)
+            t(f"{p}.attn_v_b.weight", 4, 16, lat)
+            t(f"{p}.attn_gate.weight", 64, dim)
+            t(f"{p}.attn_output.weight", dim, 64)
+        else:
+            t(f"{p}.attn_qkv.weight", 4 * 2 * hk, dim)
+            t(f"{p}.ssm_conv1d.weight", 3 * 2 * hk, 4, sd=0.5)
+            t(f"{p}.ssm_f_a.weight", rk + 2 * 2, dim)
+            t(f"{p}.ssm_f_b.weight", 2 * hk, rk)
+            t(f"{p}.ssm_dt.bias", 2 * hk, sd=1.0)
+            t(f"{p}.ssm_norm.weight", hk, one=True)
+            t(f"{p}.attn_output.weight", dim, 2 * hk)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
