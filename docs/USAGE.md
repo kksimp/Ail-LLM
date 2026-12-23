@@ -469,10 +469,14 @@ Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run 
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`) and LFM2's (`lfm2`,
-its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`. Phi's
-long-context files rotate by their short factors at every position: Hugging Face and llama.cpp do so up to the
-original context (4,096 tokens) and take the long ones past it, mlx-lm takes the long ones
-always, so its text may differ.
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`.
+Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
+of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
+ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
+again once, so the next token waits for that; its numbers are then those of the whole text read at once, also for
+`serve`'s kept prompts. llama.cpp chooses by the size of its context instead (`-c`): it gives the same numbers with
+a context of 4,096 for short texts and a larger one for long texts. mlx-lm always takes the long ones, so its short texts
+may differ. `--gpu-token` holds at most the original context for these files; past it the CPU goes on.
 
 GLM 4.7 Flash's files (`glm4_moe_lite`) and DeepSeek 2's and 3's (`deepseek_v2`, `deepseek_v3`) run as
 llama.cpp's `deepseek2` does, with the heads' matrices stacked (`embed_q`, `unembed_out`) or in one
