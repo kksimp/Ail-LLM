@@ -12,6 +12,8 @@ use std.time
 
 ## Decodes of one window side by side.
 WHD_ROWS := 6
+## At most this many threads a head of the plain attention on a SPIR-V device; 32 KiB of threadgroup memory hold their sums.
+WHD_THREADS := 96
 ## Rows of logits at a time in the word times' pass.
 WHD_LROWS := 32
 
@@ -60,6 +62,7 @@ pub struct WhGpuDec
     pb gpu.Buffer
     tg gpu.Buffer
     cap int
+    th int
     nv int
 
 ## Whether the decoder runs on the GPU with `--gpu`: where the half-precision products do (`half`), for the single-precision
@@ -82,9 +85,14 @@ fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin]) WhGpuDec ! Fail
     ns := m.n_state
     na := m.n_audio_ctx
     cap := m.n_text_ctx
-    fl := dev.library("#define WHD_HD {ns / m.n_head}\n#define WHD_T float\n#define WHD_T4 packed_float4\n#define WHD_V4 float4\n{WHD_MSL}") else e
+    # Threads a head: a discrete card needs more at work to fill it.
+    hd := ns / m.n_head
+    th := if dev.spirv() then (32000 / (4 * hd + 8) / 32 * 32).max(32).min(WHD_THREADS) else 32
+    # Rows start at multiples of their vectors; a packed load is four on a SPIR-V device.
+    al := if dev.spirv() then "" else "packed_"
+    fl := dev.library("#define WHD_TH {th}\n#define WHD_HD {hd}\n#define WHD_T float\n#define WHD_T4 {al}float4\n#define WHD_V4 float4\n{WHD_MSL}") else e
         return whg_err(e)
-    hl := dev.library("#define WHD_HD {ns / m.n_head}\n#define WHD_T half\n#define WHD_T4 packed_half4\n#define WHD_V4 half4\n{WHD_MSL}") else e
+    hl := dev.library("#define WHD_TH {th}\n#define WHD_HD {hd}\n#define WHD_T half\n#define WHD_T4 {al}half4\n#define WHD_V4 half4\n{WHD_MSL}") else e
         return whg_err(e)
     fn pipe(l gpu.Library, name str) gpu.Pipeline ! Fail
         l.pipeline(dev, name) else e
@@ -133,6 +141,7 @@ fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin]) WhGpuDec ! Fail
         pb: whg_buf(dev, cap)?,
         tg: whg_buf(dev, cap)?,
         cap: cap,
+        th: th,
         nv: m.n_vocab,
     )
 
@@ -158,7 +167,7 @@ fn WhGpu.d_attn(self, p gpu.Pipeline, k gpu.Buffer, v gpu.Buffer, n int, kb int,
     d := self.dec[0]
     hd := self.ns / self.nh
     gpu.Job(p: p, bufs: [d.q, k, v, d.att], consts: [self.nh, kb, nk, inc, whd_bits(1.0 / hd.to_float().sqrt())],
-        n: n * self.nh * 32, tg: 32)
+        n: n * self.nh * d.th, tg: d.th)
 
 ## The jobs that make the window's cross keys and values from the encoder's output in `self.n`.
 fn WhGpu.cross_jobs(self) List[gpu.Job]
@@ -196,7 +205,8 @@ fn WhGpu.d_blocks(self, n int, n0 int, side bool, heads List[(int, int)], nf int
             if heads[a].0 == l
                 js.push(gpu.Job(p: d.sc, bufs: [d.q, d.xf[l], d.qk],
                     consts: [ns, hd, heads[a].1 * hd, nf, whd_bits(1.0 / hd.to_float().sqrt()), a * n * nf], n: n * nf))
-        js.push(if self.flash.is_empty() then self.d_attn(d.ah, d.xk[l], d.xv[l], n, 0, self.nt, 0)
+        # The flash attention takes 8 queries a SIMD group: for a few it leaves a discrete card idle.
+        js.push(if self.flash.is_empty() or (n <= WHD_ROWS and self.dev.spirv()) then self.d_attn(d.ah, d.xk[l], d.xv[l], n, 0, self.nt, 0)
             else self.flash_job(d.q, d.xk[l], d.xv[l], d.att, n))
         js.push(self.rows(b.xo, d.att, 0, n, d.x, 1, 0, n, true))
         js.push(self.dk.ln_mod(d.x, b.ln3, d.n, ns, 0.00001, 0, ns, n, [0, 0, 0]))
@@ -333,7 +343,7 @@ WHD_MSL := """
     #define WHD_UNROLL _Pragma("clang loop unroll(full)")
 
     // The attention of query `t` (threadgroup `t * nh + h`: its head `h`) over the first `nk + t * inc` keys from row `t * kb`
-    // of `k` and `v`, rows of `nh * WHD_HD` numbers. Each of the 32 threads takes every 32nd key and keeps a softmax of its
+    // of `k` and `v`, rows of `nh * WHD_HD` numbers. Each of the WHD_TH threads takes every WHD_TH-th key and keeps a softmax of its
     // own (the largest score so far, the sum of the exponentials, the sums of the values); then they are joined. The loops over
     // a head are unrolled in full: indexed by a variable, a thread's sums would live in memory (an M2 then took 1.4 ms for a
     // query over 1,500 keys).
@@ -341,9 +351,9 @@ WHD_MSL := """
         device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &kb [[buffer(5)]],
         constant int &nk [[buffer(6)]], constant int &inc [[buffer(7)]], constant int &scb [[buffer(8)]],
         uint i [[thread_position_in_threadgroup]], uint tg [[threadgroup_position_in_grid]]) \{
-        threadgroup float ms[32];
-        threadgroup float ls[32];
-        threadgroup float os[32 * WHD_HD];
+        threadgroup float ms[WHD_TH];
+        threadgroup float ls[WHD_TH];
+        threadgroup float os[WHD_TH * WHD_HD];
         int t = int(tg) / nh;
         int h = int(tg) % nh;
         int n = nk + t * inc;
@@ -362,7 +372,7 @@ WHD_MSL := """
             qv[j] = a * sc;
             o[j] = float4(0.0f);
         }
-        for (int p = int(i); p < n; p += 32) \{
+        for (int p = int(i); p < n; p += WHD_TH) \{
             device const WHD_T *kp = k + long(p) * long(c);
             device const WHD_T *vp = v + long(p) * long(c);
             float s = 0.0f;
@@ -393,13 +403,13 @@ WHD_MSL := """
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float mx = ms[0];
-        for (int a = 1; a < 32; a++) mx = max(mx, ms[a]);
+        for (int a = 1; a < WHD_TH; a++) mx = max(mx, ms[a]);
         float tot = 0.0f;
-        for (int a = 0; a < 32; a++) tot += ls[a] * exp(ms[a] - mx);
+        for (int a = 0; a < WHD_TH; a++) tot += ls[a] * exp(ms[a] - mx);
         out += long(t) * long(c) + long(h * WHD_HD);
-        for (int j = int(i); j < WHD_HD; j += 32) \{
+        for (int j = int(i); j < WHD_HD; j += WHD_TH) \{
             float r = 0.0f;
-            for (int a = 0; a < 32; a++) r += os[a * WHD_HD + j] * exp(ms[a] - mx);
+            for (int a = 0; a < WHD_TH; a++) r += os[a * WHD_HD + j] * exp(ms[a] - mx);
             out[j] = r / tot;
         }
     }
