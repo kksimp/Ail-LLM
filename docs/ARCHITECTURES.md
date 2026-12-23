@@ -481,7 +481,6 @@ equal the CPU exact path's, 24 tokens of "The capital of France is" and "def fib
 | EXAONE 4.0 1.2B | `exaone4` | Q4_K_M | no pre-norms, window layers, global layers without positions (std.gpu.63) | yes (and on a chat prompt) |
 | Granite 3.3 2B Instruct | `granite` | Q4_K_M | residual scale (std.gpu.63) | yes |
 | Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes in that form; the exact GELU it runs now was checked with Pythia 160M (above) |
-| Pythia 410M | `gptneox` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP (then run in its tanh form), rotation of 16 of 64 (std.gpu.64) | yes; refused since the exact GELU (`neox_act`) |
 | StableLM 2 Zephyr 1.6B | `stablelm` | Q4_K_M | LayerNorm with biases, qkv bias, rotation of 16 of 64 (std.gpu.64) | yes |
 | Phi-2 | `phi2` | Q4_K_M made pure Q4_K | LayerNorm with biases, parallel blocks, plain GELU MLP with biases, rotation of 32 of 80 (std.gpu.64) | yes |
 | GPT-2 124M | `gpt2` | Q4_K_M made pure Q4_K | learned positions, LayerNorm with biases, plain GELU MLP (std.gpu.64) | yes |
