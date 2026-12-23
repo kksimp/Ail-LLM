@@ -2623,9 +2623,11 @@ llama-server's routes, answers and errors:
 | `POST /v1/embeddings` | `input`: a text, token ids, or a list of either; `encoding_format`: `float` or `base64` | `data[].embedding`, `usage` |
 | `POST /embedding`, `/embeddings` | `input` or `content`, `embd_normalize` | `[{index, embedding: [[..]]}]` |
 | `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` | `query`, `documents` (or `texts`), `top_n` | `results[].index`, `relevance_score`, best first |
-| `GET /health` | | `{"status": "ok"}` |
+| `GET /health`, `GET /v1/models`, `POST /tokenize`, `/detokenize` | as below | as below |
 
 The texts of all waiting requests go through the model together, up to 16,384 tokens a pass.
+One request may ask for 4,194,304 tokens and for vectors of 33,554,432 numbers together (32,768
+vectors of 1,024); a larger one gets status 400 and has to come in parts.
 Over standard input a line is the body of `/v1/embeddings` (or `/v1/rerank` for a reranker)
 with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes `--http`,
 `--hello` and `--act exact` (exact products, as `embed --exact`).
