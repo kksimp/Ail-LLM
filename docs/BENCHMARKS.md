@@ -164,8 +164,8 @@ settings of the other engine.
 | the same, loading left out | **13.9 to 14.2** | mlx-whisper 23.5 to 24.1 |
 | align words, 180 s of speech (`fa-serve`) | **2.9 to 3.1** | PyTorch on the CPU 4.9 |
 | align words, 139 s of singing | **2.2** | PyTorch on the CPU 4.1 |
-| voice conversion, 10 s clip, 30 steps (`seedvc`) | **23.7 to 24.1** | PyTorch on the GPU, loading left out 70.7 to 75.2 |
-| voice converter's vocoder, 10 s in pieces | **5.3** | PyTorch on the GPU 10.0 |
+| voice conversion, 10 s clip, 30 steps (`seedvc`) | **20.7 to 21.1** | PyTorch on the GPU, loading left out 70.7 to 75.2 |
+| voice converter's vocoder, 10 s in pieces | **2.5 to 2.6** | PyTorch on the GPU 10.0 |
 
 Peak memory of the same runs:
 
@@ -187,7 +187,7 @@ sound; the music model itself is 7 to 8% faster. The outputs are the other engin
 words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
 and stems of ail-llm's own CPU path (stems within one 16-bit step).
 
-A 180 s vocal in 19 pieces takes 401 to 415 s to convert, 1.65 GB. Part of that speed comes from not converting the silence each piece is padded with, and PyTorch has not been timed on it yet. A 10 s conversion on ail-llm's CPU path takes 157 to 165 s. PyTorch's 6 GB may have swapped on this 8 GB Mac, so on one
+A 180 s vocal in 19 pieces takes 345 s to convert, 1.64 GB. The voice converter's times are from 2026-12-23, PyTorch's from the day before; the vocoder's 0.88 GB is from before its last speedup. Part of that speed comes from not converting the silence each piece is padded with, and PyTorch has not been timed on it yet. A 10 s conversion on ail-llm's CPU path takes 157 to 165 s. PyTorch's 6 GB may have swapped on this 8 GB Mac, so on one
 with more memory the gap may be smaller. Our result is as close to PyTorch's as a second PyTorch run with other noise is.
 
 **Lyric assistant.** Qwen3.5 4B, MLX 4-bit, `--gpu-token q35`, medians of 3, ail-llm and mlx-lm in turn:
