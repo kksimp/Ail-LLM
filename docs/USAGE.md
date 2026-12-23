@@ -1714,6 +1714,40 @@ router twice (OLMoE decode -22%). It stays opt-in. In that over-memory case llam
 (`--repack 0`, mapped) gives prompt 4.4 / decode 2.2 tok/s against our 4.8 to 6.1 / 2.4 to 2.7.
 Mapping a file larger than memory and swap on Linux needs kksimp/ail PR 2797.
 
+### A mixture larger than memory
+
+When the mapped file is larger than the memory there is for it (on Linux `MemAvailable`, or the
+process's control group limit where that is lower), the CPU path changes three things
+(src/llm/moeread.ail). None changes a number.
+
+- Each layer asks the system for all its picked experts at once, as soon as the router has named
+  them, in pieces of 512 KiB. Page faults alone keep a few reads in flight, and a solid-state disk
+  gives several times more with many. `AIL_LLM_MOE_ASK=1` always asks, `0` never.
+- The file is not read ahead at the start (`AIL_LLM_AHEAD`): that pushed out pages in use.
+- A prompt goes in passes of 1,024 tokens where a third of the memory holds one, since each pass
+  reads nearly every expert once. `AIL_LLM_MOE_PASS=N` sets the tokens of a pass.
+
+Decode, with about half the file fitting (a control group limit and the rest of the memory held by
+another process; `--act 8`, `--no-lookup`, 4 threads, a prompt of about 220 tokens, cold cache, cloud x86,
+2026-12-23, medians of 3, llama.cpp 8e74468 with `--no-repack`, tok/s). The disk is shared, so these
+are for comparison within a row only:
+
+| model | file / memory | before | now | llama.cpp |
+|---|---|---|---|---|
+| OLMoE 1B-7B Q4_K_M | 4.2 / 2.2 GB | 4.1 | 5.9 | 2.4 |
+| gpt-oss 20B MXFP4 | 12.1 / 6 GB | 2.4 | 2.8 | 1.0 |
+| Qwen3 30B A3B Q4_K_M | 18.6 / 9.2 GB | 2.7 | 4.9 | 1.3 |
+
+OLMoE's prompt of 1,339 tokens took 41 and 24 s before, 22 and 17 s now (two pairs), and about
+300 MB more memory of its own.
+
+Tried and left out: asking for the next layer's guessed experts too (`AIL_LLM_MOE_PREFETCH=1`,
+`AIL_LLM_MOE_PF_N=5`) was no faster beyond the noise, nor was asking for the whole next layer in a
+prompt. Holding each layer's most picked experts in memory would read about a fifth less than Linux's own
+choice of pages does (picks of 400 tokens of OLMoE replayed through both rules), but
+means locking memory on a machine that is short of it. macOS and Windows keep the old behaviour:
+the hint does nothing on Windows and is untimed on macOS.
+
 ## State-space models (Mamba and its hybrids)
 
 GGUF files of `mamba`, `mamba2`, `jamba`, `granitehybrid` (Granite 4.0 H) and `falcon-h1` run
