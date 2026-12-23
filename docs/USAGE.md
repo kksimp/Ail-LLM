@@ -511,6 +511,15 @@ file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file,
 in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
 disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
 `--act 8` rounds them about as it does 8-bit ones.
+Leave `--act 8` off for 2-bit weights (it is off unless given, in `serve` and the chat window too): their
+scales are large, so rounding the inputs shows; on a 2-bit file it changed the first token of 3 of 4 prompts.
+
+MLX's small floats (`quantization.mode` `mxfp4`, `mxfp8` or `nvfp4`) run in every model type whose
+4-bit files do, but for Qwen 4 (`src/llm/mlx_fp.ail`). The weights are written once more as the model
+loads, where the widened files above go and kept in the same way, every value the same: MXFP4 as
+GGUF's MXFP4 (1.0 times the file), NVFP4 as Q6_K (1.46 times) and MXFP8 as BF16 (1.94 times). Q6_K
+takes rows of whole blocks of 256; an NVFP4 matrix whose rows are not (Nemotron's 2,688) becomes BF16
+too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
