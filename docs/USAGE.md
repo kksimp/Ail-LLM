@@ -424,7 +424,9 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
-Qwen 3's (`qwen3`) goes the same way. Qwen 2's, Llama's and Mistral's (`qwen2`, `llama`,
+Qwen 3's (`qwen3`) goes the same way, and OLMoE's (`olmoe`), a mixture of experts: stacked
+(`switch_mlp`) or one tensor an expert, its 4-bit experts run as a GGUF mixture's do
+(`src/llm/moemlx.ail`; prompts in passes of 128 tokens or more, each expert once for its tokens). Qwen 2's, Llama's and Mistral's (`qwen2`, `llama`,
 `mistral`) have the plain decoder's layout and its own loader (`load_model`), with Llama 3's
 rotation scaling (`rope_scaling` of type `llama3`). Every other `model_type`, another scaling
 (`linear`, `yarn`), a sliding window or an activation other than `silu` is refused by name when
