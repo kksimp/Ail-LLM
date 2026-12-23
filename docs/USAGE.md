@@ -465,6 +465,12 @@ from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pa
 Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
+Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`) and LFM2's (`lfm2`,
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) are described in `src/llm/mlx_small.ail`. Phi's
+long-context files rotate by their short factors at every position: Hugging Face and llama.cpp do so up to the
+original context (4,096 tokens) and take the long ones past it, mlx-lm takes the long ones
+always, so its text may differ.
+
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
 `ail-llm join` needed), in the three layouts they come in: mlx-vlm's, Hugging Face's names, and the
