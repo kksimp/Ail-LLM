@@ -482,10 +482,16 @@ CPU's tokens at the fifth token of "def fibonacci(n):".
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
 normalized Walsh-Hadamard matrix of each block of columns: every product's input is turned by the
-same signs and matrix first, and a turned embedding row is turned back. `llama`, `qwen3`,
-`qwen35` and `qwen3next` files whose every layer matrix is folded run, on the CPU only; others are
-refused with the reason. A delta net's small gate matrices come unfolded in such files though they
-read the same input: they are folded at load, so one turned input serves the layer.
+same signs and matrix first, and a turned embedding row is turned back. They run on the CPU, for
+the architectures llama.cpp reads them of: `llama`, `lfm3`, `qwen3`, `qwen3moe`, `qwen35`,
+`qwen35moe`, `qwen3next` and `qwen4exp`. In a file that folds matrices of whole layers, a matrix
+left as it is that reads the same input (a delta net's small gates, a router, or any other) is
+folded at load, in `F32`, so one turned input serves the layer. In a file that folds only the
+experts, only their inputs are turned and the rest of the file stays as it is. A draft block
+(`--helper mtp`) that is not folded takes its inputs plain.
+
+Tensor types past llama.cpp's own (142 and 144 to 149 are in popular Bonsai and Gyro files) belong
+to forks and are refused by number.
 
 ## Runs (159)
 
