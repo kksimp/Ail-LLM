@@ -1,0 +1,713 @@
+# Olala 1.0 (`olala`), as its own code computes it (modeling_olala.py in the
+# model's repository; llama.cpp has no graph for it). A layer is a mixer,
+# then experts in a latent width (moe.ail). No input is normed: the state
+# keeps its length, and each output `g` turns it by an angle (`ola_turn`).
+# The embedding is scaled to length 1 and the last state goes to the head as
+# it is.
+#
+# `layer_types` names the mixers:
+#
+# - `M` is Mamba-3 with `mamba_mimo_dim` (`R`) inputs and outputs a head.
+#   Head `h` of `P` channels and `N` states steps
+#   `s = a s + b sum_r x'_r k'_r + g sum_r x_r k_r`, `a = exp(A dt)`,
+#   `b = (1 - w) dt a`, `g = w dt`, `'` the token before (`x_r` is the input
+#   times `ssm_mimo_x`), and reads `s q_r + D x_r`, gated by SiLU of `z`
+#   times `ssm_mimo_z`, summed over `r` with `ssm_mimo_o`. The keys and
+#   queries are the token's (`ssm_in_dyn`, normed) plus a head's own
+#   (`ssm_b_bias`, `ssm_c_bias`), turned by an angle that grows with every
+#   token by `tanh(u) dt pi`.
+# - `V` is attention without rotation. The keys and values are
+#   `sum_r A[h, r] B[r] / R` (`attn_wa_*`, `attn_wb_*`), each mixed with the
+#   token before's by a sigmoid a head (`attn_shift_*`); a query is times
+#   its head's `attn_softmax_scaler` and the log of its position; the scores
+#   go over the head's width, then the soft cap. Each key head has a group of
+#   query heads: the others' outputs less `sigmoid(lambda)` times the last's,
+#   times SiLU of the gate plus `gate_bias`.
+#
+# The files repeat some Mamba tensors in a layout of their own
+# (`ssm_m3_*`); those are not read.
+#
+# A layer's state (`Cache.ss`) is one part a head: the numbers of `ola_nv`
+# (angles, last keys, last inputs), and the scan's in singles by columns
+# (`N` columns of `P`). An attention layer's is the last token's keys and
+# values before their mixing.
+
+## The lowest decay rate (the model's code).
+OLA_FLOOR := 0.0001
+
+## The largest angle of a turn, pi / 4.
+OLA_ANGLE := 0.7853981633974483
+
+## A Mamba-3 layer's own tensors: `inp` gives a head `z`, `x`, then `dt`, `A`
+## and the write weight's input; `dy` every head's keys, queries, angles.
+struct OlaMamba
+    kb List[float]
+    qb List[float]
+    kn List[float]
+    qn List[float]
+    mx List[float]
+    mz List[float]
+    mo List[float]
+    dd List[float]
+    dt List[float]
+
+## An attention layer's norms and query scales.
+struct OlaAtt
+    qn List[float]
+    kn List[float]
+    ss List[float]
+
+struct OlaLayer
+    ## `M`: `ssm_in`, `ssm_in_dyn`; `V`: `ola_att_names`, in that order.
+    mats List[QLin]
+    ## The mixer's turn's scale and bias, then the experts'.
+    geo List[float]
+    mam OlaMamba? = none
+    att OlaAtt? = none
+
+pub struct Olala
+    layers List[OlaLayer]
+    ## Mamba heads, inputs a head, channels, states and angles.
+    h int
+    r int
+    p int
+    n int
+    na int
+    ## The tensor rank of keys and values, the positions before its own that
+    ## a query reads, and the gate's bias.
+    rk int
+    win int
+    gb float
+
+## Whether `m` is Olala.
+fn is_olala(m Model) bool
+    m.olala != none
+
+ola_att_names := ["q", "wa_k", "wb_k", "wa_v", "wb_v", "shift_k", "shift_v", "lambda", "gate"]
+
+## The numbers of a head's part besides the scan's.
+fn ola_nv(o Olala) int
+    o.na + o.r * o.n + o.p
+
+## The empty states of a new cache.
+fn ola_states(m Model, o Olala) List[ref SsmState]
+    mut out := List[ref SsmState]()
+    for l in o.layers
+        if l.mam != none
+            ps := [
+                ref SsmPart(
+                    v: [0.0 for _i in 0..ola_nv(o)],
+                    s32: [0.0.to_f32() for _i in 0..o.p * o.n],
+                )
+                for _h in 0..o.h
+            ]
+            out.push(ref SsmState(conv: [], s: [], rows: ps, m3: true))
+        else
+            out.push(ref SsmState(conv: [], s: [0.0 for _i in 0..2 * m.cfg.n_kv * m.cfg.hd]))
+    out
+
+## The state `st` as a pass may change it: its own parts, copied where
+## something else reads them (`SsmState.shared`) and cut from one list where
+## it comes from a prefix file or a cut to 0.
+fn ola_own(o Olala, st ref SsmState) ref SsmState
+    if not st.rows.is_empty()
+        if not st.shared
+            return st
+        ps := [ref SsmPart(v: r.v, s32: r.s32) for r in st.rows]
+        return ref SsmState(conv: [], s: [], rows: ps, m3: true)
+    nv := ola_nv(o)
+    w := nv + o.p * o.n
+    ps := [
+        ref SsmPart(v: st.s[h * w..h * w + nv], s32: [
+            st.s[h * w + nv + i].to_f32()
+            for i in 0..o.p * o.n
+        ])
+        for h in 0..o.h
+    ]
+    ref SsmState(conv: [], s: [], rows: ps, m3: true)
+
+## The state `x` turned by the output `g` of sublayer `li` (`sc`, `bi` its
+## scale and bias): along the part of `g` across `x`, by the angle it spans
+## (at most `OLA_ANGLE`), scaled, over the layers so far.
+fn ola_turn(x List[float], g List[float], sc float, bi float, li int) List[float]
+    mut xx := 0.0
+    mut xg := 0.0
+    for i in 0..x.len()
+        xx += x[i] * x[i]
+        xg += x[i] * g[i]
+    c := xg / xx.max(1e-12)
+    t := [g[i] - c * x[i] for i in 0..x.len()]
+    mut tt := 0.0
+    for v in t
+        tt += v * v
+    tn := tt.sqrt().max(1e-8)
+    len := xx.sqrt().max(1e-6)
+    a := (((tn / len).min(OLA_ANGLE) * sc + bi) / (li + 1).to_float()).min(OLA_ANGLE)
+    ca := a.cos()
+    sa := a.sin() * len / tn
+    [x[i] * ca + t[i] * sa for i in 0..x.len()]
+
+## The embedding of `tok` at length 1.
+fn ola_embed(m Model, tok int) List[float]
+    x := embed_row(m, tok)
+    mut s := 0.0
+    for v in x
+        s += v * v
+    k := 1.0 / s.sqrt().max(1e-12)
+    [v * k for v in x]
+
+## Column `b / P` of a head's scan state (`s`, from `b`) one token on, four
+## inputs and outputs a head: `a` times itself, plus the token's inputs
+## `c0..c3` by their keys `k` from `kj` and the last token's (`c4..c7`) by
+## theirs from `lj`; then its part of each output, by the queries `q`.
+fn ola_col4(
+    mut s List[f32],
+    mut o0 List[f32],
+    mut o1 List[f32],
+    mut o2 List[f32],
+    mut o3 List[f32],
+    c0 List[f32],
+    c1 List[f32],
+    c2 List[f32],
+    c3 List[f32],
+    c4 List[f32],
+    c5 List[f32],
+    c6 List[f32],
+    c7 List[f32],
+    b int,
+    a f32,
+    k List[f32],
+    l List[f32],
+    q List[f32],
+    n int,
+    j int,
+)
+    k0 := k[j]
+    k1 := k[n + j]
+    k2 := k[2 * n + j]
+    k3 := k[3 * n + j]
+    l0 := l[j]
+    l1 := l[n + j]
+    l2 := l[2 * n + j]
+    l3 := l[3 * n + j]
+    q0 := q[j]
+    q1 := q[n + j]
+    q2 := q[2 * n + j]
+    q3 := q[3 * n + j]
+    for i in 0..o0.len()
+        x := c0[i] * k0 + c1[i] * k1 + c2[i] * k2 + c3[i] * k3
+        y := c4[i] * l0 + c5[i] * l1 + c6[i] * l2 + c7[i] * l3
+        v := s[b + i] * a + x + y
+        s[b + i] = v
+        o0[i] = o0[i] + v * q0
+        o1[i] = o1[i] + v * q1
+        o2[i] = o2[i] + v * q2
+        o3[i] = o3[i] + v * q3
+
+## `ola_col4` for any number of inputs and outputs.
+fn ola_col(
+    mut s List[f32],
+    mut os List[List[f32]],
+    cs List[List[f32]],
+    b int,
+    a f32,
+    k List[f32],
+    l List[f32],
+    q List[f32],
+    n int,
+    j int,
+)
+    nr := os.len()
+    for i in 0..cs[0].len()
+        mut v := s[b + i] * a
+        for r in 0..nr
+            v = v + cs[r][i] * k[r * n + j] + cs[nr + r][i] * l[r * n + j]
+        s[b + i] = v
+        for r in 0..nr
+            os[r][i] = os[r][i] + v * q[r * n + j]
+
+## One token of head `h`'s scan on its state `s`: the outputs, one list an
+## output.
+fn ola_scan(
+    mut s List[f32],
+    cs List[List[f32]],
+    a f32,
+    k List[f32],
+    l List[f32],
+    q List[f32],
+    n int,
+) List[List[f32]]
+    np := cs[0].len()
+    z := [0.0.to_f32() for _i in 0..np]
+    if cs.len() == 8
+        mut o0 := z
+        mut o1 := z
+        mut o2 := z
+        mut o3 := z
+        for j in 0..n
+            ola_col4(
+                mut s,
+                mut o0,
+                mut o1,
+                mut o2,
+                mut o3,
+                cs[0],
+                cs[1],
+                cs[2],
+                cs[3],
+                cs[4],
+                cs[5],
+                cs[6],
+                cs[7],
+                j * np,
+                a,
+                k,
+                l,
+                q,
+                n,
+                j,
+            )
+        return [o0, o1, o2, o3]
+    mut os := [z for _r in 0..cs.len() / 2]
+    for j in 0..n
+        ola_col(mut s, mut os, cs, j * np, a, k, l, q, n, j)
+    os
+
+## The `R` rows of `N` numbers of `x` from `at` plus head `h`'s own (`bias`),
+## features `i` and `i + N / 2` turned by the angles of `cs` and `sn`.
+fn ola_keys(
+    o Olala,
+    x List[float],
+    at int,
+    bias List[float],
+    h int,
+    cs List[float],
+    sn List[float],
+) List[float]
+    half := o.n / 2
+    bb := h * o.r * o.n
+    mut out := [x[at + i] + bias[bb + i] for i in 0..o.r * o.n]
+    for r in 0..o.r
+        b := r * o.n
+        for i in 0..o.na
+            u := out[b + i]
+            w := out[b + half + i]
+            out[b + i] = u * cs[i] - w * sn[i]
+            out[b + half + i] = u * sn[i] + w * cs[i]
+    out
+
+## A head's outputs over a pass's tokens: a cell, read without a copy.
+struct OlaOut
+    y List[float]
+
+## Head `h` over the tokens of a pass, its state `pt` stepped in place: `ps`
+## each token's `ssm_in` product, `kq` its normed keys then queries, `an` its
+## angles' rates.
+fn ola_head(
+    o Olala,
+    w OlaMamba,
+    pt ref SsmPart,
+    h int,
+    ps List[List[float]],
+    kq List[List[float]],
+    an List[List[float]],
+) ref OlaOut
+    np := o.p
+    rn := o.r * o.n
+    mut y := List[float]()
+    y.reserve(ps.len() * np)
+    mut ang := pt.v[0..o.na]
+    mut last := pt.v[o.na..o.na + rn]
+    mut x1 := pt.v[o.na + rn..o.na + rn + np]
+    b := h * (2 * np + 3)
+    mb := h * o.r * np
+    for t in 0..ps.len()
+        u := ps[t]
+        dt := softplus1(u[b + 2 * np] + w.dt[h])
+        a := ((-softplus1(u[b + 2 * np + 1])).min(-OLA_FLOOR) * dt).exp()
+        wr := sigmoid(u[b + 2 * np + 2])
+        ang = [ang[i] + an[t][i] * dt for i in 0..o.na]
+        cs := [v.cos() for v in ang]
+        sn := [v.sin() for v in ang]
+        k := ola_keys(o, kq[t], 0, w.kb, h, cs, sn)
+        q := ola_keys(o, kq[t], rn, w.qb, h, cs, sn)
+        x := u[b + np..b + 2 * np]
+        mut cf := List[List[f32]]()
+        for r in 0..o.r
+            cf.push([(x[i] * w.mx[mb + r * np + i] * wr * dt).to_f32() for i in 0..np])
+        for r in 0..o.r
+            cf.push([(x1[i] * w.mx[mb + r * np + i] * (1.0 - wr) * dt * a).to_f32() for i in 0..np])
+        os := ola_scan(
+            mut pt.s32,
+            cf,
+            a.to_f32(),
+            [v.to_f32() for v in k],
+            [v.to_f32() for v in last],
+            [v.to_f32() for v in q],
+            o.n,
+        )
+        for i in 0..np
+            mut s := 0.0
+            for r in 0..o.r
+                j := mb + r * np + i
+                s += (os[r][i].to_float() + w.dd[h] * x[i] * w.mx[j])
+                    * silu1(u[b + i] * w.mz[j])
+                    * w.mo[j]
+            y.push(s)
+        last = k
+        x1 = x
+    mut v := ang
+    v.extend(last)
+    v.extend(x1)
+    pt.v = v
+    ref OlaOut(y: y)
+
+## A Mamba-3 layer's outputs for the inputs `xs` of a pass's tokens.
+fn ola_mamba(
+    m Model,
+    o Olala,
+    l OlaLayer,
+    w OlaMamba,
+    st ref SsmState,
+    xs List[List[float]],
+) List[List[float]]
+    nt := xs.len()
+    eps := m.cfg.eps
+    rn := o.r * o.n
+    ps := matvecs_k(m.d, l.mats, m.bf, xs)
+    kq := [
+        ([rms(ps[1][t][r * o.n..(r + 1) * o.n], w.kn, eps) for r in 0..o.r].concat([rms(ps[1][t][rn + r * o.n..rn + (r + 1) * o.n], w.qn, eps) for r in 0..o.r]).flatten())
+        for t in 0..nt
+    ]
+    an := [[ps[1][t][2 * rn + i].tanh() * float.PI for i in 0..o.na] for t in 0..nt]
+    outs := [ola_head(o, w, st.rows[h], h, ps[0], kq, an) par for h in 0..o.h]
+    [ola_row(outs, t, o.p) for t in 0..nt]
+
+## Token `t`'s outputs of every head, `np` each.
+fn ola_row(outs List[ref OlaOut], t int, np int) List[float]
+    mut out := List[float]()
+    out.reserve(outs.len() * np)
+    for h in 0..outs.len()
+        for i in 0..np
+            out.push(outs[h].y[t * np + i])
+    out
+
+## Keys or values of rank `rk` for `nkv` heads of `hd`: `sum_r a[h, r] b[r]`
+## over the rank.
+fn ola_tensor(a List[float], b List[float], nkv int, rk int, hd int) List[float]
+    mut out := List[float]()
+    out.reserve(nkv * hd)
+    for h in 0..nkv
+        for j in 0..hd
+            mut s := 0.0
+            for r in 0..rk
+                s += a[h * rk + r] * b[r * hd + j]
+            out.push(s / rk.to_float())
+    out
+
+## Each head's numbers `x` mixed with the token before's `last`, by the
+## sigmoid of `al`.
+fn ola_shift(x List[float], last List[float], al List[float], hd int) List[float]
+    mut out := List[float]()
+    out.reserve(x.len())
+    for h in 0..al.len()
+        s := sigmoid(al[h])
+        for j in h * hd..(h + 1) * hd
+            out.push(s * last[j] + (1.0 - s) * x[j])
+    out
+
+## `rms` of each head of `hd` numbers of `x`, one weight `w` for all.
+fn ola_norm(x List[float], w List[float], hd int, eps float) List[float]
+    mut out := List[float]()
+    out.reserve(x.len())
+    for h in 0..x.len() / hd
+        out.extend(rms(x[h * hd..(h + 1) * hd], w, eps))
+    out
+
+## The heads' outputs `v` of one token as the layer's: each group's signal
+## heads less `sigmoid(lam)` times its last, gated by `g`.
+fn ola_diff(o Olala, v List[float], lam List[float], g List[float], hd int) List[float]
+    nkv := lam.len()
+    per := v.len() / hd / nkv
+    mut out := List[float]()
+    out.reserve(g.len())
+    for k in 0..nkv
+        s := sigmoid(lam[k])
+        nb := (k * per + per - 1) * hd
+        for q in 0..per - 1
+            b := (k * per + q) * hd
+            for j in 0..hd
+                out.push((v[b + j] - s * v[nb + j]) * silu1(g[out.len()] + o.gb))
+    out
+
+## An attention layer's outputs for the inputs `xs` of a pass's tokens.
+fn ola_attend(
+    m Model,
+    o Olala,
+    l OlaLayer,
+    w OlaAtt,
+    li int,
+    mut c Cache,
+    xs List[List[float]],
+) List[List[float]]
+    hd := m.cfg.hd
+    nkv := m.cfg.n_kv
+    eps := m.cfg.eps
+    nt := xs.len()
+    ps := matvecs_k(m.d, l.mats, m.bf, xs)
+    mut lk := c.ss[li].s[0..nkv * hd]
+    mut lv := c.ss[li].s[nkv * hd..2 * nkv * hd]
+    for t in 0..nt
+        k := ola_tensor(ps[1][t], ps[2][t], nkv, o.rk, hd)
+        v := ola_tensor(ps[3][t], ps[4][t], nkv, o.rk, hd)
+        # The first token has none before it.
+        first := c.pos + t == 0
+        ks := if first then k else ola_shift(k, lk, ps[5][t], hd)
+        us := if first then v else ola_shift(v, lv, ps[6][t], hd)
+        kv_add1(mut c.kv[li], ola_norm(ks, w.kn, hd, eps), us, m)
+        lk = k
+        lv = v
+    c.ss[li] = ref SsmState(conv: [], s: lk.concat(lv))
+    qs := [ola_query(m, o, w, ps[0][t], c.pos + t) for t in 0..nt]
+    nh := m.cfg.n_heads
+    if nt == 1
+        v := attention_ao(qs[0], c.kv[li], c.pos + 1, nh, nkv, hd, ola_opt(m, o, c.pos))
+        return [ola_diff(o, v, ps[7][0], ps[8][0], hd)]
+    # A task takes one key head's queries of one token (in double precision
+    # one query head).
+    bs := c.kv[li]
+    at := c.pos
+    per := nh / nkv
+    k := att_tasks(bs, nh, nkv, per)
+    vs := [
+        att_task(
+            qs[j / k],
+            bs,
+            at + j / k + 1,
+            j % k,
+            per,
+            nh,
+            nkv,
+            hd,
+            ola_opt(m, o, at + j / k),
+        ) par
+        for j in 0..nt * k
+    ]
+    [ola_diff(o, vs[t * k..(t + 1) * k].flatten(), ps[7][t], ps[8][t], hd) for t in 0..nt]
+
+## The queries of the token at `pos` from its product `q0`: normed, times
+## their heads' scales and the log of the positions so far.
+fn ola_query(m Model, o Olala, w OlaAtt, q0 List[float], pos int) List[float]
+    hd := m.cfg.hd
+    lg := (pos + 1).min(o.win).to_float().ln()
+    mut q := ola_norm(q0, w.qn, hd, m.cfg.eps)
+    for i in 0..q.len()
+        q[i] = q[i] * w.ss[i / hd] * lg
+    q
+
+## The attention's options for the token at `pos`.
+fn ola_opt(m Model, o Olala, pos int) AttOpt
+    AttOpt(
+        scale: m.cfg.att_scale,
+        cap: m.cfg.att_softcap,
+        from: (pos - o.win).max(0),
+        nh: m.cfg.n_heads,
+        f32: att32_at(m.cfg, pos + 1),
+        heads: m.cfg.step_heads,
+        win: o.win + 1,
+        split: m.cfg.att_split,
+    )
+
+## Feeds `toks` at `c.pos..` through Olala together and returns each token's
+## last hidden state.
+fn ola_steps(m Model, o Olala, mut c Cache, toks List[int]) List[List[float]]
+    nt := toks.len()
+    # One token steps the states in place, with a mark now and then; a pass
+    # keeps the states before and after it, and a cut inside feeds again.
+    ssm_begin_one(mut c, nt == 1)
+    mut no := List[int]()
+    mut xs := [ola_embed(m, t) for t in toks]
+    for li in 0..m.cfg.n_layers
+        l := m.layers[li]
+        ol := o.layers[li]
+        mut ys := List[List[float]]()
+        if w := ol.mam
+            c.ss[li] = ola_own(o, c.ss[li])
+            ys = ola_mamba(m, o, ol, w, c.ss[li], xs)
+        if w := ol.att
+            ys = ola_attend(m, o, ol, w, li, mut c, xs)
+        gs := matvecs_k(m.d, [l.o], m.bf, ys)[0]
+        xs = [ola_turn(xs[t], gs[t], ol.geo[0], ol.geo[1], li) for t in 0..nt]
+        es := mlp_tokens(m, l, xs, xs, mut no)
+        xs = [ola_turn(xs[t], es[t], ol.geo[2], ol.geo[3], li) for t in 0..nt]
+    c.pos += nt
+    ssm_note_one(mut c, nt == 1)
+    xs
+
+## `o` in the 8-bit activation mode or not (`set_act8`).
+fn ola_set_act8(o Olala, on bool) Olala
+    mut out := o
+    for i in 0..out.layers.len()
+        out.layers[i].mats = [act8_of(q, on) for q in o.layers[i].mats]
+    out
+
+## Layer `i` of an Olala file as the decoder's: its output projection and
+## its experts, `fill` in the other places.
+fn gola_layer(d bytes, g Gguf, arch str, i int, dim int, fill QLin) Layer ! Fail
+    p := "blk.{i}"
+    Layer(
+        q: fill,
+        k: fill,
+        v: fill,
+        o: glin(d, g, "{p}.attn_output")?,
+        gate: fill,
+        up: fill,
+        down: fill,
+        ln1: [],
+        ln2: [],
+        gated: false,
+        rope: false,
+        moe: gmoe(d, g, arch, p, i, dim)?,
+    )
+
+## The vector `name`, which must have `n` numbers.
+fn gola_vec(d bytes, g Gguf, name str, n int) List[float] ! Fail
+    v := gvec(d, g, name)?
+    if v.len() != n
+        return Fail(msg: "{name}: {v.len()} numbers, expected {n}")
+    v
+
+## Whether the setting `key` is set (`dflt` where the file has none).
+fn gola_flag(g Gguf, key str, dflt bool) bool
+    if v := g.meta.get("olala.{key}") then v.i != 0 else dflt
+
+## The Mamba-3 tensors of prefix `p`.
+fn gola_mamba(d bytes, g Gguf, p str, o Olala) OlaMamba ! Fail
+    OlaMamba(
+        kb: gola_vec(d, g, "{p}.ssm_b_bias", o.h * o.r * o.n)?,
+        qb: gola_vec(d, g, "{p}.ssm_c_bias", o.h * o.r * o.n)?,
+        kn: gola_vec(d, g, "{p}.ssm_b_norm.weight", o.n)?,
+        qn: gola_vec(d, g, "{p}.ssm_c_norm.weight", o.n)?,
+        mx: gola_vec(d, g, "{p}.ssm_mimo_x", o.h * o.r * o.p)?,
+        mz: gola_vec(d, g, "{p}.ssm_mimo_z", o.h * o.r * o.p)?,
+        mo: gola_vec(d, g, "{p}.ssm_mimo_o", o.h * o.r * o.p)?,
+        dd: gola_vec(d, g, "{p}.ssm_d", o.h)?,
+        dt: gola_vec(d, g, "{p}.ssm_dt_bias", o.h)?,
+    )
+
+## Olala's own tensors of a GGUF file (`cfg` the decoder's settings).
+fn gload_olala(d bytes, g Gguf, cfg Config) Olala ! Fail
+    # What the published models set, and the model's code has other ways for.
+    if not gola_flag(g, "geodesic_update", true) or gola_flag(g, "final_norm", false)
+        return Fail(msg: "olala: only states that are turned (geodesic_update) and not normed at the end are supported")
+    if not gola_flag(g, "gate_attn", true)
+        return Fail(msg: "olala: attention without its gate is not supported")
+    if meta_float(g, "olala.rope.freq_base", 0.0) != 0.0
+        return Fail(msg: "olala: rotated attention is not supported")
+    if meta_int(g, "olala.ssm.group_count")? != 1
+        return Fail(msg: "olala: only one group of Mamba keys is supported")
+    types := (g.meta.get("olala.layer_types") else return Fail(msg: "olala.layer_types is missing")).s
+    np := meta_int(g, "olala.mamba_headdim")?
+    inner := meta_int(g, "olala.ssm.inner_size")?
+    if np < 1 or inner % np != 0
+        return Fail(msg: "olala: Mamba heads of {np} of {inner} channels")
+    mut o := Olala(
+        layers: [],
+        h: inner / np,
+        r: meta_int(g, "olala.mamba_mimo_dim")?,
+        p: np,
+        n: meta_int(g, "olala.ssm.state_size")?,
+        na: meta_int(g, "olala.num_rope_angles")?,
+        rk: meta_int(g, "olala.tpa_rank")?,
+        win: meta_int(g, "olala.attention.sliding_window")?,
+        gb: meta_float(g, "olala.gate_bias", 0.0),
+    )
+    if o.r < 1 or o.rk < 1 or o.win < 1 or o.na < 0 or o.n < 2 * o.na
+        return Fail(msg: "olala: {o.r} inputs a head, rank {o.rk}, a window of {o.win}, {o.na} angles for {o.n} states")
+    nkv := cfg.n_kv
+    if meta_int(g, "olala.num_noise_heads")? != nkv or meta_int(
+        g,
+        "olala.num_signal_heads",
+    )? != cfg.n_heads - nkv or cfg.n_heads % nkv != 0 or cfg.n_heads <= nkv
+        return Fail(msg: "olala: {cfg.n_heads} query heads on {nkv}: not groups of signal heads and one other")
+    kinds := types.chars()
+    if kinds.len() != cfg.n_layers
+        return Fail(msg: "olala.layer_types: {kinds.len()} layers, expected {cfg.n_layers}")
+    hd := cfg.hd
+    for i in 0..cfg.n_layers
+        p := "blk.{i}"
+        kind := kinds[i]
+        mut geo := List[float]()
+        for s in ["mixer", "mlp"]
+            geo.extend(gola_vec(d, g, "{p}.geo_{s}_scale", 1)?)
+            geo.extend(gola_vec(d, g, "{p}.geo_{s}_bias", 1)?)
+        if kind == 'M'
+            ms := [glin(d, g, "{p}.ssm_in")?, glin(d, g, "{p}.ssm_in_dyn")?]
+            gola_rows(p, ms, [o.h * (2 * np + 3), 2 * o.r * o.n + o.na], cfg.dim)?
+            o.layers.push(OlaLayer(mats: ms, geo: geo, mam: gola_mamba(d, g, p, o)?))
+        elif kind == 'V'
+            ms := [glin(d, g, "{p}.attn_{n}")? for n in ola_att_names]
+            kr := nkv * o.rk
+            br := o.rk * hd
+            gola_rows(
+                p,
+                ms,
+                [cfg.n_heads * hd, kr, br, kr, br, nkv, nkv, nkv, (cfg.n_heads - nkv) * hd],
+                cfg.dim,
+            )?
+            o.layers.push(OlaLayer(mats: ms, geo: geo, att: OlaAtt(
+                qn: gola_vec(d, g, "{p}.attn_q_norm.weight", hd)?,
+                kn: gola_vec(d, g, "{p}.attn_k_norm.weight", hd)?,
+                ss: gola_vec(d, g, "{p}.attn_softmax_scaler", cfg.n_heads)?,
+            )))
+        else
+            return Fail(msg: "olala.layer_types: layer {i} is '{kind}', expected M or V")
+    o
+
+## Fails unless each of layer `p`'s matrices `ms` has its `rows` of `dim`.
+fn gola_rows(p str, ms List[QLin], rows List[int], dim int) ! Fail
+    for i in 0..ms.len()
+        if ms[i].rows != rows[i] or ms[i].cols != dim
+            return Fail(msg: "{p}: a mixer's matrix of {ms[i].rows} by {ms[i].cols}, expected {rows[i]} by {dim}")
+
+# ---- Tests ----
+
+@test fn a_turn_keeps_the_length()
+    x := [3.0, 0.0, 4.0]
+    y := ola_turn(x, [1.0, 2.0, -1.0], 0.5, 0.2, 1)
+    mut s := 0.0
+    for v in y
+        s += v * v
+    assert((s.sqrt() - 5.0).abs() < 1e-12)
+    # An output along the state does not turn it.
+    z := ola_turn(x, x, 1.0, 0.0, 0)
+    for i in 0..3
+        assert((z[i] - x[i]).abs() < 1e-9)
+
+## Four inputs a head on vectors are the plain loop's numbers.
+@test fn the_scan_of_four_is_the_scan_of_any()
+    f := |seed int, n int| [
+        (((i * 7 + seed * 13) % 23) - 11).to_float().to_f32() / 16.0.to_f32()
+        for i in 0..n
+    ]
+    np := 16
+    n := 4
+    cs := [f(r, np) for r in 0..8]
+    mut s := f(9, np * n)
+    mut u := s
+    a := 0.5.to_f32()
+    got := ola_scan(mut s, cs, a, f(10, 4 * n), f(11, 4 * n), f(12, 4 * n), n)
+    mut os := [[0.0.to_f32() for _i in 0..np] for _r in 0..4]
+    for j in 0..n
+        ola_col(mut u, mut os, cs, j * np, a, f(10, 4 * n), f(11, 4 * n), f(12, 4 * n), n, j)
+    for i in 0..np * n
+        assert((s[i] - u[i]).to_float().abs() < 0.00001)
+    for r in 0..4
+        for i in 0..np
+            assert((got[r][i] - os[r][i]).to_float().abs() < 0.00001)
+
+@test fn a_group_of_heads_takes_its_last_away()
+    o := Olala(layers: [], h: 1, r: 1, p: 1, n: 2, na: 0, rk: 1, win: 8, gb: 0.0)
+    y := ola_diff(o, [5.0, 1.0, 2.0], [0.0], [100.0, 100.0], 1)
+    assert((y[0] - 400.0).abs() < 1e-9)
+    assert((y[1] - 0.0).abs() < 1e-9)
