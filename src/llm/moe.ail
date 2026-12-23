@@ -149,6 +149,10 @@ pub struct Moe
     xin Folded? = none
     xdn Folded? = none
     shdn Folded? = none
+    ## An MLX file's experts: where the weights, scales and biases of expert
+    ## `e`'s gate, up and down start, nine numbers an expert (`mlx_expert`,
+    ## moemlx.ail); empty for a GGUF file's.
+    xo List[int] = []
 
 ## Whether `l` is a mixture-of-experts layer.
 fn has_moe(l Layer) bool
@@ -162,12 +166,18 @@ fn moe_rows(q QLin, dt str, r0 int, n int) QLin
 
 ## Expert `e`'s gate, up and down matrices.
 fn expert_gate(mo Moe, e int) QLin
+    if mo.xo.len() > 0
+        return mlx_expert(mo, mo.gate, e, 0, mo.ffn)
     moe_rows(mo.gate, mo.gate_dt, e * mo.gstride + mo.goff, mo.ffn)
 
 fn expert_up(mo Moe, e int) QLin
+    if mo.xo.len() > 0
+        return mlx_expert(mo, mo.up, e, 1, mo.ffn)
     moe_rows(mo.up, mo.up_dt, e * mo.gstride + mo.uoff, mo.ffn)
 
 fn expert_down(mo Moe, e int) QLin
+    if mo.xo.len() > 0
+        return mlx_expert(mo, mo.down, e, 2, mo.dim)
     moe_rows(mo.down, mo.down_dt, e * mo.dim, mo.dim)
 
 ## The matrices of expert `e` whose products its activation takes: gate and
@@ -234,7 +244,7 @@ fn router_part(m Model, r Router, x List[float], e0 int, e1 int) List[float]
             x.dot_f32_le(m.d[at..at + 4 * r.cols])
         else
             at := r.off + 2 * e * r.cols
-            x.dot_f16_le(m.d[at..at + 2 * r.cols])
+            if r.dtype == "F16" then x.dot_f16_le(m.d[at..at + 2 * r.cols]) else x.dot_bf16_le(m.d[at..at + 2 * r.cols])
         if r.bias.len() > 0
             s += r.bias[e]
         out.push(s)
@@ -671,6 +681,8 @@ fn grove_adj(m Model, mo Moe, lg List[float], x List[float], y List[float]) List
 fn matvecs_each(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[float]]
     if ms.len() > 1 and ms.all(|q| iq_kernel(q) and not q.accel)
         return iqk_matvecs_each(d, ms, xs)
+    if ms.len() > 1 and mlx_seq_ok(ms)
+        return mlx_matvecs_each(d, ms, bf, xs)
     if ms.any(|q| q.fmt == FMT_MLX or q.accel or is_dq(q.fmt))
         return [matvec(d, ms[i], bf, xs[i]) for i in 0..ms.len()]
     # Each input packed whole in a task of one parallel loop (`gpack` gives
@@ -738,7 +750,8 @@ fn moe_set_act8(mo Moe, on bool) Moe
     out.down.sb = sb
     out.sh = [act8_of(q, on) for q in mo.sh]
     out.ch = [act8_of(q, on) for q in mo.ch]
-    out.router.q = [act8_of(q, on) for q in mo.router.q]
+    # MLX files keep the router at 8 bits for its accuracy: its inputs stay exact.
+    out.router.q = [act8_of(q, on and not q.w8) for q in mo.router.q]
     out.lat = [act8_of(q, on) for q in mo.lat]
     out.lat_sh = [act8_of(q, on) for q in mo.lat_sh]
     out
@@ -750,13 +763,15 @@ fn act8_of(q QLin, on bool) QLin
     out
 
 ## Whether `moe_tokens` runs a pass's tokens through `mo` on the CPU: its
-## expert matrices GGUF blocks or dequantized rows (not MLX, `--accel`,
-## `--q6 fast` or the device), no GroveMoE chunk experts, and not
+## expert matrices GGUF blocks, dequantized rows or MLX 4-bit (not
+## `--accel`, `--q6 fast` or the device), no GroveMoE chunk experts, and not
 ## `AIL_LLM_MOE_BATCH=0` (timing).
 fn moe_batch_ok(m Model, mo Moe) bool
     if m.xmoe != none or mo.ch.len() > 0 or (env.get("AIL_LLM_MOE_BATCH") else "") == "0"
         return false
     ms := [mo.gate, mo.up, mo.down]
+    if mo.xo.len() > 0
+        return mlx_seq_ok(ms)
     ms.all(|q| q.fmt != FMT_MLX and not q.accel and not is_q6f(q))
 
 ## The mixture of a pass's tokens (normed inputs `h2`, layer inputs `xs`):
@@ -842,12 +857,14 @@ fn moe_tokens_in(
         tok_pack(he[j], pack_form(expert_gate(mo, 0))) par
         for j in 0..nt
     ] else []
+    pts := mlx_toks(mo, he)
     ys := [
         expert_run(
             m,
             mo,
             te[i],
             pk,
+            pts,
             picks,
             he,
             toks[te[i]][ta[i]..tb[i]],
@@ -933,17 +950,21 @@ fn expert_inputs(
 
 ## Expert `e`'s outputs for its tokens `tj` (their places in their picks
 ## `tk`): from the tokens' packed inputs `pk` where `moe_tokens` made them
-## and the task has more than one token, else from `expert_inputs`.
+## and the task has more than one token, or an MLX file's `pts`
+## (`mlx_toks`), else from `expert_inputs`.
 fn expert_run(
     m Model,
     mo Moe,
     e int,
     pk List[TokPack],
+    pts List[PackTok],
     picks List[(List[int], List[float])],
     h2 List[List[float]],
     tj List[int],
     tk List[int],
 ) List[List[float]]
+    if pts.len() > 0
+        return mlx_expert_task(m, mo, e, pts, tj)
     if pk.len() > 0 and tj.len() > 1
         return expert_task_pk(m, mo, e, pk, tj)
     expert_task(m, mo, e, expert_inputs(mo, picks, h2, tj, tk))
@@ -962,8 +983,8 @@ fn tok_pack(x List[float], q QLin) TokPack
 
 ## Whether `moe_tokens` packs each token once (`expert_task_pk`): the 8-bit
 ## mode packing one plane (`gpack_rows`), the experts' inputs not weighted,
-## gate, up and down GGUF block matrices or I-quants (`iq_lanes_ok`) without
-## biases that pack alike.
+## gate, up and down GGUF block matrices or I-quants (`iq_lanes_ok`)
+## that pack alike.
 fn packed_ok(mo Moe, nt int) bool
     g := pack_form(expert_gate(mo, 0))
     u := pack_form(expert_up(mo, 0))
@@ -976,9 +997,6 @@ fn packed_ok(mo Moe, nt int) bool
         and agroup(g) == agroup(u)
         and gmid(g.fmt) == gmid(u.fmt)
         and g.rows == u.rows
-        and g.bias.len() == 0
-        and u.bias.len() == 0
-        and dn.bias.len() == 0
         and steps_max(g.act8) <= 16
 
 ## Whether several tokens of `q` go in lanes on AIL's I-quant kernels: the
@@ -991,9 +1009,11 @@ fn pack_form(q QLin) QLin
     if iq_lanes_ok(q) then iqk_as_q8(q) else q
 
 ## All of `q`'s rows against the tokens of the one-plane block `gb` on this
-## thread, a row's tokens side by side, no bias.
+## thread, a row's tokens side by side, with its bias (gpt-oss's experts).
 fn lanes_rows(d bytes, q QLin, bf List[float], gb GBlock) List[float]
-    if iq_lanes_ok(q) then iqk_call(d, q, gb.runs[0], gb.sx[0], 0, q.rows) else gstack_k(d, [q], bf, 0, q.rows, [gb])
+    mut ys := if iq_lanes_ok(q) then iqk_call(d, q, gb.runs[0], gb.sx[0], 0, q.rows) else gstack_k(d, [q], bf, 0, q.rows, [gb])
+    add_row_bias(mut ys, q.bias, gb.nt)
+    ys
 
 ## `expert_task` for the tokens `tj` from their packed inputs `pk`: the same
 ## numbers. The block of gate and up is the tokens' bytes side by side in the
@@ -1046,6 +1066,13 @@ fn expert_task_pk(m Model, mo Moe, e int, pk List[TokPack], tj List[int]) List[L
     db := gkblock_flat_one(flat, nt, pack_form(dn))
     od := lanes_rows(m.d, dn, m.bf, db)
     [od_col(od, t, nt, dn.rows) for t in 0..nt]
+
+## Adds row `r`'s bias (empty for none) to its `nt` outputs, side by side in `ys`.
+fn add_row_bias(mut ys List[float], bias List[float], nt int)
+    for r in 0..bias.len()
+        b := bias[r]
+        for t in 0..nt
+            ys[r * nt + t] += b
 
 ## The numbers of the tokens `tj` from their packs `pk` at `at..at + groups`,
 ## group by group, the tokens side by side (`sx` or `cx` of a block).
@@ -1115,6 +1142,8 @@ fn expert_task(m Model, mo Moe, e int, xs List[List[float]]) List[List[float]]
 ## over the rows (`gstack_k`); else each token's rows in turn.
 fn seq_products(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) List[List[List[float]]]
     nt := xs.len()
+    if mlx_seq_ok(ms)
+        return mlx_seq(d, ms, bf, xs)
     if nt > 1 and gguf_k(ms, nt)
         mut gbs := List[GBlock]()
         for i in 0..ms.len()
@@ -1145,15 +1174,13 @@ fn seq_products(d bytes, ms List[QLin], bf List[float], xs List[List[float]]) Li
             return [seq_products(d, [q], bf, xs)[0] for q in ms]
         q := ms[0]
         all := lanes_rows(d, q, bf, gkblock_seq(xs, pack_form(q)))
-        return [[
-            [all[r * nt + t] + (if q.bias.len() > 0 then q.bias[r] else 0.0) for r in 0..q.rows]
-            for t in 0..nt
-        ]]
+        return [[od_col(all, t, nt, q.rows) for t in 0..nt]]
     mut outs := [List[List[float]]() for _i in 0..ms.len()]
     # F16, BF16 and F32 matrices in the 8-bit mode: `dq_matvec`'s single-precision
     # product (`half32_matvecs`), for all the tokens at once (a token's numbers
     # do not depend on the others), so the bits are the one-token path's.
-    h32 := [seq_half32(d, q, xs) for q in ms]
+    # A trellis matrix's rows too are read once for all the tokens.
+    h32 := [if tr_kernel(q) then tr_seq(d, q, xs, 0, q.rows) else seq_half32(d, q, xs) for q in ms]
     for t in 0..nt
         x := xs[t]
         mut ps := List[GPack]()
@@ -1256,11 +1283,19 @@ fn moe_pass(m Model) int
         if mo := l.moe
             if mo.used > 0
                 n = n.max(MOE_FILL * mo.n / mo.used)
-    n.min(MOE_PASS_MAX)
+    n.min(if n >= 8 * MOE_FILL then MOE_PASS_WIDE else MOE_PASS_MAX)
 
 MOE_FILL := 128
 
 MOE_PASS_MAX := 256
+
+## The most tokens of a pass where a token takes an eighth of the experts or
+## fewer (gpt-oss 20B, 32 and 4; OLMoE, 64 and 8): 256 tokens give an expert
+## 32 on average there. gpt-oss 20B MXFP4, `--act 8`, 4 cloud x86 threads,
+## 2026-12-23, 256 tokens against 512, 6 pairs: a prompt of about 900 tokens
+## 5% slower, one of 421 level. The memory beside the mapped file peaked at
+## 331 and 509 MiB for the long one, 292 and 403 for the short.
+MOE_PASS_WIDE := 512
 
 ## A prompt of Qwen3 0.6B Q4_K_M (425 tokens, 4 cloud x86 cores) took 97 tok/s
 ## in passes of 16 and 113 in passes of 128 with `--act 8`, 43 and 53 exact;
@@ -1295,7 +1330,7 @@ fn dense_wide_ok(m Model) bool
 fn wide_ok(m Model) bool
     if m.xmoe != none or m.grec != none or m.rwkv != none or m.q6_fast or is_g3n(m) or is_g4(m)
         return false
-    if m.layers[0].q.fmt == FMT_MLX or m.layers[0].q.accel
+    if m.layers[0].q.accel or (m.layers[0].q.fmt == FMT_MLX and not krun_ok([m.layers[0].o], MOE_PASS))
         return false
     mut moe := false
     for l in m.layers
@@ -1404,6 +1439,9 @@ MOE_NORM_ARCHS := [
 ]
 
 fn moe_norm(g Gguf, arch str) bool
+    # An MLX directory's own (`norm_topk_prob`), as mlx-lm reads it.
+    if g.mlx_xo.len() > 0
+        return if v := g.meta.get("{arch}.expert_weights_norm") then v.i != 0 else false
     if MOE_NORM_ARCHS.contains(arch)
         return true
     if v := g.meta.get("{arch}.expert_weights_norm")
@@ -1472,7 +1510,7 @@ fn grouter(d bytes, g Gguf, p str, n int) Router ! Fail
     if t.shape.len() != 2 or t.shape[0] != n
         return Fail(msg: "{name}.weight: expected {n} rows")
     bias := gvec_opt(d, g, "{name}.bias")?
-    if t.dtype == "F32" or t.dtype == "F16"
+    if t.dtype == "F32" or t.dtype == "F16" or t.dtype == "BF16"
         return Router(
             off: t.off,
             dtype: t.dtype,
@@ -1596,6 +1634,7 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
         ch_ffn: if ch.len() == 3 then ch[0].rows / ch_n else 0,
         ch_group: if v := g.meta.get("{arch}.experts_per_group") then v.i else 1,
         ch_scale: meta_float(g, "{arch}.expert_group_scale", 1.0),
+        xo: g.mlx_xo.get(p) else [],
     )
 
 @test fn i_quant_experts_give_a_token_its_numbers_in_any_company()
