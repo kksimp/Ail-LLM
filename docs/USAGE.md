@@ -1318,6 +1318,13 @@ tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
 
+A file whose parts do not fit each other or its settings is refused as it loads, with the name of the part
+(`layer 1's ffn_down: 512 rows of 384, expected 256 of 384`), before anything is computed (src/llm/fit.ail).
+`python3 tools/fuzz/files.py BIN` damages small valid files at random and reports every load that ends in
+anything but an answer or such a message (`--base FILE.gguf...` starts from files of your own, `--kept` runs
+the smallest input of each thing it found); `python3 tools/fuzz/server.py BIN` sends a server malformed
+requests, stalled connections and requests written to hurt.
+
 A model that comes in parts (llama.cpp's `gguf-split`) opens by the path of any of them: the others must
 lie beside it under their own names. The parts are mapped as one view; on Windows they are read into memory
 instead, so join them there. `join` takes the path of the first part and writes OUT.gguf, which must not exist;
