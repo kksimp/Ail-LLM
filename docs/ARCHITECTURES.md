@@ -62,10 +62,13 @@ text model with Qwen3's experts, normalized whatever the file says. Clover MoE (
 Qwen 3.5 MoE's hybrid with plain rotation (no M-RoPE sections); llama.cpp runs it left to right
 like any decoder, and so does ail-llm, though the model was trained for block diffusion. Gemma 3n
 (`src/llm/gemma3n.ail`) runs its AltUp streams, LAuReL, per-layer inputs, activation sparsity
-and shared keys and values one token at a time; Gemma 4's dense files (`src/llm/gemma4.ail`) run
+and shared keys and values one token at a time; Gemma 4 (`src/llm/gemma4.ail`) runs
 in passes (`g4_steps`, each token's bits those of a step) with
 their heads of two widths, per-layer inputs and shared keys and values, with its tokenizer
-(`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Granite SWA
+(`tokenizer.ggml.model` `gemma4`: BPE over raw UTF-8 with U+2581 for spaces). Its mixture of experts
+(26B A4B; `G4Mix`) adds the experts' normed output to the dense MLP's; the router reads the attention's
+output normed on its own, and `ffn_down_exps.scale` weighs each expert (CPU only). The global layers of
+the 26B and 31B have fewer key and value heads and no `attn_v` (the keys' product is the values'). Granite SWA
 (`granite_swa`) is Granite with the per-layer window pattern and attention sinks. Kimi Linear
 (`kimi-linear`) runs its delta-attention layers (KDA) as the gated delta net with a decay per key
 feature (ggml's `kda` form of `gated_delta_net`; `src/llm/gdn.ail`, `Kda`), q, k and v each

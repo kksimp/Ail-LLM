@@ -1,7 +1,7 @@
 use std.env
 use std.task
 
-# Gemma 4's dense decoders (E2B, E4B) as llama.cpp's `gemma4` graph runs them
+# Gemma 4's decoders (E2B, E4B, and the mixtures of experts: `G4Mix`) as llama.cpp's `gemma4` graph runs them
 # (src/models/gemma4.cpp): sliding-window layers with heads of
 # `key_length_swa` features rotated at `rope.freq_base_swa`, global layers
 # with wider heads rotated by `rope_freqs` (proportional RoPE), keys and
@@ -11,6 +11,7 @@ use std.task
 # layer's output) and a scalar on each layer's output. The last
 # `shared_kv_layers` layers attend over the keys and values of the last
 # layer of their kind before them. A token runs alone (`g4_step`).
+# Global layers may have fewer key and value heads (`Layer.nkv`).
 # Other decoders whose window layers have heads of their own width
 # (`attention.key_length_swa`, Domyn-Edge) run here too: with their own
 # activation, the scale `1 / sqrt` of each layer's width, the rotation only
@@ -23,6 +24,22 @@ pub struct G4Layer
     post_norm List[float]
     ## `layer_output_scale`, 1.0 for none.
     out_scale float
+    ## The norms around a layer's experts; `none` for a dense layer.
+    mix G4Mix? = none
+
+## A layer with experts (`Layer.moe`) beside its dense MLP: both read the
+## attention's output, each through a norm of its own, and their normed
+## outputs are added before the layer's post norm (`g4_mix`).
+pub struct G4Mix
+    ## The experts' input norm (`pre_ffw_norm_2`).
+    pre List[float]
+    ## The dense MLP's output norm (`post_ffw_norm_1`).
+    post_dense List[float]
+    ## The experts' output norm (`post_ffw_norm_2`).
+    post_exps List[float]
+    ## The router reads the attention's output normed without a weight,
+    ## times these (`ffn_gate_inp.scale` over the square root of the width).
+    router List[float]
 
 pub struct G4
     layers List[G4Layer]
@@ -42,6 +59,11 @@ fn is_g4(m Model) bool
     if g := m.g4
         return g.pl >= 0
     false
+
+## Layer `l`'s key and value heads: its own count (the global layers of the
+## 26B and 31B have fewer), else the model's.
+fn g4_nkv(m Model, l Layer) int
+    if l.nkv > 0 then l.nkv else m.cfg.n_kv
 
 ## The layer whose keys and values layer `li` attends over.
 fn g4_kv_layer(m Model, g G4, li int) int
@@ -113,6 +135,7 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
         l := m.layers[li]
         gl := g.layers[li]
         hd := gl.hd
+        nkv := g4_nkv(m, l)
         lc := if l.swa then cw else cs
         ls := if l.swa then sw else sn
         h := rms(x, l.ln1, eps)
@@ -122,18 +145,18 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
         src := g4_kv_layer(m, g, li)
         if src == li
             kv := matvecs(m.d, [l.k, l.v], m.bf, h)
-            mut k := heads_norm(kv[0], cfg.n_kv, hd, l.kn, eps)
+            mut k := heads_norm(kv[0], nkv, hd, l.kn, eps)
             if l.rope
-                rope_part(mut k, cfg.n_kv, hd, hd, lc, ls)
-            v := if g.v_norm then heads_norm(kv[1], cfg.n_kv, hd, [], eps) else kv[1]
+                rope_part(mut k, nkv, hd, hd, lc, ls)
+            v := if g.v_norm then heads_norm(kv[1], nkv, hd, [], eps) else kv[1]
             if m.kv_i8
-                i8_push_all(mut c.kv[li], [k], [v], cfg.n_kv, hd, m.kv8)
+                i8_push_all(mut c.kv[li], [k], [v], nkv, hd, m.kv8)
             else
-                kv_push(mut c.kv[li], k, v, cfg.n_kv * hd, m.kv_f16)
+                kv_push(mut c.kv[li], k, v, nkv * hd, m.kv_f16)
         mut ao_opt := att_opt(cfg, l, pos + 1)
         if cfg.att_scale <= 0.0
             ao_opt.scale = 1.0 / hd.to_float().sqrt()
-        att := attention_ao(q, c.kv[src], pos + 1, cfg.n_heads, cfg.n_kv, hd, ao_opt)
+        att := attention_ao(q, c.kv[src], pos + 1, cfg.n_heads, nkv, hd, ao_opt)
         o := rms_or(matvec(m.d, l.o, m.bf, att), l.post1, eps)
         ao := [o[i] + x[i] for i in 0..dim]
         h2 := rms(ao, l.ln2, eps)
@@ -145,7 +168,10 @@ fn g4_step(m Model, g G4, mut c Cache, tok int) List[float]
             gu[0].len(),
             cfg.act32,
         ) else gelu_mul(gu[0], gu[1], geglu_mode(cfg))
-        dn := rms_or(matvec(m.d, l.down, m.bf, a), l.post2, eps)
+        mut dn0 := matvec(m.d, l.down, m.bf, a)
+        if mx := gl.mix
+            dn0 = g4_mix(m, l, mx, [ao], [dn0])[0]
+        dn := rms_or(dn0, l.post2, eps)
         mut y := [dn[i] + ao[i] for i in 0..dim]
         if pl > 0
             gt := matvec(m.d, gl.inp_gate, m.bf, y)
@@ -204,7 +230,6 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
         pli = [g4_pl_inputs(m, g, toks[t], projs[t], if t == full then cfg.n_layers else nl) par for t in 0..nt]
     t0 = lap(mut ns, ST_SETUP, t0)
     nh := cfg.n_heads
-    nkv := cfg.n_kv
     for li in 0..cfg.n_layers
         if cut and li == g.kv_from and c.tail_off
             # No layer from here writes the cache, and this pass's state is
@@ -227,6 +252,7 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
         l := m.layers[li]
         gl := g.layers[li]
         hd := gl.hd
+        nkv := g4_nkv(m, l)
         if g4_runs_ok(g, gl, l, cfg, nt)
             x = g4_layer_runs(m, g, mut c, li, x, pli, ps[0], if l.swa then cw else cs, if l.swa then sw else sn, mut ns)
             t0 = clock(ns)
@@ -270,7 +296,7 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
         if own
             # Every key and value before any token's attention: a token
             # attends to the positions up to its own, as when it ran alone.
-            g4_kv_add(mut c.kv[li], kn, vn, m, hd)
+            g4_kv_add(mut c.kv[li], kn, vn, m, nkv, hd)
         t0 = lap(mut ns, ST_KV, t0)
         att := g4_att(m, l, qs, c.kv[src], ps[0], hd)
         t0 = lap(mut ns, ST_ATT, t0)
@@ -288,14 +314,16 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
             # (`gmlp_glu_runs`): no list a token for gate, up or the gated.
             h2 := [rms(ao[t], l.ln2, eps) par for t in 0..nt]
             t0 = lap(mut ns, ST_NORM, t0)
-            if g4_tail_toks_ok(g, gl, l)
+            if gl.mix == none and g4_tail_toks_ok(g, gl, l)
                 # Down's copy-out and the rest of the layer a range of tokens
                 # a task, the same numbers.
                 dps := gmlp_glu_dps(m.d, l.gate, l.up, l.down, m.bf, h2, geglu_mode(cfg), mut ns)
                 x = g4_tail_toks(m, gl, l, dps, ao, pli, li, nt, eps, mut ns)
                 t0 = clock(ns)
                 continue
-            dn2 := gmlp_glu_runs(m.d, l.gate, l.up, l.down, m.bf, h2, geglu_mode(cfg), mut ns)
+            mut dn2 := gmlp_glu_runs(m.d, l.gate, l.up, l.down, m.bf, h2, geglu_mode(cfg), mut ns)
+            if mx := gl.mix
+                dn2 = g4_mix(m, l, mx, ao, dn2)
             x = g4_tail(m, g, gl, l, dn2, ao, pli, li, nt, eps, mut ns)
             t0 = clock(ns)
             continue
@@ -303,7 +331,9 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
         gs := gu[0]
         us := gu[1]
         acts := if cfg.act == ACT_SILU then [g4_silu(gs[t], us[t], cfg.act32) par for t in 0..nt] else g4_gelu(gs, us, geglu_mode(cfg))
-        dns := mv1(m, l.down, acts)
+        mut dns := mv1(m, l.down, acts)
+        if mx := gl.mix
+            dns = g4_mix(m, l, mx, ao, dns)
         t0 = lap(mut ns, ST_ACT, t0)
         x = g4_tail(m, g, gl, l, dns, ao, pli, li, nt, eps, mut ns)
         t0 = clock(ns)
@@ -314,6 +344,18 @@ fn g4_steps(m Model, g G4, mut c Cache, toks List[int], last bool, mut ns List[i
             m.taps.kv = [c.kv[s] for s in m.taps.kvl]
     c.pos += n0
     x
+
+## The MLP outputs of a layer with experts for the attention outputs `ao`
+## of a pass's tokens, `dns` the dense MLP's products of them: that normed,
+## plus the experts' output normed (llama.cpp's `ffn_moe_combined`).
+fn g4_mix(m Model, l Layer, mx G4Mix, ao List[List[float]], dns List[List[float]]) List[List[float]]
+    eps := m.cfg.eps
+    nt := ao.len()
+    hs := [rms(ao[t], mx.pre, eps) par for t in 0..nt]
+    rs := [rms(ao[t], mx.router, eps) par for t in 0..nt]
+    mut no := List[int]()
+    ys := mlp_tokens(m, l, hs, rs, mut no)
+    [g4_add(rms(dns[t], mx.post_dense, eps), rms(ys[t], mx.post_exps, eps)) par for t in 0..nt]
 
 ## The rest of a `g4_steps` layer after down (`dns`): the post norm and
 ## residual, the per-layer input and the output scale.
@@ -368,7 +410,7 @@ fn g4_att(m Model, l Layer, qs List[List[float]], kv List[ref KvBlock], p0 int, 
     cfg := m.cfg
     nt := qs.len()
     nh := cfg.n_heads
-    nkv := cfg.n_kv
+    nkv := g4_nkv(m, l)
     aol := g4_att_opt(cfg, l, p0 + nt, hd)
     if nt >= PASS_TILES and pf_att_ok(kv, aol, nh / nkv, nh, nkv)
         # Each token's heads joined in its own task (`pf_att_flat`): on the
@@ -398,7 +440,8 @@ fn g4_att(m Model, l Layer, qs List[List[float]], kv List[ref KvBlock], p0 int, 
 fn g4_runs_ok(g G4, gl G4Layer, l Layer, cfg Config, nt int) bool
     dim := cfg.dim
     ms := [l.q, l.k, l.v, l.o]
-    cfg.act != ACT_SILU
+    gl.mix == none
+        and cfg.act != ACT_SILU
         and gmlp_glu_ok(l.gate, l.up, l.down, nt)
         and l.gate.rows == l.up.rows
         and gguf_k(ms, steps_max(l.q.act8))
@@ -434,7 +477,7 @@ fn g4_layer_runs(
     gl := g.layers[li]
     hd := gl.hd
     nh := cfg.n_heads
-    nkv := cfg.n_kv
+    nkv := g4_nkv(m, l)
     nt := x.len()
     k := steps_max(l.q.act8)
     np := (nt + k - 1) / k
@@ -464,7 +507,7 @@ fn g4_layer_runs(
     g4_unzip(mut qkv, mut qs, mut kn, mut vn)
     t0 = lap(mut ns, ST_ROPE, t0)
     if own
-        g4_kv_add(mut c.kv[li], kn, vn, m, hd)
+        g4_kv_add(mut c.kv[li], kn, vn, m, nkv, hd)
     t0 = lap(mut ns, ST_KV, t0)
     aol := g4_att_opt(cfg, l, p0 + nt, hd)
     mut op := List[GRun]()
@@ -777,15 +820,15 @@ fn g4_att_opt(cfg Config, l Layer, n int, hd int) AttOpt
 ## The keys and values of a pass (heads of `hd`) into the cache, as
 ## `g4_step` pushes them one at a time: the half-precision blocks built on the
 ## pool (`glue_kv_add_w`).
-fn g4_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model, hd int)
+fn g4_kv_add(mut bs List[ref KvBlock], ks List[List[float]], vs List[List[float]], m Model, nkv int, hd int)
     if m.kv_i8 and m.kv8 == KV8_Q8 and ks.len() > KV_BLOCK
         # New blocks' q8_0 rows on the pool (`glue_kv_q8`, as `glue_kv_add`).
-        glue_kv_q8(mut bs, ks, vs, m.cfg.n_kv * hd)
+        glue_kv_q8(mut bs, ks, vs, nkv * hd)
         return
     if m.kv_i8
-        i8_push_all(mut bs, ks, vs, m.cfg.n_kv, hd, m.kv8)
+        i8_push_all(mut bs, ks, vs, nkv, hd, m.kv8)
         return
-    glue_kv_add_w(mut bs, ks, vs, m, m.cfg.n_kv * hd)
+    glue_kv_add_w(mut bs, ks, vs, m, nkv * hd)
 
 ## `[a[i] + b[i]]`, as `g4_step` adds a layer's output to its input.
 fn g4_add(a List[float], b List[float]) List[float]
@@ -864,6 +907,17 @@ fn mv1_ns(m Model, l QLin, xs List[List[float]], mut ns List[int]) List[List[flo
     mut r := matvecs_k_ns(m.d, [l], m.bf, xs, mut ns)
     r.pop() else []
 
+## The norms of the experts' layer prefix `p`.
+fn gload_g4_mix(d bytes, g Gguf, p str) G4Mix ! Fail
+    sc := gvec(d, g, "{p}.ffn_gate_inp.scale")?
+    k := 1.0 / sc.len().to_float().sqrt()
+    G4Mix(
+        pre: gvec(d, g, "{p}.pre_ffw_norm_2.weight")?,
+        post_dense: gvec(d, g, "{p}.post_ffw_norm_1.weight")?,
+        post_exps: gvec(d, g, "{p}.post_ffw_norm_2.weight")?,
+        router: [v * k for v in sc],
+    )
+
 ## Gemma 4's own tensors and shapes of a GGUF file (`load_gguf` reads the
 ## rest as for other models), or those of another `arch` whose window layers
 ## have heads of their own width.
@@ -889,8 +943,11 @@ fn gload_g4(d bytes, g Gguf, arch str, n_layers int, swa List[bool]) G4 ! Fail
         mut sc := 1.0
         if g.tensors.contains("{p}.layer_output_scale.weight")
             sc = gvec(d, g, "{p}.layer_output_scale.weight")?[0]
+        mut mix := none
         if g.tensors.contains("{p}.ffn_gate_inp.weight")
-            return Fail(msg: "{arch}: mixture-of-experts layers are not supported yet")
+            if arch != "gemma4"
+                return Fail(msg: "{arch}: mixture-of-experts layers are not supported yet")
+            mix = gload_g4_mix(d, g, p)?
         e := glin(d, g, "{p}.attn_q")?
         ls.push(G4Layer(
             hd: if swa[i] then hd_swa else hd_full,
@@ -898,6 +955,7 @@ fn gload_g4(d bytes, g Gguf, arch str, n_layers int, swa List[bool]) G4 ! Fail
             proj: if has_pl then glin(d, g, "{p}.proj")? else e,
             post_norm: if has_pl then gvec(d, g, "{p}.post_norm.weight")? else List[float](),
             out_scale: sc,
+            mix: mix,
         ))
     e0 := glin(d, g, "token_embd")?
     G4(
