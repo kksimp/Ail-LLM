@@ -145,6 +145,8 @@ FILES = [
     ("a norm of 63 numbers", lambda: gguf(tensor("blk.0.attn_norm.weight", dims=[63])), "attention norm"),
     ("a bias of 8 numbers", lambda: gguf(tensor("blk.0.attn_k.bias", dims=[8])), "attn_k"),
     ("a router of 32 columns", lambda: gguf(tensor("blk.0.ffn_gate_inp.weight", dims=[32, 4]), "qwen3moe", 2, moe=True), "ffn_gate_inp"),
+    # A turned (ATX) file is a good one.
+    ("4-bit ATX experts", lambda: gguf(lambda f: None, "qwen3moe", 117, moe=True), ""),
     # Weights that are not numbers.
     ("a norm that is not a number", lambda: gguf(tensor("blk.0.attn_norm.weight", data=NAN)), "not a number"),
     ("a matrix that is not a number", lambda: gguf(tensor("blk.0.attn_q.weight", data=NAN)), "scores are not numbers"),
@@ -193,6 +195,7 @@ FILES = [
     ("weights of 0 bits", directory("config.json", member(["quantization", "bits"], 0)), ""),
     ("groups of 0", directory("config.json", member(["quantization", "group_size"], 0)), "group"),
     ("1e30 positions", directory("config.json", member(["max_position_embeddings"], 1e30)), ""),
+    ("a token id past the embeddings", directory("tokenizer.json", lambda x: next(t for t in x["added_tokens"] if t["content"] == "<|im_end|>").__setitem__("id", 65535)), "not one of this model's"),
     ("a token id of 1e30", directory("tokenizer.json", member(["added_tokens", 0, "id"], 1e30)), ""),
     ("a token id of 400 digits", directory("tokenizer.json", lambda x: json.dumps(x).replace('"id": 278', '"id": ' + "9" * 400)), ""),
     ("a top_k of 1e30", directory("generation_config.json", member(["top_k"], 1e30)), ""),
