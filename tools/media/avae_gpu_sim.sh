@@ -14,8 +14,8 @@ sed -n '/^AVAE_SIMD_MSL := """/,/^"""/p' src/media/acevae_gpu_simd.ail | sed -e 
     -e 's/^ *threadgroup float \([a-z]*\)\[/alignas(16) static float \1[/' > "$out/kernels.h"
 [ "$(grep -c '^alignas(16) static' "$out/kernels.h")" = 2 ]
 pids=()
-# BM BN WM WF PF; the first two are the defaults
-for cfg in "64 64 2 0 0" "64 16 4 0 0" "64 64 2 1 1" "64 16 4 1 1" "64 128 2 0 1" "32 128 2 0 0" "32 64 1 0 1" \
+# BM BN WM WF PF; the music VAE takes 32 128 and 64 16 with WF 0, the vocoder 64 by 64, 48, 24 and 16 with WF 1
+for cfg in "64 64 2 1 0" "64 48 2 1 0" "64 24 4 1 0" "64 16 4 1 0" "64 64 2 0 0" "64 16 4 0 0" "64 64 2 1 1" "64 16 4 1 1" "64 128 2 0 1" "32 128 2 0 0" "32 64 1 0 1" \
     "64 96 2 2 0" "64 48 2 2 1" "64 24 4 2 0" "64 64 2 2 0"; do
     (
         read -r bm bn wm wf pf <<< "$cfg"
