@@ -424,6 +424,13 @@ The gated delta net's value heads stay in Hugging Face's order (value head `h` r
 not read. Qwen3.5 4B MLX 4-bit against mlx-lm 0.32.2 (CPU, cloud x86-64, 2026-12-19): the
 prompt ids and 100 greedy tokens after a 72-token chat prompt are the same.
 
+Qwen 3's (`qwen3`) goes the same way. Qwen 2's, Llama's and Mistral's (`qwen2`, `llama`,
+`mistral`) have the plain decoder's layout and its own loader (`load_model`), with Llama 3's
+rotation scaling (`rope_scaling` of type `llama3`). Every other `model_type`, another scaling
+(`linear`, `yarn`), a sliding window or an activation other than `silu` is refused by name when
+the model loads, since its tensors may have the plain decoder's names and need more than it
+does with them; a GGUF file of the model may still run.
+
 **ACE-Step's planner.** `ail-llm ace-lm --models DIR --request JSON` is acestep.cpp's `ace-lm`
 (`src/llm/aceplan.ail`, ported from its MIT sources): it reads the same request, fills the
 metadata the request lacks under the same constraint machine (phase 1), writes the audio
@@ -437,7 +444,7 @@ same, phase 1's greedy text the same but one digit, and phase 2's first code dis
 within 0.013 nats (KL); the codes themselves differ, as any two backends' do. On the CPU it
 takes the runner's defaults: products that round their inputs to 8 bits (`--act 8`, as ggml's CPU
 products do) and a half-precision cache (as acestep.cpp's); `--exact` gives single precision
-and a double-precision cache. Phase 2 reads only the head rows it samples from (the end token
+and a double-precision cache. A `--device` whose GPU cannot be used falls back to those same CPU defaults. Phase 2 reads only the head rows it samples from (the end token
 and the audio codes, 65,560 of 217,204, as acestep.cpp's partial head), with the same bits as
 the whole head. Any `--device` but `CPU` runs the GPU plan (`src/llm/gq3.ail`).
 The sampler (`ace_sample`, acestep.cpp's `sample_top_k_p` in f32) skips the terms that cannot
@@ -1131,11 +1138,14 @@ always do (`mlp_k`, 128 rows of gate and of up a task). Where AIL's fused kernel
 (`bytes.rows_fused()`: every x86-64, AVX-VNNI or AVX2 (AIL #2370), ARM64 with `sdot`; `AIL_ROWS4=0` turns them
 off) `w` and the fused region are the default (`AIL_LLM_TASKS=0`, `AIL_LLM_FUSE=0` turn
 them off), else 128-row tasks and no fused region. `AIL_LLM_FUSE_PARTS=1` packs down's
-input in the region's tasks (measured level). A CPU run on a machine
+input in the region's tasks (measured level). A mixture's token
+keeps its experts' products in reused buffers (`AIL_LLM_MOE_STEP=0` makes lists of them, the
+same numbers). A CPU run on a machine
 whose cores are all alike keeps AIL's workers awake with its parallel loops
 (`task.hold`), with one run of rows a worker: BLOOM 560M and GPT-2 decode +2 to 6% from 4
 threads, six larger models level (5900X, Windows). `AIL_LLM_HOLD=0` turns it off, `AIL_LLM_HOLD=1` on where some
-cores are slower. Gemma 4's token
+cores are slower. With the workers held, one token's
+attention goes to the pool from 24 positions, else from 128 (`AIL_LLM_ATT_PAR=N`). Gemma 4's token
 runs its MLP as one region too (`AIL_LLM_G4_STEP=0` keeps the separate stages), and in the
 8-bit mode its two small matrices a layer are read as bf16, the same numbers in half the
 bytes (`AIL_LLM_G4_BF16=0` keeps the file's f32). `AIL_LLM_FEED=passes|blocks|N` and
@@ -3226,6 +3236,7 @@ src/llm/gemma4.ail     Gemma 4's dense decoders: heads of two widths, per-layer 
 src/llm/limite.ail     Limite: value embeddings, exclusive self attention, MUDD connections (`limite`)
 src/llm/quark.ail      Quark: value residuals, short convolutions beside the window attention (`quark`)
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
+src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)

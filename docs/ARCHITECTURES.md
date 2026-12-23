@@ -479,6 +479,15 @@ The prompts are shorter than the windows, so the window itself is not exercised 
 negative control: the stand-in with SmolLM3's layers without positions rotated parts from the
 CPU's tokens at the fifth token of "def fibonacci(n):".
 
+The trellis formats of agentionai's Gyro files (TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7, GGUF types
+144 to 149, 1.6 to 3.6 bits a weight) are read too (`src/llm/trellis.ail`). llama.cpp itself does not
+have them: the layouts and the codebook (`src/llm/trellis_table.ail`, written by
+`tools/gen_trellis.py`) are those of its fork at https://gitlab.com/agentionai-group/llama.cpp (MIT,
+Copyright (c) 2023-2026 The ggml authors), and the tests hold the fork's own test vectors. Products are
+dequantized rows. Files made for states of another width than 15 bits (`agention.trellis.state_bits`,
+or none named) are refused, as the fork refuses them. In Gyro files the experts alone have these types,
+and are folded.
+
 Files with Hadamard-folded weights (`prism.hadamard.*`, `src/llm/folded.ail`; usually PTQ1_0 or
 another ternary format) hold `W D H` for each matrix `W`, with `D` a sign a column and `H` the
 normalized Walsh-Hadamard matrix of each block of columns: every product's input is turned by the

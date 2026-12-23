@@ -183,7 +183,10 @@ def checks(acc):
             s, ss = acc.read(src)
             off = len(x) / sr - len(s) / ss
             ok = ok and sr == 44100 and np.isfinite(x).all() and abs(off) < 0.03
-            note += f" {n[0]} {len(x) / sr:.2f} s ({off * 1000:+.0f} ms), peak {np.abs(x).max(initial=0):.2f};"
+            if len(srcs) <= 3:
+                note += f" {n[0]} {len(x) / sr:.2f} s ({off * 1000:+.0f} ms), peak {np.abs(x).max(initial=0):.2f};"
+        if len(srcs) > 3:
+            note = f"{len(srcs)} pieces, each as long as its source"
         if want:
             w = acc.ref("seedvc", f"vc-{stem}.wav", srcs[0], voice, str(steps))
             if w is None:
@@ -213,7 +216,8 @@ def checks(acc):
         weights()
         s, v = voices()
         if A.long:
-            return convert("ten minutes", "long", v, [acc.ten_minutes(44100, 1)], steps=4, want=False)
+            x, sr = acc.read(acc.ten_minutes(44100, 1))      # the app sends pieces of 12 s
+            return convert("ten minutes in 50 pieces", "long", v, [acc.write(f"piece{i:02d}.wav", x[i * 12 * sr:(i + 1) * 12 * sr], sr) for i in range(50)], steps=2, want=False)
         if A.edge:
             odd = acc.odd_inputs(44100)
             for n, p in odd.items():
