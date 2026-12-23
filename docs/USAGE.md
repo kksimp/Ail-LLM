@@ -468,6 +468,12 @@ from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pa
 Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
 
+Directories with no quantization load as well, with every matrix in BF16, F16 or F32, read in place and run
+with the products of a GGUF file's F16 matrices: mlx-lm's `convert` without `-q`, and Hugging Face's original files
+of the plain decoders above and of Qwen 3.5 (several files: `join` first). They are larger and slower than 4-bit
+files. Refused by name: originals whose experts are stored one by one (mlx-lm's `convert` stacks them), files
+quantized by another tool, and Qwen 4, Inkling 2 and Mistral Large 5 directories with no quantization.
+
 Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`), LFM2's (`lfm2`,
 its mixture `lfm2_moe`, and the text of `lfm2_vl`) and LFM3's (`lfm3`, and the text of `lfm3_vl`) are described in
 `src/llm/mlx_small.ail`.
