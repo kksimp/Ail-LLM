@@ -38,7 +38,7 @@ Mark: **v0.1** must-have, **later**, **skip**. "Today" is what ail-llm has now.
 | llama.cpp feature | Mark | Today |
 |---|---|---|
 | GGUF v2/v3 reader (metadata, tensor table, alignment, mmap) | v0.1 | none |
-| GGUF split files (`-00001-of-0000N`) | later | none |
+| GGUF split files (`-00001-of-0000N`) | later | made one file by `ail-llm join` |
 | MLX safetensors directory (not in llama.cpp; ours) | v0.1 | yes |
 | F32, F16, BF16 tensors | v0.1 | BF16 scales only |
 | Q8_0, Q4_0 | v0.1 | none |

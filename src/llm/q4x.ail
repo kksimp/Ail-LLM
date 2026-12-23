@@ -78,6 +78,10 @@ pub struct Q4x
     eos int = -1
     pk int = 0
     tab QLin? = none
+    ## An MLX directory's table is in parts: the parts after `tab`, and the
+    ## first row of each part; empty for a table in one piece.
+    more List[QLin] = []
+    starts List[int] = []
     ## `per_layer_token_embd.scale`, 1 where the file has none.
     tsc float = 1.0
     ## The indexer's keys stay whole where `Cache.f16` halves the rest: a
@@ -114,17 +118,23 @@ fn q4x_step(m Model, d Q4x, mut c Cache, tok int) List[float]
         dl := d.layers[li]
         if dl.pkey != none
             xs = q4x_ple(m, d, dl, xs, c.conv, tok, pos)
-        cur, w := q4x_mix(m, d, dl.att, xs)
+        cur0, w := q4x_mix(m, d, dl.att, xs)
+        mut cur := cur0
+        layer_in(m, mut cur)
         mut a := List[float]()
         if g := l.gdn
             mut p := matvecs(m.d, [l.q, l.k, l.v], m.bf, cur)
             if al := g.alpha
                 p[2] = p[2].concat(matvec(m.d, al, m.bf, cur))
-            a = matvec(m.d, l.o, m.bf, gdn_token(g, p, c.gdn[li], cfg.eps))
+            mut y := gdn_token(g, p, c.gdn[li], cfg.eps)
+            fold_gdn_out(m, g, mut y)
+            a = matvec(m.d, l.o, m.bf, y)
         else
             a = q4x_att(m, d, dl, l, cur, mut c.kv[li], c.conv[li], c.f16 and not d.whole_keys, pos, cs, sn)
         xs = q4x_add(xs, a, w)
-        cur2, w2 := q4x_mix(m, d, dl.ffn, xs)
+        cur20, w2 := q4x_mix(m, d, dl.ffn, xs)
+        mut cur2 := cur20
+        layer_in(m, mut cur2)
         xs = q4x_add(xs, mlp_one(m, l, cur2, cur2), w2)
     c.pos += 1
     out, _w := q4x_mix(m, d, d.head, xs)
@@ -218,17 +228,21 @@ fn q4x_steps(m Model, d Q4x, mut c Cache, toks List[int]) List[List[float]]
         if dl.pkey != none
             for t in 0..nt
                 xss[t] = q4x_ple(m, d, dl, xss[t], c.conv, toks[t], p0 + t)
-        curs, ws := q4x_mix_k(m, d, dl.att, xss)
+        curs0, ws := q4x_mix_k(m, d, dl.att, xss)
+        mut curs := curs0
+        layer_ins(m, mut curs)
         mut atts := List[List[float]]()
         if g := l.gdn
             mut p := matvecs_k(m.d, [l.q, l.k, l.v], m.bf, curs)
             pa := if al := g.alpha then matvecs_k(m.d, [al], m.bf, curs)[0] else List[List[float]]()
             ys := gdn_run(g, mut p[0], p[1], p[2], pa, c.gdn[li], cfg.eps)
-            atts = matvecs_k(m.d, [l.o], m.bf, ys)[0]
+            atts = matvecs_k(m.d, [l.o], m.bf, fold_gdn_outs(m, l, ys))[0]
         else
             atts = q4x_att_k(m, d, dl, l, li, curs, mut c, p0, css, sns)
         xss = [q4x_add(xss[t], atts[t], ws[t]) par for t in 0..nt]
-        cur2s, w2s := q4x_mix_k(m, d, dl.ffn, xss)
+        cur2s0, w2s := q4x_mix_k(m, d, dl.ffn, xss)
+        mut cur2s := cur2s0
+        layer_ins(m, mut cur2s)
         fs := mlp_tokens(m, l, cur2s, cur2s, mut no)
         xss = [q4x_add(xss[t], fs[t], w2s[t]) par for t in 0..nt]
     c.pos += nt
@@ -294,7 +308,7 @@ fn q4x_att_k(
     else
         qs := [qgs[t][0] for t in 0..nt]
         atts = heads_k(m, l, qs, c.kv[li], [t for t in 0..nt], p0, false)
-    gated := [apply_qgate(atts[t], qgs[t][1]) par for t in 0..nt]
+    gated := [sub_norm(m, apply_qgate(atts[t], qgs[t][1]), l.sub1) par for t in 0..nt]
     matvecs_k(m.d, [l.o], m.bf, gated)[0]
 
 ## Streams `xs` after adding output `y` by each stream's weight `w`.
@@ -331,7 +345,7 @@ fn q4x_att(
     ns := sel.len()
     pk := if ns == n then kv else kv_pick(kv, sel, cfg.n_kv * cfg.hd)
     att := attention_ao(q, pk, ns, cfg.n_heads, cfg.n_kv, cfg.hd, att_opt(cfg, l, ns))
-    matvec(m.d, l.o, m.bf, apply_qgate(att, qg))
+    matvec(m.d, l.o, m.bf, sub_norm(m, apply_qgate(att, qg), l.sub1))
 
 ## The positions QSA layer `dl` reads at `pos`, in order; the position's raw
 ## indexer key joins its history `hc` (in half precision when `f16`), and
@@ -458,7 +472,7 @@ fn q4x_ple(
         for g in 0..d.nhpg
             hh := (o - 1) * d.nhpg + g
             rw := (rolling % d.sizes[hh].to_u64()).to_int() + d.offs[hh]
-            er := dequant_row(m.d, tab, m.bf, rw)
+            er := if d.starts.is_empty() then dequant_row(m.d, tab, m.bf, rw) else q4x_row_of(m, d, tab, rw)
             emb.extend(if d.tsc == 1.0 then er else [v * d.tsc for v in er])
     pkey := dl.pkey else unreachable("qwen4exp: PLE without its key")
     pval := dl.pval else unreachable("qwen4exp: PLE without its value")
@@ -508,6 +522,13 @@ fn q4x_ple(
             for i in 0..dim
         ])
     out
+
+## Row `rw` of a table in parts.
+fn q4x_row_of(m Model, d Q4x, tab QLin, rw int) List[float]
+    mut k := d.starts.len() - 1
+    while d.starts[k] > rw
+        k -= 1
+    dequant_row(m.d, if k == 0 then tab else d.more[k - 1], m.bf, rw - d.starts[k])
 
 ## Number `f` of position `p`'s PLE row (lists from `s0`, `w` numbers each).
 fn q4x_ple_at(conv List[ref ConvHist], s0 int, w int, p int, f int) float
@@ -565,12 +586,11 @@ fn gload_q4x(d bytes, g Gguf, arch str, n_layers int, dim int, n_rot int) Q4x ! 
     mut ls := List[Q4xLayer]()
     for i in 0..n_layers
         p := "blk.{i}"
-        r := ratios[i]
+        # llama.cpp reads no ratio on a recurrent layer.
+        r := if g.tensors.contains("{p}.ssm_out.weight") then 0 else ratios[i]
         qsa := r > 0
         if qsa and (r < 2 or top % r != 0 or idim < n_rot or nih < 1)
             return Fail(msg: "{p}: QSA blocks of {r} with {top} kept, {nih} indexer heads of {idim}")
-        if qsa and g.tensors.contains("{p}.ssm_out.weight")
-            return Fail(msg: "{p}: QSA on a recurrent layer")
         pl := el.contains(i)
         ls.push(Q4xLayer(
             att: q4x_hc(d, g, "{p}.hc_attn", true)?,
@@ -615,7 +635,14 @@ fn gload_q4x(d bytes, g Gguf, arch str, n_layers int, dim int, n_rot int) Q4x ! 
     pw := ls[el[0]].pw
     if pw.len() != hc * dim * out.pk
         return Fail(msg: "{arch}: PLE's convolution has {pw.len()} taps for {hc} streams of {dim} and {out.pk} taps")
-    out.tab = glin(d, g, "per_layer_token_embd")?
+    # In place: a copy for products would be 20 GB for the 35B's Q5_0 table.
+    out.starts = hy4f_ints(d, g, "{arch}.ple.table_starts")?
+    if not out.starts.is_empty()
+        out.tab = glin_table(d, g, "per_layer_token_embd.0")?
+        for k in 1..out.starts.len()
+            out.more.push(glin_table(d, g, "per_layer_token_embd.{k}")?)
+        return out
+    out.tab = glin_table(d, g, "per_layer_token_embd")?
     if g.tensors.contains("per_layer_token_embd.scale")
         out.tsc = gvec(d, g, "per_layer_token_embd.scale")?[0]
     out

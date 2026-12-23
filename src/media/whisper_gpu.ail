@@ -9,10 +9,10 @@
 #   weights widened at load, twice the encoder's size in the file. `WHG_MSL` holds its two extra steps, the widening and
 #   the exact GELU.
 # The attention is a flash attention (keys and values in half precision, every query over every key): Metal's own (on an M2 a
-# window is six times faster with it), or elsewhere with SIMD groups std.gpu.quant's `attn_flash_tok` (on an RTX 3070 2.3 ms
-# a layer where std.gpu.dit's takes 45.6). Without SIMD groups it is std.gpu.dit's in single precision;
-# AIL_LLM_WHISPER_GPU_ATT=flash or f32 chooses. f32
-# sums in the GPU's order: not the CPU path's bits.
+# window is six times faster with it), with tensor cores `coop_attn` of whisper_gpu_attn.ail (on an RTX 3070 1.5 ms a layer),
+# or else with SIMD groups std.gpu.quant's `attn_flash_tok` (2.3 ms there, std.gpu.dit's 45.6). Without SIMD groups it is
+# std.gpu.dit's in single precision; AIL_LLM_WHISPER_GPU_ATT=flash (never the tensor cores) or f32 chooses. f32 sums in the
+# GPU's order: not the CPU path's bits.
 use std.env
 use std.gpu
 use std.gpu.conv
@@ -58,6 +58,8 @@ pub struct WhGpu
     hp List[WhgHalf]
     ## The flash attention (Metal's or `attn_flash_tok`), else empty: `dit_attn`.
     flash List[gpu.Pipeline]
+    ## The one on tensor cores (whisper_gpu_attn.ail), taken instead of it where there is one.
+    coop List[gpu.Pipeline]
     c1 WhgLin
     c2 WhgLin
     blocks List[WhgBlock]
@@ -143,8 +145,10 @@ fn whg_file(dev gpu.Device, m WhWModel, names List[str]) List[WhgLin] ! Fail
             return Fail(msg: "whisper --gpu: {name} starts at an odd byte of the file; AIL_LLM_WHISPER_GPU_W=f32 copies it")
         lo = lo.min(t.off)
         hi = hi.max(t.off + 2 * t.rows * t.cols)
-    # A buffer over the file's own pages starts at a multiple of 16 bytes (`Device.map_range`).
-    lo = lo / 16 * 16
+    # A buffer over the file's own pages starts at a multiple of 16 bytes (`Device.map_range`). Elsewhere it is a copy, and
+    # starts at the first matrix: the file puts them all a multiple of 16 bytes apart, and a product reads whole vectors then.
+    if not dev.spirv()
+        lo = lo / 16 * 16
     w := dev.map_range(m.d, lo, hi - lo) else e
         return whg_err(e)
     mut out := List[WhgLin]()
@@ -184,6 +188,8 @@ struct WhgKit
     gelu_p gpu.Pipeline
     hp List[WhgHalf]
     flash List[gpu.Pipeline]
+    ## `coop_attn` of whisper_gpu_attn.ail, in place of the flash attention where the device has tensor cores; else empty.
+    coop List[gpu.Pipeline]
 
 fn whg_kit(dev gpu.Device, hd int, nt int) WhgKit ! Fail
     wform := env.get("AIL_LLM_WHISPER_GPU_W") else ""
@@ -206,7 +212,10 @@ fn whg_kit(dev gpu.Device, hd int, nt int) WhgKit ! Fail
         if not dev.msl_simd()
             return Fail(msg: "whisper --gpu: the flash attention needs SIMD groups of 32 lanes; AIL_LLM_WHISPER_GPU_ATT=f32 does without")
         flash.push(whg_flash(dev, hd, nt)?)
-    WhgKit(cv: cv, dk: dk, widen: widen, gelu_p: gelu_p, hp: hp, flash: flash)
+    mut coop := List[gpu.Pipeline]()
+    if want == "" and not flash.is_empty() and dev.coop_matrix() and hd == 64
+        coop.push(whg_coop(dev)?)
+    WhgKit(cv: cv, dk: dk, widen: widen, gelu_p: gelu_p, hp: hp, flash: flash, coop: coop)
 
 ## An encoder of `ws` (the two convolutions, then a block's query, key, value, output and MLP matrices), `norms` (a
 ## block's two, then the final one) and the positions `pos` (`nt` rows of the width), with `nh` heads over `nm` mels, and
@@ -233,6 +242,7 @@ fn whg_new(dev gpu.Device, kit WhgKit, ws List[WhgLin], norms List[gpu.Buffer], 
         gelu_p: kit.gelu_p,
         hp: kit.hp,
         flash: kit.flash,
+        coop: kit.coop,
         # Without the encoder nothing reads the convolutions.
         c1: ws[0],
         c2: ws[1],
@@ -271,7 +281,9 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     hd := ns / m.n_head
     if hd * m.n_head != ns or hd > 256 or nf != 2 * nt
         return Fail(msg: "whisper --gpu: unsupported shape")
+    t_dev := time.since_ms(t0)
     kit := whg_kit(dev, hd, nt)?
+    t_kit := time.since_ms(t0)
     half := not kit.hp.is_empty()
     with_enc := (env.get("AIL_LLM_WHISPER_GPU_ENC") else "") != "0"
     with_dec := wh_gpu_dec_on(half)
@@ -301,12 +313,13 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
             j := names.len().min(i + 6)
             ws.extend(whg_lins(dev, kit.widen, m, names[i..j])?)
             i = j
+    t_ws := time.since_ms(t0)
     dec := if with_dec then [whd_open(dev, m, ws[n_enc..])?] else List[WhGpuDec]()
     g := whg_new(dev, kit, ws, norms, wh_sinusoid_rows(nt, ns).flatten(), nt, m.n_head, m.n_mels, dec)?
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
-        att := if g.flash.is_empty() then "f32" else "flash"
+        att := if g.flash.is_empty() then "f32" elif g.coop.is_empty() then "flash" else "tensor cores"
         wt := if g.hp.is_empty() then "f32" else "f16"
-        io.eprint("whisper --gpu: {dev.name()}, {g.blocks.len()} layers and {if with_dec then m.n_dec else 0} of the decoder up in {time.since_ms(t0)} ms, weights {wt}, attention {att}")
+        io.eprint("whisper --gpu: {dev.name()}, {g.blocks.len()} layers and {if with_dec then m.n_dec else 0} of the decoder up in {time.since_ms(t0)} ms (device {t_dev}, kernels {t_kit - t_dev}, weights {t_ws - t_kit}), weights {wt}, attention {att}")
     g
 
 ## The rows of `xb` by `a` plus its bias into `out`, and with `res` onto what `out` holds.
@@ -360,11 +373,14 @@ fn WhGpu.flash_job(self, q gpu.Buffer, k gpu.Buffer, v gpu.Buffer, out gpu.Buffe
     tgs := if plain then nh * (((n + 7) / 8 + nsg - 1) / nsg) else quant.attn_flash_mx_tgs(f, n, nh, 1, 1)
     mut sb := List[u8]()
     sb.push_f32_le(1.0 / (self.ns / nh).to_float().sqrt())
+    scb := bytes.from_list(sb).i32_le(0)
+    if not self.coop.is_empty()
+        return whg_coop_job(self.coop[0], q, k, v, out, nh, n, nt, scb)
     # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
     gpu.Job(
         p: self.flash[0],
         bufs: [q, k, v, out, self.zero],
-        consts: [nt - 1, n, nh, 1, bytes.from_list(sb).i32_le(0), self.ns, 1, nt],
+        consts: [nt - 1, n, nh, 1, scb, self.ns, 1, nt],
         n: tgs * 32 * nsg,
         tg: 32 * nsg,
     )

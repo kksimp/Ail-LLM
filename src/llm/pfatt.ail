@@ -57,7 +57,7 @@ fn pf_att_qb() int
 ## Whether `pf_att` serves a block's attention over `kv` with the options `ao`
 ## of its last token: the half-precision cache with the attention kernels
 ## (`att_kernels`), every query head of a KV head in one task (`g` is
-## `nh / nkv`), and no sinks. A cap, ALiBi and a window (`AttOpt.win`) shape
+## `nh / nkv`), and no sinks but in the single-precision mode (`sinks32`). A cap, ALiBi and a window (`AttOpt.win`) shape
 ## each token's row in the tile as `heads16` shapes it (`shape_scores_from`).
 ## In the single-precision mode (`pf_f32`) AIL's `attend_f16` applies a cap and
 ## a sliding window itself (`cap`, `win`); a chunked window that reaches past
@@ -72,7 +72,7 @@ fn pf_att_ok(kv List[ref KvBlock], ao AttOpt, g int, nh int, nkv int) bool
         and (ao.from == 0 or ao.win > 0)
         and not (ao.f32 and ao.from > 0 and att32_win(ao) == 0)
         and (not kv_q8(kv[0]) or pf_f32(ao) or not att_shaped(ao))
-        and ao.sinks.is_empty()
+        and (ao.sinks.is_empty() or (pf_f32(ao) and sinks32(ao)))
 
 ## The sliding window AIL's `attend_f16` applies (`win`): `AttOpt.win`, 0 for a
 ## chunked window, which it can't.
@@ -333,7 +333,29 @@ fn att32_ok(bs List[ref KvBlock], ao AttOpt) bool
     ao.f32
         and (bs[0].vh.len() > 0 or kv_q8(bs[0]))
         and (ao.from == 0 or att32_win(ao) > 0)
-        and ao.sinks.is_empty()
+        and (ao.sinks.is_empty() or sinks32(ao))
+
+## Whether the single-precision attention takes the sinks of `ao` (gpt-oss): not with ALiBi's call a head.
+## `attend_f16_ml` gives each row's largest score `m` and sum `l` beside its outputs, and a sink, a score with no
+## value, only makes that sum larger: `att32_sink` and `att32_merge`.
+fn sinks32(ao AttOpt) bool
+    ao.alibi == 0.0
+
+## The outputs of an `attend_f16_ml` call of `rows` rows (query head `h0 + r % cnt` in row `r`), each row times
+## `l / (l + e^(sink - m))`.
+fn att32_sink(mut o List[float], rows int, hd int, sinks List[float], h0 int, cnt int) List[float]
+    for r in 0..rows
+        m := o[rows * hd + 2 * r]
+        l := o[rows * hd + 2 * r + 1]
+        s := sinks[h0 + r % cnt]
+        mx := m.max(s)
+        a := l * (m - mx).exp()
+        f := a / (a + (s - mx).exp())
+        for i in r * hd..(r + 1) * hd
+            o[i] *= f
+    for _r in 0..2 * rows
+        _x := o.pop()
+    o
 
 ## Position chunks of the single-precision attention (`AIL_LLM_ATT_SPLIT`, a
 ## multiple of 16 positions, at least 256, 4,096 or 2,048 for a `q8_0` cache when unset; off windowed or with ALiBi slopes, whose per-chunk offsets the merge would not carry): a row
@@ -440,7 +462,7 @@ fn att32_split_step(
     nt := nkv * per
     nc := (n - 1) / sp + 1
     parts := [att32_task_part(q, bs, n, i / nc, i % nc, g, rep, nkv, hd, ao, sp) par for i in 0..nt * nc]
-    [att32_merge(parts[t * nc..(t + 1) * nc], g.min(rep - g * (t % per)), hd) for t in 0..nt].flatten()
+    [att32_merge(parts[t * nc..(t + 1) * nc], g.min(rep - g * (t % per)), hd, ao.sinks, t / per * rep + g * (t % per), rep) for t in 0..nt].flatten()
 
 ## Chunk `c` of task `t` of `att32_split_step`: up to `g` heads of one KV head,
 ## numbered as `att_task` numbers its tasks.
@@ -464,8 +486,9 @@ fn att32_task_part(
 ## `rows` rows of `hd` outputs from parts over disjoint positions, each part's
 ## outputs then each row's `m` and `l` (`attend_f16_ml`): per row the parts'
 ## outputs weighted by `l * e^(m - M)`, `M` the largest `m`, in `float`, the
-## parts in order (the same bits wherever a row is merged).
-fn att32_merge(parts List[List[float]], rows int, hd int) List[float]
+## parts in order (the same bits wherever a row is merged). With `sinks`, row `r` is query head `h0 + r % cnt` and its
+## sink's `e^(sink - M)` joins the weights' sum.
+fn att32_merge(parts List[List[float]], rows int, hd int, sinks List[float], h0 int, cnt int) List[float]
     mut out := List[float]()
     out.reserve(rows * hd)
     np := parts.len()
@@ -475,6 +498,10 @@ fn att32_merge(parts List[List[float]], rows int, hd int) List[float]
             mx = mx.max(parts[p][rows * hd + 2 * r])
         mut ws := List[float]()
         mut tot := 0.0
+        if not sinks.is_empty()
+            s := sinks[h0 + r % cnt]
+            mx = mx.max(s)
+            tot = (s - mx).exp()
         for p in 0..np
             w := parts[p][rows * hd + 2 * r + 1] * (parts[p][rows * hd + 2 * r] - mx).exp()
             ws.push(w)
@@ -502,7 +529,7 @@ fn heads32(
     sp := att32_split(ao, kv_q8(bs[0]))
     if sp > 0 and n > sp
         parts := [heads32_part(q, bs, n, h0, cnt, rep, nkv, hd, ao, sp, c) for c in 0..(n - 1) / sp + 1]
-        return att32_merge(parts, cnt, hd)
+        return att32_merge(parts, cnt, hd, ao.sinks, h0, cnt)
     kvh := h0 / rep
     nb := (n + KV_BLOCK - 1) / KV_BLOCK
     if ao.alibi != 0.0 and cnt > 1
@@ -518,6 +545,9 @@ fn heads32(
         vi := [bs[j].vi for j in 0..nb]
         rb := q8_row(nkv * hd)
         hb := kvh * q8_row(hd)
+        if not ao.sinks.is_empty()
+            out.attend_q8_0_ml(q, h0 * hd, cnt, hd, n, cnt, att32_win(ao), ki, hb, rb, vi, hb, rb, ao.scale, ao.cap, 0.0)
+            return att32_sink(mut out, cnt, hd, ao.sinks, h0, cnt)
         out.attend_q8_0(q, h0 * hd, cnt, hd, n, cnt, att32_win(ao), ki, hb, rb, vi, hb, rb, ao.scale, ao.cap, sl)
         return out
     if bs[0].t
@@ -545,6 +575,11 @@ fn heads32(
         return out
     ks := [bs[j].kh for j in 0..nb]
     vs := [bs[j].vh for j in 0..nb]
+    if not ao.sinks.is_empty()
+        kb := 2 * kvh * hd
+        vb := kvh * hd * VH_ROW
+        out.attend_f16_ml(q, h0 * hd, cnt, hd, n, cnt, att32_win(ao), ks, kb, 2 * nkv * hd, vs, vb, ao.scale, ao.cap, 0.0)
+        return att32_sink(mut out, cnt, hd, ao.sinks, h0, cnt)
     out.attend_f16(
         q,
         h0 * hd,
@@ -714,6 +749,9 @@ fn pf_att32_tile_o(
     if q8
         rb := q8_row(nkv * hd)
         hb := kvh * q8_row(hd)
+        if not ao.sinks.is_empty()
+            o.attend_q8_0_ml(q, 0, (b - a) * rep, hd, pos + a + 1, rep, win, ks, hb, rb, vs, hb, rb, scale, cap, 0.0)
+            return att32_sink(mut o, (b - a) * rep, hd, ao.sinks, kvh * rep, rep)
         o.attend_q8_0(q, 0, (b - a) * rep, hd, pos + a + 1, rep, win, ks, hb, rb, vs, hb, rb, scale, cap, sl)
         return o
     if lt
@@ -736,6 +774,11 @@ fn pf_att32_tile_o(
             0.0,
         )
         return o
+    if not ao.sinks.is_empty()
+        rows := (b - a) * rep
+        vb := kvh * hd * VH_ROW
+        o.attend_f16_ml(q, 0, rows, hd, pos + a + 1, rep, win, ks, 2 * kvh * hd, 2 * nkv * hd, vs, vb, scale, cap, 0.0)
+        return att32_sink(mut o, rows, hd, ao.sinks, kvh * rep, rep)
     o.attend_f16(
         q,
         0,
@@ -825,7 +868,7 @@ fn pf_att32_split(
                 pf_att32_part(q, ks, vs, rows, rep, pos + i + 1 - k * sp, k, c, kvh, nkv, hd, ao.scale, ao.cap, q8, sp)
                 for c in 0..k + 1
             ]
-            o := att32_merge(parts, rows, hd)
+            o := att32_merge(parts, rows, hd, ao.sinks, kvh * rep, rep)
             for t in 0..e - i
                 outs.push(o[t * qw..(t + 1) * qw])
         i = e
@@ -960,7 +1003,51 @@ pub fn bench_pfatt(m Model, n int, nt int, reps int) List[str]
         for t in 0..8
             np := pos + t + 1
             parts := [heads32_part(qt[t], bs, np, kvh * rep, rep, rep, nkv, hd, ao, 256, c) for c in 0..(np - 1) / 256 + 1]
-            tok := att32_merge(parts, rep, hd)
+            tok := att32_merge(parts, rep, hd, ao.sinks, kvh * rep, rep)
             for i in 0..rep * hd
                 assert(tok[i] == tiles[t][i])
                 assert((tok[i] - plain[t][i]).abs() <= 1.0e-5 * (1.0 + plain[t][i].abs()))
+
+## Attention sinks in the single-precision mode: near `head_out`'s numbers (doubles; an 8-bit cache's take the query in
+## eight bits too, so those are farther), plain, windowed and in chunks (`att32_split`), and the same bits by token
+## (`att_task`) and by tile (`pf_att`), on both caches.
+@test fn att32_sinks_match_head_out()
+    hd := 32
+    nkv := 2
+    rep := 3
+    nh := nkv * rep
+    w := nkv * hd
+    n := 600
+    nt := 9
+    qt := [[(0.37 * (i + 13 * t).to_float()).sin() * 2.0 for i in 0..nh * hd] for t in 0..nt]
+    for f16 in [true, false]
+        mut bs := List[ref KvBlock]()
+        ks := [[(0.017 * (t * w + j).to_float()).cos() for j in 0..w] for t in 0..n]
+        vs := [[(0.023 * (t * w + j).to_float()).sin() - 0.25 for j in 0..w] for t in 0..n]
+        if f16
+            kv_push_all(mut bs, ks, vs, w, true)
+        else
+            q8_push_all(mut bs, ks, vs, w)
+        for win in [0, 100]
+            for sp in [0, 256]
+                mut ao := att_plain(hd)
+                ao.sinks = [-3.0, 2.5, 6.0, 0.0, 9.0, 4.25]
+                ao.win = win
+                ao.split = sp
+                mut toks := List[List[float]]()
+                for t in 0..nt
+                    np := n - nt + t + 1
+                    ao.from = att_from(ao, np)
+                    mut a32 := ao
+                    a32.f32 = true
+                    assert(att32_ok(bs, a32))
+                    y := [att_task(qt[t], bs, np, k, 3, nh, nkv, hd, a32) for k in 0..nkv].flatten()
+                    for h in 0..nh
+                        want := head_out(qt[t], bs, np, h, rep, nkv, hd, ao)
+                        for i in 0..hd
+                            assert((y[h * hd + i] - want[i]).abs() < (if f16 then 1.0e-5 else 1.0e-3))
+                    toks.push(y)
+                ao.from = att_from(ao, n)
+                ao.f32 = true
+                assert(pf_att_ok(bs, ao, rep, nh, nkv))
+                assert_eq(toks, pf_att_flat(qt, bs, n - nt, nh, nkv, hd, ao))
