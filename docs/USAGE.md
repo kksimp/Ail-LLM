@@ -3143,11 +3143,20 @@ decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load incl
 64 s), 106 dB from the CPU path.
 
 On Metal the product is `av_mm` (`src/media/acevae_gpu_simd.ail`) instead: the same jobs in 8 x 8 SIMD-group fragments,
-64 keys by 64 heads a tile (64 by 16 for the last conv). The weights stay the file's own BF16 numbers, half the device memory
+32 keys by 128 heads a tile (64 by 16 for the last conv). The weights stay the file's own BF16 numbers, half the device memory
 (162 instead of 322 MB), and the weight norm's scale is a factor beside them: of a head's sum, or for a transposed conv
-of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile (`64x128`, `32x128`, `32x64`; with `pf` a
-step's loads are issued early) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
+of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile (`64x64`, `64x128`, `32x64`; with `pf` a
+step's loads are issued early, 15-32% slower there) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
 against double precision on any host.
+
+| Apple M2, 10 GPU cores | `std.gpu.conv` | `av_mm` | CPU |
+|---|---|---|---|
+| decode 30 s | 5.23 s, 1,371 MB | 3.52 s, 1,210 MB | |
+| decode 180 s | 31.6 s, 1,451 MB | 21.4 s, 1,280 MB | |
+| encode 30 s | 5.38 s, 1,119 MB | 3.66 s, 975 MB | 28.3 s, 1,146 MB |
+
+(The middle run of 3; decode 180 s 2, the CPU 1. Weights loaded before; peak is the whole process.) `av_mm`'s audio is 112 dB from
+`std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
 the CPU and about 43 dB on CUDA (half-precision convs); ours is 116 dB.
