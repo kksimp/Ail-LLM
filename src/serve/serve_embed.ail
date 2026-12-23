@@ -14,9 +14,15 @@ RERANK_PATHS := ["/v1/rerank", "/v1/reranking", "/rerank", "/reranking"]
 ## behind a very large one waits for one pass, not for all of it.
 EMBED_PASS := 16384
 
+## Tokens and numbers of vectors a request may ask for, at most: its answer
+## has to fit in memory (32,768 vectors of 1,024 numbers).
+EMBED_TOKENS := 4194304
+EMBED_NUMBERS := 33554432
+
 ## The model of the server.
 struct EmbServer
     e llm.Embedder
+    api Api
 
 ## A request read: its texts' token ids and how to answer it.
 struct EmbJob
@@ -59,7 +65,7 @@ fn emb_text(s EmbServer, v Json) List[int] ! Fail
         if t := x.as_str()
             ids.extend(llm.encode(s.e.tk, t))
         else
-            n := x.as_int() else return Fail(msg: "input: expected token ids")
+            n := llm.json_int(x) else return Fail(msg: "input: expected token ids")
             if n < 0 or n >= s.e.tk.size
                 return Fail(msg: "input: token id {n} is out of range")
             ids.push(n)
@@ -83,7 +89,7 @@ fn emb_embed_job(s EmbServer, j Json, v1 bool) EmbJob ! Fail
         return Fail(msg: "The format to return the embeddings in. Can be either float or base64")
     mut ids := List[List[int]]()
     if arr := inp.as_arr()
-        if arr.any(|x| x.as_int() != none)
+        if arr.any(|x| x.as_num() != none)
             ids.push(emb_text(s, inp)?)
         else
             for x in arr
@@ -94,16 +100,23 @@ fn emb_embed_job(s EmbServer, j Json, v1 bool) EmbJob ! Fail
         return Fail(msg: "\"input\" must not be empty")
     if ids.any(|t| t.is_empty())
         return Fail(msg: "Input content cannot be empty")
+    tokens := ids.map(|t| t.len()).sum()
+    emb_fits(s, tokens, if s.e.pooling == llm.POOL_NONE then tokens else ids.len())?
     EmbJob(
         ids: ids,
         j: j,
         rank: false,
         oai: oai,
         base64: f == "base64",
-        norm: j.int("embd_normalize") else 2,
+        norm: llm.member_int(j, "embd_normalize") else 2,
         docs: [],
         top: 0,
     )
+
+## Whether a request of `tokens` tokens and `vectors` vectors is one to take.
+fn emb_fits(s EmbServer, tokens int, vectors int) ! Fail
+    if tokens > EMBED_TOKENS or vectors * s.e.m.dim > EMBED_NUMBERS
+        return Fail(msg: "too large to process at once ({vectors} vectors, {tokens} tokens): send it in parts")
 
 ## A query or a document: a string, or `{"text": string or strings}`.
 fn emb_doc(v Json) str ! Fail
@@ -129,11 +142,22 @@ fn emb_rank_job(s EmbServer, j Json) EmbJob ! Fail
     mut docs := List[str]()
     for v in items
         docs.push(emb_doc(v)?)
-    top := j.int("top_n") else docs.len()
+    top := llm.member_int(j, "top_n") else docs.len()
     if top < 0
         return Fail(msg: "\"top_n\" must be >= 0")
+    # Every document has the query's tokens too: a long query and many
+    # documents stop here, not in memory.
+    mut ids := List[List[int]]()
+    mut n := 0
+    emb_fits(s, 0, docs.len())?
+    for d in docs
+        t := llm.rank_ids(s.e, q, d)
+        llm.check_len(s.e, t)?
+        n += t.len()
+        emb_fits(s, n, docs.len())?
+        ids.push(t)
     EmbJob(
-        ids: [llm.rank_ids(s.e, q, d) for d in docs],
+        ids: ids,
         j: j,
         rank: true,
         oai: false,
@@ -250,9 +274,6 @@ fn emb_respond(ex net.Exchange, a EmbAnswer)
 ## Reads `ex`: its job goes to `jobs`, or it is answered here.
 fn emb_take(s EmbServer, ex net.Exchange, mut exs List[net.Exchange], mut jobs List[EmbJob])
     rq := ex.request
-    if rq.path == "/health" or rq.path == "/v1/health"
-        emb_respond(ex, EmbAnswer(status: 200, body: "\{\"status\":\"ok\"}"))
-        return
     if not EMBED_PATHS.contains(rq.path) and not RERANK_PATHS.contains(rq.path)
         emb_respond(ex, emb_error(404, "not found: {rq.path}"))
         return
@@ -272,7 +293,7 @@ fn emb_http(s EmbServer, srv net.Server) never
     io.eprint("listening on http://{srv.addr()}")
     ch := Channel[net.Exchange](64)
     g := TaskGroup()
-    g.add(spawn accept_all(srv, ch))
+    g.add(spawn accept_all(srv, ch, s.api))
     while true
         mut exs := List[net.Exchange]()
         mut jobs := List[EmbJob]()
@@ -309,7 +330,13 @@ fn serve_embed(f Flags, hello bool) never
         srvs.push(srv)
     e := llm.load_embedder(f.dir, -1, f.exact) else err
         fail(err.msg)
-    s := EmbServer(e: e)
+    s := EmbServer(e: e, api: Api(
+        tok: e.tk,
+        name: model_name(f.dir),
+        since: time.now_ms() / 1000,
+        ctx: e.ctx,
+        embd: e.m.dim,
+    ))
     if srvs.len() > 0
         emb_http(s, srvs[0])
     if hello
