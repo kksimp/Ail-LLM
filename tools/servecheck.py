@@ -5,7 +5,8 @@
 
 Three clients send prompts that share beginnings of 1 token and more, some
 leave before their answer, and every greedy answer has to equal the one-shot
-run of the same prompt. Then 60 completions and 60 chats may not add memory
+run of the same prompt. Then three prompts with one long beginning come at
+once to a busy server, which has to read it once. Then 60 completions and 60 chats may not add memory
 mappings (`fs.map` never releases one, and Linux allows 65,530): Linux only.
 Then token ids the model doesn't have, and a prompt far past its context, have
 to be refused at once.
@@ -122,6 +123,34 @@ def check_answers(s, cases, want):
     return bad
 
 
+def check_shared(s):
+    """Three prompts with one long new beginning come while another request
+    decodes: the beginning is read once, and the answers stay the one-shot's."""
+    r = random.Random(2)
+    base = " ".join(r.choice(WORDS) for _ in range(200))
+    ps = [f"{base} {w}:" for w in ("rain", "mill", "boats")]
+    want = [one_shot(p, 12) for p in ps]
+    got = [None] * 3
+
+    def ask(k):
+        got[k] = s.post({"prompt": ps[k], "max_tokens": 12})[1]
+
+    busy = threading.Thread(target=s.post, args=({"prompt": "Count: 1, 2, 3,", "max_tokens": 150},))
+    busy.start()
+    time.sleep(0.3)
+    ts = [threading.Thread(target=ask, args=(k,)) for k in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts + [busy]:
+        t.join()
+    bad = [f"shared beginning: {g}, one-shot {w!r}" for g, w in zip(got, want)
+           if g is None or g["choices"][0]["text"].strip("\n") != w]
+    again = sum(g["usage"]["reused_tokens"] < 100 for g in got if g)
+    if again > 1:
+        bad.append(f"shared beginning: read {again} times")
+    return bad
+
+
 def check_mappings(s):
     if not os.path.exists("/proc/self/maps"):
         return []
@@ -161,7 +190,7 @@ def main():
     s = Server()
     try:
         bad = check_answers(s, cases, want)
-        bad = bad or check_mappings(s) or check_refusals(s)
+        bad = bad or check_shared(s) or check_mappings(s) or check_refusals(s)
         if s.p.poll() is not None:
             bad.append(f"the server stopped, code {s.p.returncode}")
     finally:

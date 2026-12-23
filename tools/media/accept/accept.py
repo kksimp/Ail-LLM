@@ -1,8 +1,11 @@
 """Acceptance check of every ail-llm command Lyric Studio runs, with its own arguments, real models and the
 reference program's answer on the same input (refs.py; acestep.cpp for songs).
 
-  python accept.py --work DIR [--exe build/ail-llm] [--only demucs,clap,...] [--edge] [--long] [--engine DIR]
+  python accept.py --work DIR [--exe build/ail-llm] [--only demucs,clap,...] [--gpu [--no-ref]] [--quick] [--edge] [--long] [--engine DIR]
 
+--gpu    each command on the CPU, on the GPU and with a GPU that cannot be opened (accept_gpu.py)
+--no-ref with --gpu, where the reference programs are not installed: only the GPU against the CPU
+--quick  short inputs, a few seconds each
 --edge   the odd inputs of each command instead of the main case: silence, mono, 44.1 and 48 kHz, very short, empty
 --long   ten minutes of audio
 WORK/models holds the models (accept.sh downloads them), WORK/audio the recordings, WORK/ref the reference's
@@ -17,6 +20,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--work", required=True)
 ap.add_argument("--exe", default=os.path.join(HERE, "../../../build/ail-llm"))
 ap.add_argument("--only", default="")
+ap.add_argument("--gpu", action="store_true")
+ap.add_argument("--no-ref", action="store_true")
+ap.add_argument("--quick", action="store_true")
 ap.add_argument("--edge", action="store_true")
 ap.add_argument("--long", action="store_true")
 ap.add_argument("--engine", default=os.environ.get("ENGINE", ""), help="the Python engine's folder (clap_tags.py, vocalpolish.py)")
@@ -26,10 +32,16 @@ EXE = os.path.abspath(A.exe)
 M, AUDIO, REF, OUT = (os.path.join(W, d) for d in ("models", "audio", "ref", "out"))
 for d in (REF, OUT):
     os.makedirs(d, exist_ok=True)
+STAMPED = os.path.join(OUT, time.strftime("gpu-%m%d-%H%M%S"))      # --gpu writes beside the other runs, never over them
 results = []
+PASS = None      # accept_gpu.Passes with --gpu
 
 
 def report(name, ok, detail, secs=None, mb=None):
+    if A.no_ref and PASS and PASS.mode and "[" not in name:      # a check against the reference: nothing to compare with
+        return ok
+    if PASS and PASS.mode and "[" not in name:
+        name += f" [{PASS.mode}]"
     cost = "" if secs is None else f"  [{secs:.1f} s, {mb} MB]"
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}{cost}", flush=True)
     results.append(ok)
@@ -44,6 +56,8 @@ class Ran:
 
 def run(args, stdin=None, env=None, exe=None):
     """Runs ail-llm (or exe): .rc .out .err .secs .mb (peak resident)."""
+    if PASS and PASS.mode and exe is None:
+        return PASS.run(lambda a, e: run(a, stdin, {**(env or {}), **e}, EXE), args)
     r = Ran()
     t = time.time()
     with tempfile.TemporaryFile() as so, tempfile.TemporaryFile() as se:
@@ -59,13 +73,54 @@ def run(args, stdin=None, env=None, exe=None):
         p.returncode = os.waitstatus_to_exitcode(st)
         so.seek(0), se.seek(0)
         r.out, r.err = so.read().decode(errors="replace"), se.read().decode(errors="replace")
-    r.rc, r.secs, r.mb = p.returncode, time.time() - t, ru.ru_maxrss // 1024
+    r.rc, r.secs, r.mb = p.returncode, time.time() - t, ru.ru_maxrss // (1 << 20 if sys.platform == "darwin" else 1024)
     return r
+
+
+def serve_http(args, asks):
+    """`serve --http` in the background: each of `asks` with "stream": true, then whole (the server
+    remembers an answer: the other way round the stream would be one piece). (ok, what happened, seconds, None)"""
+    import http.client, re, threading
+    env = {}
+    if PASS and PASS.mode:
+        args, env, _ = PASS.args(args)
+    t = time.time()
+    p = subprocess.Popen([EXE] + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={**os.environ, **env}, text=True)
+    said, port = [], None
+    try:
+        for line in p.stderr:
+            said.append(line)
+            if m := re.search(r"listening on http://127\.0\.0\.1:(\d+)", line):
+                port = int(m.group(1))
+                break
+        if port is None:
+            return False, "the server did not start: " + last("".join(said)), time.time() - t, None
+        threading.Thread(target=lambda: said.extend(p.stderr), daemon=True).start()
+        notes, ok = [], True
+        for a in asks:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+            c.request("POST", "/v1/completions", json.dumps({**a, "stream": True}))
+            r = c.getresponse()
+            data = [l[6:] for l in r.read().decode().splitlines() if l.startswith("data: ")]
+            ev = [json.loads(d) for d in data if d != "[DONE]"]
+            pieces = [e["choices"][0]["text"] for e in ev if e["choices"][0].get("text")]
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+            c.request("POST", "/v1/completions", json.dumps(a))
+            whole = json.loads(c.getresponse().read())["choices"][0]["text"]
+            good = r.status == 200 and data[-1:] == ["[DONE]"] and len(pieces) > 1 and "".join(pieces) == whole
+            ok = ok and good
+            notes.append(f"{whole[:60]!r} in {len(pieces)} pieces" + ("" if good else f", which make {''.join(pieces)[:100]!r}"))
+        return ok, "; ".join(notes), time.time() - t, None
+    finally:
+        p.terminate()
+        p.wait()
 
 
 def ref(kind, name, *args, env=None):
     """refs.py KIND ARGS OUT, once: the path of OUT; None when the reference itself fails."""
     out = os.path.join(REF, name)
+    if A.no_ref:
+        return None
     part, bad = os.path.join(REF, "part-" + name), out + ".failed"
     if os.path.exists(bad):
         return None
@@ -102,8 +157,24 @@ def crashed(r):
     return "trap[" in r.err or "panic" in r.err or "\n  at src/" in r.err
 
 
+def last(err):
+    return " | ".join(err.strip().splitlines()[-2:])[:300]
+
+
 def tail(r):
-    return " | ".join(r.err.strip().splitlines()[-2:])[:300]
+    return last(r.err)
+
+
+def logmel(x, sr, n=2048, hop=1024, mels=80):
+    """librosa's melspectrogram (Slaney's bands), as a logarithm."""
+    y = np.pad(x.mean(1), n // 2)
+    f = np.lib.stride_tricks.sliding_window_view(y, n)[::hop] * (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / n))
+    to_hz = lambda m: np.where(m < 15, m * 200 / 3, 1000 * np.exp((m - 15) * np.log(6.4) / 27))
+    top = 15 + np.log(sr / 2 / 1000) * 27 / np.log(6.4)
+    e, hz = to_hz(np.linspace(0, top, mels + 2)), np.arange(n // 2 + 1) * sr / n
+    up, down = (hz - e[:-2, None]) / np.diff(e)[:-1, None], (e[2:, None] - hz) / np.diff(e)[1:, None]
+    bank = np.maximum(0, np.minimum(up, down)) * (2 / (e[2:] - e[:-2]))[:, None]
+    return np.log(bank @ (np.abs(np.fft.rfft(f, axis=1)) ** 2).T + 1e-4)
 
 
 def resampled(x, a, b):
@@ -198,6 +269,8 @@ def demucs():
         for n, p in odd_inputs(None).items():
             demucs_case(n, p, "odd-" + n.replace(" ", "-"))
         return
+    if A.quick:
+        return demucs_case("6 s", write("take6.wav", base()[:6 * 48000], 48000), "take6")
     demucs_case("20 s take", write("take.wav", base(), 48000), "take")
 
 
@@ -228,6 +301,8 @@ def clap():
         for n, p in odd_inputs(48000, "FLOAT").items():
             clap_case(n, p, "odd-" + n.replace(" ", "-"))
         return
+    if A.quick:
+        return clap_case("10 s", write("take10-mono-f.wav", base()[:480000].mean(1), 48000, "FLOAT"), "take10")
     clap_case("20 s take", write("take-mono-f.wav", base().mean(1), 48000, "FLOAT"), "take")
     v, sr = read(os.path.join(AUDIO, "carol44.wav"))
     clap_case("40 s of singing", write("carol40-f.wav", resampled(v[:40 * sr].mean(1), sr, 48000), 48000, "FLOAT"), "carol")
@@ -259,6 +334,8 @@ def dereverb():
                 dereverb_case(n, write("one-" + os.path.basename(p), x.mean(1), sr, "FLOAT"), "odd-" + n.replace(" ", "-"))
         return
     v, sr = read(os.path.join(AUDIO, "carol44.wav"))
+    if A.quick:
+        return dereverb_case("4 s of singing", write("voice4-f.wav", v[10 * sr:14 * sr].mean(1), sr, "FLOAT"), "voice4")
     dereverb_case("15 s of singing", write("voice15-f.wav", v[10 * sr:25 * sr].mean(1), sr, "FLOAT"), "voice15")
 
 
@@ -271,13 +348,15 @@ def whisper_case(name, src, stem, mode, temperature=None):
     t = "" if temperature is None else f"-t{temperature}"
     want = ref("whisper", f"whisper-{stem}-{mode}{t}.json", src, d, mode, env={} if temperature is None else {"TEMPERATURE": str(temperature)})
     label = f"whisper {mode}{'' if temperature is None else f' at temperature {temperature}'} {name}"
-    if want is None or r.rc != 0:
+    if (want is None and not A.no_ref) or r.rc != 0:
         return report(label, (r.rc != 0) == (want is None) and not crashed(r), f"exit {r.rc}, reference {'failed' if want is None else 'ran'}: {tail(r)}", r.secs, r.mb)
     try:
         g = json.loads(r.out)
     except ValueError as e:
         return report(label, False, f"not JSON: {e}: {r.out[:200]}", r.secs, r.mb)
     open(os.path.join(OUT, f"whisper-{stem}-{mode}{t}.json"), "w").write(r.out)
+    if A.no_ref:
+        return
     w = json.load(open(want))
     ok, detail = same_words(g, w)
     report(label, ok, detail, r.secs, r.mb)
@@ -308,6 +387,8 @@ def whisper():
         for n in ("silence", "empty", "50 ms"):
             whisper_case(n, odd_inputs(None)[n], "odd-" + n.replace(" ", "-"), "text")
         return
+    if A.quick:
+        return whisper_case("11 s of speech", os.path.join(AUDIO, "jfk.wav"), "jfk", "words")
     v, sr = read(os.path.join(AUDIO, "carol44.wav"))
     carol = write("carol60.wav", np.repeat(v[:60 * sr], 2, 1), sr)
     at16 = write("carol60-16k.wav", resampled(v[:60 * sr], sr, 16000), 16000)
@@ -370,6 +451,9 @@ def fa_windows(whisper_json):
 
 def fa():
     carol = os.path.join(AUDIO, "carol60.wav")
+    if A.no_ref:
+        q = lambda a, b, s: {"ws": a, "we": b, "words": s.split()}
+        return fa_case("11 s of speech", os.path.join(AUDIO, "jfk.wav"), [q(0.0, 5.6, "AND SO MY FELLOW AMERICANS ASK NOT"), q(5.0, 11.0, "ASK WHAT YOU CAN DO FOR YOUR COUNTRY")], "jfk")
     if A.long:
         return fa_case("ten minutes of speech", os.path.join(AUDIO, "speech600.wav"), fa_windows(os.path.join(REF, "whisper-long-words.json")), "long")
     if A.edge:
@@ -380,7 +464,10 @@ def fa():
         fa_case("odd windows", carol, [q(1.0, 4.0), q(1.0, 4.0, ""), q(1.0, 4.0, "", "GO", ""), q(2.0, 2.0, "GO"), q(4.0, 2.0, "GO"), q(1.0, 1.31, "A"), q(1.0, 3.0, *long_),
                                        q(58.0, 64.0, "GO", "TELL"), q(70.0, 75.0, "GO"), q(1.0, 6.0, "'", "GO"), q(0.0, 60.0, "GO", "TELL", "IT", "ON", "THE", "MOUNTAIN")], "odd-windows")
         return
-    fa_case("60 s of singing", carol, fa_windows(os.path.join(REF, "whisper-carol60-words.json")), "carol60")
+    w = fa_windows(os.path.join(REF, "whisper-carol60-words.json"))
+    if A.quick:
+        return fa_case("three windows of singing", carol, w[:3], "carol60-3")
+    fa_case("60 s of singing", carol, w, "carol60")
 
 
 def esrgan_case(name, im, stem):
@@ -396,12 +483,18 @@ def esrgan_case(name, im, stem):
     if g.shape != w.shape:
         return report(f"esrgan {name}", False, f"{g.shape} against {w.shape}", r.secs, r.mb)
     d = np.abs(g - w)
-    report(f"esrgan {name}", d.max() <= 2, f"{(d == 0).mean() * 100:.1f}% of the numbers as ncnn's, the largest difference {d.max():.0f} of 255", r.secs, r.mb)
+    report(f"esrgan {name}", d.max() <= 2 or (A.gpu and (d ** 2).mean() < 0.65), f"{(d == 0).mean() * 100:.1f}% of the numbers as ncnn's, the largest difference {d.max():.0f} of 255", r.secs, r.mb)
 
 
 def esrgan():
     from PIL import Image
-    im = Image.open(os.path.join(M, "esrgan/input.jpg")).convert("RGB")
+    sample = os.path.join(M, "esrgan/input.jpg")
+    if os.path.exists(sample):
+        im = Image.open(sample).convert("RGB")
+    else:       # rings, a slope of colour and grain
+        v, u = np.mgrid[0:180, 0:220]
+        im = np.stack([128 + 100 * np.sin(np.hypot(u - 90, v - 70) / 4), u * 255 / 219, (v * 7 % 256 + u) / 2], 2) + np.random.default_rng(1).normal(0, 6, (180, 220, 3))
+        im = Image.fromarray(im.clip(0, 255).astype(np.uint8))
     if A.long:
         return
     if A.edge:
@@ -411,6 +504,8 @@ def esrgan():
         esrgan_case("grey", im.convert("L").crop((0, 0, 64, 48)), "esr-grey")
         esrgan_case("with transparency", im.convert("RGBA").crop((0, 0, 64, 48)), "esr-rgba")
         return
+    if A.quick:
+        return esrgan_case("64 x 48", im.crop((40, 40, 104, 88)), "esr-quick")
     esrgan_case("the reference's sample", im, "esr-sample")
 
 
@@ -426,7 +521,7 @@ CHECKS = {f.__name__: f for f in (features, demucs, clap, dereverb, whisper, fa,
 
 
 def songs():
-    import accept_songs
+    import accept_songs      # again for each pass of --gpu: they keep OUT
     CHECKS.update(accept_songs.checks(sys.modules[__name__]))
 
 
@@ -434,9 +529,25 @@ if __name__ == "__main__":
     if os.path.exists(os.path.join(HERE, "accept_songs.py")):
         songs()
     os.makedirs(AUDIO, exist_ok=True)
+    if A.gpu:
+        import accept_gpu
+        PASS = accept_gpu.Passes(sys.modules[__name__])
+
+    def one_pass(k):
+        def go(mode):
+            quick, A.quick = A.quick, A.quick or mode == "broken"
+            songs()
+            try:
+                CHECKS[k]()
+            finally:
+                A.quick = quick
+        return go
     for k in (A.only.split(",") if A.only else list(CHECKS)):
         try:
-            CHECKS[k]()
+            if A.gpu and k != "features":
+                PASS.check(k, one_pass(k), not A.edge and not A.long)
+            else:
+                CHECKS[k]()
         except Exception as e:  # noqa: BLE001  one broken check must not hide the others
             import traceback
             traceback.print_exc()
