@@ -2310,8 +2310,10 @@ same prompt on every keystroke. Each request keeps the longest common prefix of 
 with what the cache holds, cuts the cache back to it and feeds only the rest, so a typed
 character costs one or two tokens instead of the whole prompt. Up to six new tokens go
 through the one-token path, which is faster for so few than a block. The engine also keeps
-up to four earlier caches (at most 4096 positions together, 112 KiB per position for a
-28-layer model with two 128-wide KV heads), saved whenever a request would throw away 32
+up to 32 earlier caches (four for a model with state-space, RWKV, convolution or lightning
+layers), so that many chats go on without reading their history again. Together they hold at most
+4,096 positions or a sixteenth of the machine's memory, whichever is more (28 KiB a position in
+half precision, 112 KiB with `--kv f64`, for a 28-layer model with two 128-wide KV heads). They are saved whenever a request would throw away 32
 positions or more, so an undo after a mid-prompt edit, or a request from another file,
 reuses its old prefix. Greedy output is a function of the ids before it, so the engine
 also remembers its last greedy answer: a request that is the same prompt plus some of that
@@ -2340,7 +2342,8 @@ waiting and feeds its prompt (the first one takes the active cache with the pref
 the memo; the others get a sealed copy of the saved or live cache that shares the most with
 their prompt; while others are live, prompts are fed between their passes, 64 ids for each
 live request in all: 64 of the prompt that came first and the rest of the shortest, so that
-short prompts are answered before the last long one is read), then runs one pass over the weights for all live requests (`steps_streams`:
+short prompts are answered before the last long one is read; a beginning that several waiting
+prompts share is read once), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
@@ -2440,7 +2443,7 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--src-audio WAV` | source audio (cover, repaint, lego...): PCM 16/24 bit or float, any rate (resampled to 48 kHz) |
 | `--ref-audio WAV` | reference audio for the timbre |
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
-| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`) |
+| `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`); where no GPU can be opened, or it lacks the kernels, a line on standard error says so and the song is made on the CPU |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
 
@@ -2924,11 +2927,28 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of `std.gpu.conv`'s windowed product, with AIL's 64 x 128 tiles on Metal for the widths that fill them and 64 x 64 for the rest (M2, 10 s clip: 4.14 s, against 4.30 s with 64 x 64 for all, `SV_GPU_TILE=64`, and 4.61 s with AIL's for all),
-and a small kernel does the anti-aliased activation. The weights go from the file straight to the device, the CPU's
-copy is not loaded, and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
+upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, which every
+width of the network fills. `SV_GPU_MM` changes it: `96` for 96-channel tiles, `pf` to issue loads early (slower on an M2),
+`half` for weights rounded to half precision (59 dB from PyTorch instead of 95, and no faster on an M2; half their memory),
+`conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
+device puts them in the product's order; the CPU's copy is not loaded,
+and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
-(`SV_FRAMES=N` takes the first N frames, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip.
+(`SV_FRAMES=N` takes the first N frames, `SV_PROF=gpu` runs each job alone and prints its time, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip. `convert --gpu`
+gives the vocoder pieces of 384 frames (`SV_GPU_PIECE`, 100 MB of layers) in place of the engine's 96: less context is
+worked out twice, and the seams are fewer (in PyTorch, 96-frame pieces are 51 dB from the clip vocoded whole, 288 are 58
+and 432 are 64).
+
+| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_mm` | `std.gpu.conv` before |
+|---|---|---|
+| the clip whole | 2.25 s | 4.14 s |
+| in 96-frame pieces | 2.91 s | 5.34 s |
+| inside `convert --gpu`, 30 steps | 2.55 s | 5.35 s |
+| peak of that conversion | 1,398 MB | 1,388 MB |
+
+(Medians of 3; 94.7 dB from PyTorch. Inside a conversion the pieces are of 384 frames now, 96 before.)
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
@@ -3104,7 +3124,7 @@ largest ctc difference.
 
 `--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
 through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
-the alignment stay on the CPU. The first convolution's output is made in parts and never held whole, since
+the alignment stay on the CPU. Where no GPU can be opened, a line on standard error says so and the CPU does it all. The first convolution's output is made in parts and never held whole, since
 its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
 the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
 half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
@@ -3247,6 +3267,7 @@ gives the reference runner's picture.
 | `--size N` | a square picture N wide (1024); `--width W --height H` for others, multiples of 16 |
 | `--steps N` | sampler steps (4, the model's) |
 | `--verbose` | each stage's time |
+| `--gpu` | the transformer's steps on the GPU; where no GPU can be opened, a line on standard error says so and the CPU does them |
 
 The 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
 `s * (q - 8) + (b + 8 * s)`; the second part is a product of the inputs' group sums), so the
@@ -3327,9 +3348,16 @@ output with the reference program's (PyTorch, onnxruntime, ncnn, acestep.cpp, ml
 | `--only demucs,clap` | only these commands |
 | `--edge` | odd inputs instead: silence, mono, other rates and sample formats, 50 ms, one sample, empty, clipped, damaged and compressed files. Where the reference takes the input, the outputs are compared; where it does not, the command must fail with a message and no output |
 | `--long` | ten minutes of input |
+| `--quick` | short inputs, 3 to 11 s |
+| `--gpu` | each command three times: on the CPU, on the GPU (against the reference, and against the CPU's output), and with a GPU that cannot be opened, where the CPU has to do the work and standard error has to say so, or the command stops with a message and runs again without `--gpu` as Lyric Studio does. The lyric assistant also runs as `serve`: pieces over standard input, and `"stream": true` over HTTP |
 
 The references' answers stay in `WORK/ref`, so a second run only runs `ail-llm`. `WORK/results.jsonl` keeps every result. Song
 planner codes are sampled, so only their count, the prompt's ids and the first code's scores are compared.
+
+`tools/media/accept/accept-mac.sh` is `--gpu` for a Mac: short inputs (`SIZES="quick main"`: then the main cases), Metal against
+the CPU path only, so no reference program is installed. It uses the models it finds on the internal disk, skips the other
+commands, copies and deletes no model, and stops with under 10 GB free or with Discord open. On Linux without a GPU,
+`VK_ICD_FILENAMES` naming Mesa's lavapipe runs the plain kernels; the SIMD-group and half-precision ones need a real GPU.
 
 ## Layout
 
