@@ -76,7 +76,8 @@ pub struct FluxGDit
     jo gpu.Buffer
     y gpu.Buffer
     ## With `k.whole` the products take all tokens at once: the room for a matrix's rows as halves, and the norm as halves. Then
-    ## `jo` is `pr` and `y` is `n`, which nothing reads by the time the others are written.
+    ## `pr` holds the queries, the keys or the values in turn, and buffers share memory where nothing reads the one by the time
+    ## the other is written: `jo` is `pr`, `y` is `n`, and with the packed products, which need no `y`, those are `pr` too.
     wide FluxWide
     nh gpu.Buffer
     ## Every step's modulations.
@@ -156,8 +157,9 @@ pub fn flux_gdit_open(
     on := k.whole
     ct := if on then 1 else FLUX_GCT.min(s)
     jw := FLUX_DIM + FLUX_MLP
-    n := k.buf(s * FLUX_DIM)?
-    pr := k.buf(s * FLUX_QKV)?
+    pr := k.buf(if on then s * jw / 2 else s * FLUX_QKV)?
+    alone := k.packed.is_empty()
+    n := if alone then k.buf(s * FLUX_DIM)? else pr
     FluxGDit(
         k: k,
         e: e,
@@ -212,7 +214,6 @@ pub fn FluxGDit.release(self)
         self.vel,
         self.ctx,
         self.h,
-        self.n,
         self.pr,
         self.qf,
         self.kf,
@@ -229,6 +230,8 @@ pub fn FluxGDit.release(self)
         self.sn,
     ]
         b.release()
+    if self.k.packed.is_empty()
+        self.n.release()
     if not self.k.whole
         self.jo.release()
         self.y.release()
@@ -290,32 +293,36 @@ fn FluxGDit.add_gated(self, yt int, md FluxGMod, g int, t0 int, nt int) gpu.Job
         [4 * t0 * FLUX_DIM, 4 * yt * FLUX_DIM, md.at],
     )
 
-## Each head of columns `c0..c0 + FLUX_DIM` of tokens `t0..t0 + nt` of `pr`: RMS norm with `w`, then the rotation of position
-## `t0 + t`, into `out` (std.gpu.66); with `k.whole` the keys go into `kh`, as halves.
-fn FluxGDit.norm_rope(self, w gpu.Buffer, c0 int, out gpu.Buffer, t0 int, nt int) gpu.Job
+## Each head of columns `c0..c0 + FLUX_DIM` of tokens `t0..t0 + nt` of `pr` (rows of `c`): RMS norm with `w`, then the rotation
+## of position `t0 + t`, into `out` (std.gpu.66), or with `half` into `kh`, as halves.
+fn FluxGDit.norm_rope(self, w gpu.Buffer, c int, c0 int, out gpu.Buffer, half bool, t0 int, nt int) gpu.Job
     j := self.k.dk.norm_rope(
         self.pr,
         w,
         self.cs,
         self.sn,
         out,
-        FLUX_QKV,
+        c,
         c0,
         FLUX_HEADS,
         FLUX_HD,
         0.00001,
         t0,
         nt,
-        [4 * t0 * FLUX_QKV, 0, 0, 0, 4 * t0 * FLUX_DIM],
+        [4 * t0 * c, 0, 0, 0, 4 * t0 * FLUX_DIM],
     )
-    if self.k.whole and c0 == FLUX_DIM then self.k.to_halves(j, false, self.kh, 2 * t0 * FLUX_DIM) else j
+    if half then self.k.to_halves(j, false, self.kh, 2 * t0 * FLUX_DIM) else j
+
+## With `k.whole`: rows `r0..r0 + FLUX_DIM` of `a` by tokens `t0..t0 + nt` of `nh` into the same tokens of `pr`.
+fn FluxGDit.part(self, a FluxGMat, r0 int, t0 int, nt int) List[gpu.Job]
+    self.k.wide(self.wide, a, r0, FLUX_DIM, flux_gtok(self.nh, t0), nt, flux_gtok(self.pr, t0), FLUX_DIM, 0)
 
 ## The attention of tokens `t0..` over every token, from `qf`, `kf` and the values in `pr`, into the same tokens of `kf`.
 fn FluxGDit.attention(self, t0 int) List[gpu.Job]
     k := self.k
     see := k.attend(self.qf, self.kh, self.vh, self.kf, FLUX_HEADS, 1, t0, self.s - t0, self.s - 1, self.s)
     if k.whole
-        return [k.halves(FluxAt(b: self.pr), FLUX_QKV, 2 * FLUX_DIM, FLUX_DIM, self.s, self.vh, FLUX_DIM), see]
+        return [k.halves(flux_gtok(self.pr, 0), FLUX_DIM, 0, FLUX_DIM, self.s, self.vh, FLUX_DIM), see]
     [
         k.dk.half(self.kf, self.kh, FLUX_DIM, 0, FLUX_DIM, self.s),
         k.dk.half(self.pr, self.vh, FLUX_QKV, 2 * FLUX_DIM, FLUX_DIM, self.s),
@@ -325,14 +332,7 @@ fn FluxGDit.attention(self, t0 int) List[gpu.Job]
 fn flux_gtok(b gpu.Buffer, t int) FluxAt
     FluxAt(b: b, off: t * FLUX_DIM)
 
-## The product of `a` by tokens `t0..t0 + nt` of `x` (`FLUX_DIM` numbers each), from their halves in `nh` with `k.whole`.
-fn FluxGDit.tokens(self, a FluxGMat, x gpu.Buffer, t0 int, nt int, out FluxAt, os int, ob int) List[gpu.Job]
-    k := self.k
-    if k.whole and not a.has_bias
-        return k.wide(self.wide, a, 0, a.rows, flux_gtok(self.nh, t0), nt, out, os, ob)
-    [k.prod(a, flux_gtok(x, t0), nt, out, os, ob)]
-
-## The halves of the attention's output, for `tokens`: nothing without `k.whole`.
+## The halves of the attention's output, for the products: nothing without `k.whole`.
 fn FluxGDit.round(self) List[gpu.Job]
     if self.k.whole
         return [self.k.halves(flux_gtok(self.kf, 0), FLUX_DIM, 0, FLUX_DIM, self.s, self.nh, FLUX_DIM)]
@@ -373,24 +373,34 @@ fn FluxGDit.double_jobs(self, b FluxGDBlock, mi FluxGMod, mt FluxGMod) List[gpu.
     k := self.k
     nt := self.ntxt
     ni := self.s - nt
-    pt := FluxAt(b: self.pr)
-    pi := FluxAt(b: self.pr, off: nt * FLUX_QKV)
     mut js := [self.ln_mod(mt, 1, 0, 0, nt, k.whole), self.ln_mod(mi, 1, 0, nt, ni, k.whole)]
-    js.extend(self.tokens(b.aq, self.n, 0, nt, pt, FLUX_QKV, 0))
-    js.extend(self.tokens(b.ak, self.n, 0, nt, pt, FLUX_QKV, FLUX_DIM))
-    js.extend(self.tokens(b.av, self.n, 0, nt, pt, FLUX_QKV, 2 * FLUX_DIM))
-    js.extend(self.tokens(b.q, self.n, nt, ni, pi, FLUX_QKV, 0))
-    js.extend(self.tokens(b.k, self.n, nt, ni, pi, FLUX_QKV, FLUX_DIM))
-    js.extend(self.tokens(b.v, self.n, nt, ni, pi, FLUX_QKV, 2 * FLUX_DIM))
-    js.extend([
-        self.norm_rope(b.naq, 0, self.qf, 0, nt),
-        self.norm_rope(b.nak, FLUX_DIM, self.kf, 0, nt),
-        self.norm_rope(b.nq, 0, self.qf, nt, ni),
-        self.norm_rope(b.nk, FLUX_DIM, self.kf, nt, ni),
-    ])
+    if k.whole
+        c := FLUX_DIM
+        js.extend(self.part(b.aq, 0, 0, nt))
+        js.extend(self.part(b.q, 0, nt, ni))
+        js.push(self.norm_rope(b.naq, c, 0, self.qf, false, 0, nt))
+        js.push(self.norm_rope(b.nq, c, 0, self.qf, false, nt, ni))
+        js.extend(self.part(b.ak, 0, 0, nt))
+        js.extend(self.part(b.k, 0, nt, ni))
+        js.push(self.norm_rope(b.nak, c, 0, self.kf, true, 0, nt))
+        js.push(self.norm_rope(b.nk, c, 0, self.kf, true, nt, ni))
+        js.extend(self.part(b.av, 0, 0, nt))
+        js.extend(self.part(b.v, 0, nt, ni))
+    else
+        c := FLUX_QKV
+        for m in [(b.aq, 0), (b.ak, FLUX_DIM), (b.av, 2 * FLUX_DIM)]
+            js.push(k.prod(m.0, flux_gtok(self.n, 0), nt, FluxAt(b: self.pr), c, m.1))
+        for m in [(b.q, 0), (b.k, FLUX_DIM), (b.v, 2 * FLUX_DIM)]
+            js.push(k.prod(m.0, flux_gtok(self.n, nt), ni, FluxAt(b: self.pr, off: nt * c), c, m.1))
+        js.extend([
+            self.norm_rope(b.naq, c, 0, self.qf, false, 0, nt),
+            self.norm_rope(b.nak, c, FLUX_DIM, self.kf, false, 0, nt),
+            self.norm_rope(b.nq, c, 0, self.qf, false, nt, ni),
+            self.norm_rope(b.nk, c, FLUX_DIM, self.kf, false, nt, ni),
+        ])
     js.extend(self.attention(0))
     js.extend(self.round())
-    if k.whole and not b.ao.has_bias and not b.o.has_bias
+    if k.whole
         js.extend(self.onto(b.ao, flux_gtok(self.nh, 0), mt, 2, 0, nt))
         js.extend(self.onto(b.o, flux_gtok(self.nh, nt), mi, 2, nt, ni))
     else
@@ -412,15 +422,18 @@ fn FluxGDit.single_jobs(self, b FluxGSBlock, ms FluxGMod, t0 int) List[gpu.Job]
     s := self.s
     jw := FLUX_DIM + FLUX_MLP
     mut js := [self.ln_mod(ms, 1, 0, 0, s, k.whole)]
-    pr := FluxAt(b: self.pr)
     if k.whole
-        js.extend(k.wide(self.wide, b.qkvm, 0, FLUX_QKV, flux_gtok(self.nh, 0), s, pr, FLUX_QKV, 0))
+        c := FLUX_DIM
+        js.extend(self.part(b.qkvm, 0, 0, s))
+        js.push(self.norm_rope(b.nq, c, 0, self.qf, false, 0, s))
+        js.extend(self.part(b.qkvm, FLUX_DIM, 0, s))
+        js.push(self.norm_rope(b.nk, c, 0, self.kf, true, 0, s))
+        js.extend(self.part(b.qkvm, 2 * FLUX_DIM, 0, s))
     else
-        js.push(k.prod_rows(b.qkvm, 0, FLUX_QKV, flux_gtok(self.n, 0), s, pr, FLUX_QKV, 0))
-    js.extend([
-        self.norm_rope(b.nq, 0, self.qf, 0, s),
-        self.norm_rope(b.nk, FLUX_DIM, self.kf, 0, s),
-    ])
+        c := FLUX_QKV
+        js.push(k.prod_rows(b.qkvm, 0, c, flux_gtok(self.n, 0), s, FluxAt(b: self.pr), c, 0))
+        js.push(self.norm_rope(b.nq, c, 0, self.qf, false, 0, s))
+        js.push(self.norm_rope(b.nk, c, FLUX_DIM, self.kf, false, 0, s))
     js.extend(self.attention(t0))
     if k.whole
         nt := s - t0
