@@ -11,5 +11,7 @@ flags=(-O2)
 # the kernels' text out of the AIL string, the Metal-only lines and address spaces out
 sed -n '/^FLUX_PACKED_MSL := """/,/^"""/p' src/media/flux_packed.ail | sed -e '1d' -e '$d' -e 's/\\{/{/g' -e '/#include/d' \
     -e '/using namespace metal;/d' -e 's/_Pragma("clang loop unroll(full)")//' -e 's/<thread /</g' > "$out/kernels.h"
-g++ "${flags[@]}" -std=c++20 -Wno-attributes -fno-strict-aliasing -I"$out" -Itools/media -o "$out/sim" tools/media/flux_packed_sim.cpp
-"$out/sim"
+for h in 0 1; do
+    g++ -DFK_HALF=$h "${flags[@]}" -std=c++20 -Wno-attributes -fno-strict-aliasing -I"$out" -Itools/media -o "$out/sim" tools/media/flux_packed_sim.cpp
+    "$out/sim"
+done

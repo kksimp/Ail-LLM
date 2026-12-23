@@ -10,6 +10,8 @@ namespace plain {
 #include "kernels.h"
 #undef FK_GLU
 #undef FK_UN
+#undef FK_MAT
+#undef FK_PAIR
 }
 namespace gated {
 #define FK_GLU 1
@@ -82,6 +84,6 @@ int main() {
                 if (!c.glu) worst = std::max(worst, e);
             }
     }
-    printf("flux's packed products: %d numbers, largest relative error of the plain ones %.1e, %d bad\n", n, worst, bad);
+    printf("flux's packed products, %s fragments: %d numbers, largest relative error of the plain ones %.1e, %d bad\n", FK_HALF ? "half" : "single", n, worst, bad);
     return bad != 0;
 }

@@ -3362,7 +3362,7 @@ matrices on 16 bytes Metal reads the file's own pages; where not, they are copie
 
 | variable | what it does |
 |---|---|
-| `AIL_FLUX_GEMM` | the 4-bit product: a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`), `u4f` for the older one, or on Metal `packed` with the kilobytes of a panel's tokens (`packed 2048`): `src/media/flux_packed.ail`, which unpacks a matrix once a product, about 0.05 GB more of buffers; on tensor cores `32` for tiles of 32 tokens, not 64 |
+| `AIL_FLUX_GEMM` | the 4-bit product: a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`), `u4f` for the older one, or on Metal `packed` with the kilobytes of a panel's tokens (`packed 2048`, or `packed 2048 h` with half fragments): `src/media/flux_packed.ail`, which unpacks a matrix once a product, about 0.05 GB more of buffers; on tensor cores `32` for tiles of 32 tokens, not 64 |
 | `AIL_FLUX_ATT=half` | on tensor cores, the attention's queries and weights rounded to half precision: faster, less exact |
 | `AIL_WINO_MUL` | the convolutions' product here and in `esrgan --gpu`: `plain`, or a SIMD-group tile (on Metal `64 64 16` here and `64 32 16` in the upscaler by default; `src/media/wino_simd.ail`); an NVIDIA card takes tensor cores unless it is `plain` |
 | `AIL_FLUX_GPU_PLAIN=1` | plain kernels for the products and the attention, as on a device without 32-lane SIMD groups; slow, for checking (`whole`: with the transformer's work in the order of the tensor cores) |
