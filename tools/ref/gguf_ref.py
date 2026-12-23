@@ -1587,6 +1587,9 @@ def main():
     elif arch == "ernie5_5":
         from ernie5_ref import Ernie5Model
         m = Ernie5Model(path)
+    elif arch == "maxwell-moe":
+        from maxwell_ref import MaxwellModel
+        m = MaxwellModel(path)
     elif arch == "nemochonk":
         from nemo_ref import NemoModel
         m = NemoModel(path)
