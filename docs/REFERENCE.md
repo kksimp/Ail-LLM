@@ -388,6 +388,8 @@ other engine ran in the same session.
 
 | task | ail-llm | commit, runs | other engine | when |
 |---|---|---|---|---|
+| song of 30 s, turbo Q8_0, 8 steps, encoders on the CPU (#792) | 15.6, 15.0 s (DiT 5.76, 5.80; decode 2.76, 2.51); footprint 830 and 845 MB | 111ffad7 | acestep.cpp (Metal) 48.8, 48.2 s (DiT 6.38, 6.36; decode 27.57, 27.52); 1,724 MB | 2026-12-24, same session, in turn; 721 text tokens |
+| song of 180 s, the same | 44.9, 47.6 s (DiT 25.92, 26.04; decode 10.77, 11.16); 1,004 and 1,005 MB | 111ffad7 | acestep.cpp 170.9, 171.2 s (DiT 27.51; decode 126.70, 126.93); 1,750 MB | same session |
 | song of 30 s, turbo Q8_0, 8 steps | 12.96 s | 0596ca46, median of 5 | acestep.cpp (Metal) 37.2 s, best of 2 | earlier the same day |
 | the same | 13.53, 13.44 s | a69483f4 | as above | as above |
 | the same, before the files are read ahead | 15.39 s | 0596ca46, `AIL_ACE_GPU_WARM=off`, median of 5 | as above | as above |
