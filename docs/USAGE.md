@@ -3329,11 +3329,14 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
-([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, which every
-width of the network fills. `SV_GPU_MM` changes it: `96` for 96-channel tiles, `pf` to issue loads early (slower on an M2),
-`half` for weights rounded to half precision (59 dB from PyTorch instead of 95, and no faster on an M2; half their memory),
-`conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+upsampling ones included, is one job of a windowed product. On Metal that is `av_pk`
+([pconv_gpu.ail](../src/media/pconv_gpu.ail)) over weights packed once at load. `SV_GPU_SLICE=6000000` runs each of
+the six stages in windows of its rows whose layers take about that many bytes: the same samples, 1-20% slower on an M2, with a
+sixth less memory. `SV_GPU_MM` changes the product: `packed` and
+a tile in 8 x 8 fragments (`packed 4x4`; 3 of rows by 6 of channels otherwise) or `half` for weights rounded to half precision
+(59 dB from PyTorch instead of 95; half their memory), `mm` for the music VAE encoder's kernel
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, `96` for that with
+96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
 64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
 device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
@@ -3343,14 +3346,13 @@ gives the vocoder pieces of 384 frames (`SV_GPU_PIECE`, 100 MB of layers) in pla
 worked out twice, and the seams are fewer (in PyTorch, 96-frame pieces are 51 dB from the clip vocoded whole, 288 are 58
 and 432 are 64).
 
-| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_mm` | `std.gpu.conv` before |
-|---|---|---|
-| the clip whole | 2.25 s | 4.14 s |
-| in 96-frame pieces | 2.91 s | 5.34 s |
-| inside `convert --gpu`, 30 steps | 2.55 s | 5.35 s |
-| peak of that conversion | 1,398 MB | 1,388 MB |
+| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_pk` | `av_mm` | `std.gpu.conv` |
+|---|---|---|---|
+| the clip whole | 1.27 s | 2.24 s | 4.14 s |
+| in 96-frame pieces | 1.59 s | 2.89 s | 5.34 s |
+| peak of the process | 889 MB | 821 MB | about 800 MB |
 
-(Medians of 3; 94.7 dB from PyTorch. Inside a conversion the pieces are of 384 frames now, 96 before.)
+(Medians of 3; 94.6 dB from PyTorch. Inside `convert --gpu` it took 2.55 s with `av_mm`; `av_pk` has not been timed there.)
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
@@ -3599,20 +3601,29 @@ On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/
 decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
 64 s), 106 dB from the CPU path.
 
-On Metal the product is `av_mm` (`src/media/acevae_gpu_simd.ail`) instead: the same jobs in 8 x 8 SIMD-group fragments,
-32 keys by 128 heads a tile (64 by 16 for the last conv). The weights stay the file's own BF16 numbers, half the device memory
+On Metal the decoder's product is `av_pk` (`src/media/pconv_gpu.ail`): 8 x 8 SIMD-group fragments, 32 keys by 32 heads a
+SIMD group, over weights packed once at load, with no threadgroup memory. A conv writes the snake of its sums, so each is
+computed once (`src/media/acevae_gpu_pk.ail`). And a block runs in windows of its rows whose layers take about 8 MB each
+(`AIL_VAE_GPU_SLICE` sets the bytes, 0 for whole layers) and stay in the GPU's cache; only a block's output is ever whole. A
+window makes 39 rows a side more than it keeps, the reach of the block's convs, so the audio is the same to the bit.
+`tools/media/pconv_gpu_sim.sh` checks the kernels as C++ against double precision on any host.
+
+The encoder's product, and the decoder's with `AIL_VAE_GPU_MM` set to a tile, is `av_mm`
+(`src/media/acevae_gpu_simd.ail`): the same jobs over whole layers, 32 keys by 128 heads a tile (64 by 16 for the last conv).
+With either the weights stay the file's own BF16 numbers, half the device memory
 (162 instead of 322 MB), and the weight norm's scale is a factor beside them: of a head's sum, or for a transposed conv
 of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile (`64x64`, `64x128`, `32x64`; with `pf` a
 step's loads are issued early, 15-32% slower there) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
 against double precision on any host.
 
-| Apple M2, 10 GPU cores | `std.gpu.conv` | `av_mm` | CPU |
+| Apple M2, 10 GPU cores | `av_pk` | `av_mm` | `std.gpu.conv` |
 |---|---|---|---|
-| decode 30 s | 5.23 s, 1,371 MB | 3.52 s, 1,210 MB | |
-| decode 180 s | 31.6 s, 1,451 MB | 21.4 s, 1,280 MB | |
-| encode 30 s | 5.38 s, 1,119 MB | 3.66 s, 975 MB | 28.3 s, 1,146 MB |
+| decode 30 s | 1.72 s, 655 MB | 3.66 s, 1,212 MB | 5.23 s, 1,371 MB |
+| decode 180 s | 10.5 s, 778 MB | 22.1 s, 1,285 MB | 31.6 s, 1,451 MB |
 
-(The middle run of 3; decode 180 s 2, the CPU 1. Weights loaded before; peak is the whole process.) `av_mm`'s audio is 112 dB from
+The encoder took 3.66 s and 975 MB for 30 s with `av_mm`, 5.38 s and 1,119 MB with `std.gpu.conv` and 28.3 s on the CPU.
+(The middle run of 3, 180 s the mean of 2; the last column on another day. Weights loaded before; peak is the whole process.)
+`av_pk`'s audio is 118 dB from `av_mm`'s, and that 112 dB from
 `std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
@@ -3858,6 +3869,7 @@ src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completio
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
+src/media/pconv_gpu.ail Metal's convolutions over packed weights, and the windows of a stage (`tools/media/pconv_gpu_sim.sh` checks them)
 src/media/packed_gpu.ail Metal's products over packed half-precision weights (`tools/media/packed_gpu_sim.sh` checks them)
 src/media/seedvc_pitch_gpu.ail its pitch tracker's convolutions there
 src/media/seedvc_reg_gpu.ail its length regulator there
