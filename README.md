@@ -10,14 +10,15 @@ tokens per second.
 
 ## Speed
 
-Tokens per second on the GPU of an Apple M2 (8 GB). Each engine runs the same model file.
+Tokens per second on the GPU of an Apple M2 (8 GB). Each engine runs the same model file. The 1.5B ranges go over
+prompts of 75, 425 and 800 tokens, both engines in one session.
 
 Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 
 | model | measure | ail-llm | mlx-lm |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | decode | **96.0 to 96.8** | 83.0 |
-| Qwen2.5-Coder-1.5B | prompt | **737 to 738** | 679 to 695 |
+| Qwen2.5-Coder-1.5B | decode | **85.0 to 90.1** | 80.6 to 85.8 |
+| Qwen2.5-Coder-1.5B | prompt | **517 to 771** | 454 to 713 |
 | Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
 | Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
 
@@ -25,8 +26,8 @@ Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 
 | model | measure | ail-llm | llama.cpp |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | decode | **77.5 to 79.1** | 74.6 |
-| Qwen2.5-Coder-1.5B | prompt | 316 to 460 | **701** |
+| Qwen2.5-Coder-1.5B | decode | 71.4 to 77.0 | 72.5 to 74.7 |
+| Qwen2.5-Coder-1.5B | prompt | 368 to 559 | **644 to 880** |
 | Qwen2.5-Coder-7B | decode | 19.9 to 20.1 | 19.8 to 19.9 |
 | Qwen2.5-Coder-7B | prompt | 82 to 85 | 52 to 117 |
 
@@ -41,8 +42,8 @@ Peak memory on the GPU:
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | MLX 4-bit | 1.9 GB resident | **mlx-lm 1.2 GB** resident |
-| Qwen2.5-Coder-1.5B | Q4_K_M GGUF | **1.04 GB** resident | llama.cpp 2.1 GB resident |
+| Qwen2.5-Coder-1.5B | MLX 4-bit | **1.34 to 1.35 GB** owned | mlx-lm 1.31 to 1.73 GB owned |
+| Qwen2.5-Coder-1.5B | Q4_K_M GGUF | 1.26 GB resident | llama.cpp 1.21 to 1.26 GB resident |
 | Qwen2.5-Coder-7B | MLX 4-bit | **3.05 GB** owned (0.64 GB in the memory mode) | mlx-lm 4.77 GB owned |
 | Qwen2.5-Coder-7B | Q4_K_M GGUF | **0.27 GB** owned | llama.cpp 0.33 GB owned |
 
@@ -73,9 +74,8 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Where it is behind
 
-- **Prompts on the GPU:** 409 to 489 tok/s on the 1.5B MLX file and 316 to 460 on the GGUF
-  file, against 621 and 701 for the other engines; short prompts are slowest
-  ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
+- **GGUF prompts on the GPU:** 368 to 559 tok/s on the 1.5B Q4_K_M file against 644 to 880 in llama.cpp, 57 to 64%
+  of its speed; short prompts are slowest ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **Starting a 7B model:** 26 to 28 s on the GGUF file and 42 to 47 s on the MLX file after
   `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
