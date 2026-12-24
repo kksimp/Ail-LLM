@@ -1474,7 +1474,7 @@ A file whose parts do not fit each other or its settings is refused as it loads,
 `python3 tools/fuzz/files.py BIN` damages small valid files at random and reports every load that ends in
 anything but an answer or such a message (`--base FILE.gguf...` starts from files of your own, `--kept` runs
 the smallest input of each thing it found); `python3 tools/fuzz/server.py BIN` sends a server malformed
-requests, stalled connections and requests written to hurt.
+requests, stalled connections, long answers left unread and requests written to hurt.
 
 A model that comes in parts (llama.cpp's `gguf-split`) opens by the path of any of them: the others must
 lie beside it under their own names. The parts are mapped as one view; on Windows they are read into memory
@@ -2247,7 +2247,7 @@ replaces, so the same bits; bf16 scales without copies keep the fold in `scale_r
 Repeats are found through an index of every 3 tokens of the prompt and output, and of
 reference text that is drafted from but never fed, so it costs no prompt time:
 `--draft-file FILE` (repeatable; server: `--draft-file` at start and `"draft_files": [PATH..]`
-in a request), such as the project's other files or the file before an edit. After a draft
+in a request, over HTTP only where the server was started with `--allow-draft-files`), such as the project's other files or the file before an edit. After a draft
 is chosen whole the next one follows the same place; when the model leaves it for a token
 or two (a rename, an inserted word) drafting finds the place again a few tokens on and
 learns what the model wrote instead, so later drafts from there carry the new name.
@@ -2660,7 +2660,9 @@ With `"stream": true` the answer comes as Server-Sent Events, in the OpenAI form
 line with the next piece of `choices[0].text` after each pass, a last one with
 `finish_reason`, `ids` and `usage`, then `data: [DONE]`. A request whose client leaves is
 stopped at the next piece, and a client that reads nothing for 2 seconds while its socket is
-full is dropped.
+full is dropped. A client that reads slowly or not at all holds up nobody else: what a stream
+has past its first 16 KB (some 80 tokens), and every other answer longer than that, a task of
+its own writes, which looks for new text every 15 ms.
 
 One JSON object per line on standard input:
 
@@ -2761,7 +2763,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
     [--bf16-fold kernel|ail] [--full-head] [--stepwise]
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
     [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh [--gpu-ctx N]]
-    [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
+    [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--allow-draft-files] [--ahead N]
     [--helper MODEL_DIR|mtp [--helper-k K] [--helper-p P] [--helper-threads N]
         [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
     [--hello] [--cancel-file PATH]

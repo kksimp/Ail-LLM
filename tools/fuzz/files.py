@@ -246,11 +246,15 @@ def damage_json(rng, s):
 
 
 # The families of `mlx_dir`: qwen2 and Llama have a loader of their own, the others are read as GGUF.
-MLX_KINDS = ["qwen2", "llama", "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl", "olmo3", "seed_oss", "minimax_m2", "ernie4_5_moe"]
-# What a matrix is made of: bits, or one of MLX's small floats.
-MLX_BITS = [4, 4, 8, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4"]
+MLX_KINDS = ["qwen2", "llama", "glm4", "starcoder2", "cohere", "cohere2", "exaone", "exaone4",
+              "qwen3", "gemma2", "phi3", "hunyuan_v1_dense", "lfm2", "lfm3", "minimax_m3_vl", "olmo3", "seed_oss", "minimax_m2", "ernie4_5_moe",
+             "flint", "nanbeige", "spark2_5", "mellum", "apertus", "qwen3_5_text", "prism_hadamard_qwen35"]
+# What a matrix is made of: bits, one of MLX's small floats, or numbers of 16 bits (no quantization).
+MLX_BITS = [4, 4, 8, 1, 2, 3, 5, 6, "mxfp4", "mxfp8", "nvfp4", "f16", "bf16"]
 
-QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm"), "olmo3": ("q_norm", "k_norm"), "minimax_m2": ("q_norm", "k_norm")}
+QK_NORMS = {"minimax_m3_vl": ("q_norm", "k_norm"), "qwen3": ("q_norm", "k_norm"), "hunyuan_v1_dense": ("query_layernorm", "key_layernorm"), "lfm2": ("q_layernorm", "k_layernorm"), "lfm3": ("q_norm", "k_norm"), "olmo3": ("q_norm", "k_norm"), "exaone4": ("q_norm", "k_norm"), "minimax_m2": ("q_norm", "k_norm"),
+            "flint": ("q_norm", "k_norm"), "mellum": ("q_norm", "k_norm"), "apertus": ("q_norm", "k_norm"),
+            "qwen3_5_text": ("q_norm", "k_norm"), "prism_hadamard_qwen35": ("q_norm", "k_norm")}
 
 
 def spm_file():
@@ -278,7 +282,18 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     n = len(toks)
     ts = {}
 
+    lfm = kind in ("lfm2", "lfm3")
+    folded = kind == "prism_hadamard_qwen35"
+    delta = folded or kind == "qwen3_5_text"
+
     def q(name, rows, cols, stack=(), loud=False):
+        if folded:
+            # Each matrix with the signs its input is turned with (src/llm/mlx_fold.ail).
+            ts[name + ".signs"] = ("F32", [cols], b"".join(struct.pack("<f", -1.0 if i % 3 == 0 else 1.0) for i in range(cols)))
+        if bits in ("f16", "bf16"):
+            some = (b"\0\x2e", b"\0\xae", b"\0\x30") if bits == "f16" else (b"\0\x3e", b"\0\xbe", b"\x80\x3d")
+            ts[name + ".weight"] = (bits.upper(), [*stack, rows, cols], b"".join(rng.choices(some, k=math.prod(stack) * rows * cols)))
+            return
         if isinstance(bits, str):
             wide = 8 if bits == "mxfp8" else 4
             n = math.prod(stack) * rows
@@ -306,13 +321,15 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             ts[f"{name}.{k}"] = ("F16", [rows, cols // 64], struct.pack("<e", v) * (rows * cols // 64))
 
     def vec(name, m, v):
-        ts[name] = ("F16", m if isinstance(m, list) else [m], struct.pack("<e", v) * (math.prod(m) if isinstance(m, list) else m))
+        one = struct.pack("<f", v)[2:] if bits == "bf16" else struct.pack("<e", v)
+        ts[name] = ("BF16" if bits == "bf16" else "F16", m if isinstance(m, list) else [m], one * (math.prod(m) if isinstance(m, list) else m))
 
-    lfm = kind in ("lfm2", "lfm3")
     m3 = kind == "minimax_m3_vl"
+    flint, apertus, spark = kind == "flint", kind == "apertus", kind == "spark2_5"
     ernie, m2 = kind == "ernie4_5_moe", kind == "minimax_m2"
+    glm4, star, cohere, exaone = kind == "glm4", kind == "starcoder2", kind in ("cohere", "cohere2"), kind == "exaone"
     one = 0.0 if kind == "gemma2" or m3 else 1.0
-    q("model.embed_tokens", n, dim)
+    q("model.embedding" if spark else "model.embed_tokens", n, dim)
     vec("model.embedding_norm.weight" if lfm else "model.norm.weight", dim, one)
     for i in range(2):
         p = f"model.layers.{i}"
@@ -320,27 +337,52 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
             norms = ["operator_norm", "ffn_norm"] + (["post_operator_norm", "post_ffn_norm"] if kind == "lfm3" else [])
         elif kind == "gemma2":
             norms = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"]
-        elif kind == "olmo3":
+        elif glm4:
+            norms = ["input_layernorm", "post_attention_layernorm", "post_self_attn_layernorm", "post_mlp_layernorm"]
+        elif cohere:
+            norms = ["input_layernorm"]
+        elif kind in ("olmo3", "exaone4"):
             norms = ["post_attention_layernorm", "post_feedforward_layernorm"]
+        elif apertus:
+            norms = ["attention_layernorm", "feedforward_layernorm"]
         else:
             norms = ["input_layernorm", "post_attention_layernorm"]
         for x in norms:
             vec(f"{p}.{x}.weight", dim, one)
+            if star:
+                vec(f"{p}.{x}.bias", dim, 0.1)
         if lfm and i == 0:
             q(f"{p}.conv.in_proj", 3 * dim, dim)
             q(f"{p}.conv.out_proj", dim, dim)
             vec(f"{p}.conv.conv.weight", [dim, 3, 1], 0.3)
+        elif delta and i == 0:
+            s = f"{p}.linear_attn"
+            for k, rows in (("in_proj_qkv", 3 * dim), ("in_proj_z", dim), ("out_proj", dim)):
+                q(f"{s}.{k}", rows, dim)
+            for k in ("in_proj_a", "in_proj_b"):
+                if folded:
+                    ts[f"{s}.{k}.weight"] = ("F32", [2, dim], b"".join(struct.pack("<f", rng.uniform(-0.2, 0.2)) for _ in range(2 * dim)))
+                else:
+                    q(f"{s}.{k}", 2, dim)
+            vec(f"{s}.conv1d.weight", [3 * dim, 4, 1], 0.25)
+            vec(f"{s}.norm.weight", dim // 2, one)
+            vec(f"{s}.dt_bias", 2, 0.1)
+            vec(f"{s}.A_log", 2, 0.5)
         else:
-            if kind == "phi3":
-                q(f"{p}.self_attn.qkv_proj", 2 * dim, dim)
+            if kind == "phi3" or spark:
+                q(f"{p}.self_attn." + ("q_k_v_proj" if spark else "qkv_proj"), 2 * dim, dim)
             else:
-                for k, rows in (("q", dim), ("k", dim // 2), ("v", dim // 2)):
+                for k, rows in (("q", 2 * dim if delta else dim), ("k", dim // 2), ("v", dim // 2)):
                     q(f"{p}.self_attn.{k}_proj", rows, dim)
-                    if kind == "qwen2":
+                    if kind == "qwen2" or star:
                         vec(f"{p}.self_attn.{k}_proj.bias", rows, 0.1)
-            q(f"{p}.self_attn." + ("out_proj" if lfm else "o_proj"), dim, dim)
+            q(f"{p}.self_attn." + ("out_proj" if lfm or spark else "o_proj"), dim, dim)
             if kind == "lfm3":
                 q(f"{p}.self_attn.gate_proj", dim, dim)
+            if spark:
+                q(f"{p}.self_attn.g_proj", heads, dim)
+            if flint:
+                vec(f"{p}.self_attn.softmax_offset", heads, 0.5)
             for x in QK_NORMS.get(kind, ()):
                 wide = kind in ("olmo3", "minimax_m2")
                 vec(f"{p}.self_attn.{x}.weight", (dim if x[0] == "q" else dim // 2) if wide else dim // heads, 0.0 if m3 else 1.0)
@@ -356,20 +398,41 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
                 q(f"{s}.switch_mlp.{k}_proj", rows, cols, (4,))
                 q(f"{s}.shared_experts.{k}_proj", rows, cols)
             continue
-        if m2 or ernie and i == 1:
+        if apertus:
+            for k, v in (("alpha_n", 0.3), ("alpha_p", 0.2), ("beta", 0.5), ("eps", -0.1)):
+                vec(f"{p}.mlp.act_fn.{k}", 1, v)
+        if m2 or kind == "mellum" or (ernie or flint) and i == 1:
             s = f"{p}.block_sparse_moe" if m2 else f"{p}.mlp"
             q(f"{s}.gate", 4, dim, loud=m2)
+            if flint:
+                vec(f"{s}.expert_bias", 4, 0.1)
             for k, rows, cols in (("gate", ffn, dim), ("up", ffn, dim), ("down", dim, ffn)):
                 q(f"{s}.switch_mlp.{k}_proj", rows, cols, (4,))
-                if ernie:
-                    q(f"{s}.shared_experts.{k}_proj", rows, cols)
+                if ernie or flint:
+                    q(f"{s}.shared_expert" + ("s" if ernie else "") + f".{k}_proj", rows, cols)
             continue
-        if kind == "phi3":
+        if star:
+            for k, rows, cols in (("c_fc", ffn, dim), ("c_proj", dim, ffn)):
+                q(f"{p}.mlp.{k}", rows, cols)
+                vec(f"{p}.mlp.{k}.bias", rows, 0.1)
+            continue
+        if kind == "phi3" or glm4:
             q(f"{p}.mlp.gate_up_proj", 2 * ffn, dim)
-        else:
+        elif not apertus:
             q(f"{p}.feed_forward.w1" if lfm else f"{p}.mlp.gate_proj", ffn, dim)
+        if kind != "phi3" and not glm4:
             q(f"{p}.feed_forward.w3" if lfm else f"{p}.mlp.up_proj", ffn, dim)
         q(f"{p}.feed_forward.w2" if lfm else f"{p}.mlp.down_proj", dim, ffn)
+    if star:
+        vec("model.norm.bias", dim, 0.1)
+        for i in range(2):
+            vec(f"model.layers.{i}.self_attn.o_proj.bias", dim, 0.1)
+    if exaone:
+        # Names of its own (src/llm/mlx_older.ail).
+        for a, b in (("model.embed_tokens", "transformer.wte"), ("model.norm", "transformer.ln_f"), ("model.layers.", "transformer.h."),
+                     (".self_attn.o_proj", ".attn.attention.out_proj"), (".self_attn.", ".attn.attention."), (".input_layernorm", ".ln_1"),
+                     (".post_attention_layernorm", ".ln_2"), (".mlp.gate_proj", ".mlp.c_fc_0"), (".mlp.up_proj", ".mlp.c_fc_1"), (".mlp.down_proj", ".mlp.c_proj")):
+            ts = {k.replace(a, b): v for k, v in ts.items()}
     head, body = {"__metadata__": {"format": "mlx"}}, b""
     for k, (ty, shape, b) in ts.items():
         head[k] = {"dtype": ty, "shape": shape, "data_offsets": [len(body), len(body) + len(b)]}
@@ -378,11 +441,13 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
               "num_attention_heads": heads, "num_key_value_heads": kv, "vocab_size": n, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
               "max_position_embeddings": 512, "tie_word_embeddings": True, "eos_token_id": toks.index("<|im_end|>"), "torch_dtype": "bfloat16",
               "quantization": {"group_size": 32, "bits": 4, "mode": bits} if isinstance(bits, str) else {"group_size": 64, "bits": bits}}
+    if bits in ("f16", "bf16"):
+        del config["quantization"]
     if m3:
         config.update(head_dim=dim // heads, rotary_dim=8, dense_intermediate_size=ffn, num_local_experts=4, num_experts_per_tok=2, moe_layer_freq=[0, 1],
                       sparse_attention_config={"sparse_index_dim": 16, "sparse_num_index_heads": 2, "sparse_topk_blocks": 1, "sparse_block_size": 2,
                                                "sparse_local_block": 1, "sparse_attention_freq": [0, 1]})
-        config = {"model_type": kind, "text_config": config, "quantization": config["quantization"]}
+        config = {"model_type": kind, "text_config": config, **{k: config[k] for k in ("quantization",) if k in config}}
     if kind == "olmo3":
         config.update(sliding_window=4, layer_types=["sliding_attention", "full_attention"])
     if m2:
@@ -401,6 +466,38 @@ def mlx_dir(seed=1, kind="qwen2", bits=4):
     if kind == "lfm3":
         config.update(intermediate_size=ffn, layer_types=["conv", "sliding_attention"], sliding_window=4, conv_L_cache=3,
                       rope_parameters={"full_attention": {"rope_theta": 1e6, "partial_rotary_factor": 0.5}, "sliding_attention": {"rope_theta": 1e4}})
+    window = {"sliding_window": 4, "layer_types": ["sliding_attention", "full_attention"]}
+    if flint:
+        config.update(window, head_dim=dim // heads, mlp_only_layers=[0], no_rope_layer_indices=[1], num_experts=4, num_experts_per_tok=2,
+                      moe_intermediate_size=ffn, shared_expert_intermediate_size=ffn, router_score_function="sigmoid", softmax_type="learnable")
+    if delta:
+        config.update(head_dim=dim // heads, linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=dim // 2, linear_value_head_dim=dim // 2,
+                      linear_conv_kernel_dim=4, full_attention_interval=2, layer_types=["linear_attention", "full_attention"],
+                      rope_parameters={"rope_theta": 1e4, "partial_rotary_factor": 0.5, "mrope_section": [2, 1, 1], "rope_type": "default"})
+    if folded:
+        config.update(schema_version=2, modules=[{"block": 32}, {"block": 32}])
+    if kind == "nanbeige":
+        config.update(num_loops=2, skip_loop_final_norm=False)
+    if spark:
+        config.update(window, head_dim=dim // heads, hidden_act="gelu",
+                      rope_parameters={"full_attention": {"rope_theta": 5e6, "partial_rotary_factor": 0.5}, "sliding_attention": {"rope_theta": 1e4}})
+    if kind == "mellum":
+        config.update(window, head_dim=dim // heads, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=ffn, mlp_layer_types=["sparse", "sparse"],
+                      rope_parameters={"full_attention": {"rope_type": "yarn", "factor": 16.0, "rope_theta": 5e5, "original_max_position_embeddings": 128,
+                                                          "attention_factor": 1.2772588722239782}, "sliding_attention": {"rope_theta": 5e5}})
+    if star:
+        config.update(use_bias=True, hidden_act="gelu_pytorch_tanh")
+    if cohere:
+        config.update(logit_scale=0.0625, layer_norm_eps=1e-5)
+    if kind == "cohere2":
+        config.update(head_dim=dim // heads, sliding_window=4, sliding_window_pattern=2)
+    if kind == "exaone4":
+        config.update(head_dim=dim // heads, sliding_window=4, sliding_window_pattern="LG")
+    if exaone:
+        config.update(activation_function="silu", num_layers=config.pop("num_hidden_layers"), layer_norm_epsilon=config.pop("rms_norm_eps"))
+    if apertus:
+        config.update(hidden_act="xielu", qk_norm=True, post_norm=False,
+                      rope_scaling={"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 128})
     special = [{"id": i, "content": t, "special": types[i] == 3, "normalized": False, "lstrip": False, "rstrip": False, "single_word": False}
                for i, t in enumerate(toks) if types[i] != 1]
     tj = {"version": "1.0", "added_tokens": special, "normalizer": {"type": "NFC"},
@@ -469,11 +566,12 @@ def site(why, text):
 
 
 def commands(rng, model, words):
-    c = rng.choice(["info", "gguf", "tokenize", "template", "run", "run", "run", "run", "act8", "chat"])
+    c = rng.choice(["info", "gguf", "tokenize", "template", "run", "run", "run", "act8", "kv8", "chat"])
     if c == "gguf" and not model.endswith(".gguf"):
         c = "run"
     return {"info": ["info", model], "gguf": ["gguf", model], "tokenize": ["tokenize", model, words], "template": ["template", model],
             "run": [model, "hello the end", "-n", "3"], "act8": [model, "hello the end", "-n", "3", "--act", "8"],
+            "kv8": [model, "hello the end", "-n", "3", "--kv", "i8"],
             "chat": [model, "hello", "-n", "3", "--chat", "--sample"]}[c]
 
 

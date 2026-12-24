@@ -9,7 +9,8 @@
 # sampling, are optional: greedy otherwise; `"draft": "TEXT"` or
 # `"draft_ids": [..]` is a guess at the output, and drafts from repeats are on
 # unless `"lookup": false`, both only for speed; `"draft_files": [PATH..]` adds
-# reference text to draft from, to the server's `--draft-file`s; the output's
+# reference text to draft from, to the server's `--draft-file`s (over HTTP only
+# with `--allow-draft-files`); the output's
 # declared format is drafted from too, never enforced: `"draft_template":
 # "TEXT"` with holes `{?}`, or a JSON schema in `"response_format":
 # {"type": "json_schema", "json_schema": {"schema": {..}}}` or
@@ -126,6 +127,8 @@ struct Flags
     ## `--check-guided`: every greedy request decodes checker-guided
     ## (llm/guided.ail).
     guided bool = false
+    ## `--allow-draft-files`: HTTP requests may name files too (`draft_files`).
+    draft_files bool = false
 
 ## The members `stop` may name: a string or an array of strings.
 fn stop_list(j Json) List[str]
@@ -280,6 +283,10 @@ fn read_job(mut e llm.Engine, f Flags, j Json) Job ! Fail
         elif sc := rf.get("schema")
             o.template = llm.schema_template(e.tok, sc)
     if arr := j.arr("draft_files")
+        # The answer tells whether a path can be read, so only a client that
+        # started the server may ask, or one it was started for.
+        if f.addr != "" and not f.draft_files and not arr.is_empty()
+            return Fail(msg: "draft_files: this server reads no files for its clients (--allow-draft-files allows it)")
         for v in arr
             path := v.as_str() else return Fail(msg: "draft_files: expected paths")
             o.refs.push(llm.encode(e.tok, draft_text(path)?))
@@ -526,32 +533,33 @@ fn start_completion(
     f Flags,
     link List[llm.Shared],
     mut forms List[llm.AnswerForm],
+    out Senders,
 )
     j := parse_json(ex.request.body) else err
-        ex.respond(http_error(400, "bad JSON: {err}")) else return
+        out.answer(ex, http_error(400, "bad JSON: {err}"))
         return
     mut req := j
     talk := ex.request.path == CHAT_PATH
     if talk
         req = chat_request(j) else err
-            ex.respond(http_error(400, err.msg)) else return
+            out.answer(ex, http_error(400, err.msg))
             return
     if ids := j.arr("prompt")
         req.set("ids", Json.Arr(ids))
     mut job := read_job(mut e, f, req) else err
-        ex.respond(http_error(400, err.msg)) else return
+        out.answer(ex, http_error(400, err.msg))
         return
     mut chat := List[Chat]()
     if talk
         ch := new_chat(mut e, mut forms, req) else err
-            ex.respond(http_error(400, err.msg)) else return
+            out.answer(ex, http_error(400, err.msg))
             return
         chat.push(ch)
     text := form_text(e, chat, req) else err
-        ex.respond(http_error(400, err.msg)) else return
+        out.answer(ex, http_error(400, err.msg))
         return
     bind(mut job, text) else err
-        ex.respond(http_error(400, err.msg)) else return
+        out.answer(ex, http_error(400, err.msg))
         return
     if e.model.dtok != none
         # `--gpu-token` decodes on the device one request at a time
@@ -560,27 +568,27 @@ fn start_completion(
             # The device's answer is read whole.
             mut ev := List[Events]()
             if req.flag("stream", false)
-                opened := open_events(ex) else return
+                opened := open_events(ex, out) else return
                 ev.push(opened)
             c := e.complete_linked(job.ids, job.opts, drop_text, link)
             if ev.is_empty()
-                ex.respond(json_response(200, chat_obj(e, chat[0], c))) else return
+                out.answer(ex, json_response(200, chat_obj(e, chat[0], c)))
             else
                 _ := ev[0].write(chat[0].open(), b"")
-                ev[0].end(chat[0].close(e, c, c.gen.text, 0))
+                ev[0].out.finish(chat[0].close(e, c, c.gen.text, 0))
             return
         if req.flag("stream", false)
-            ev := open_events(ex) else return
-            conn := ev.conn
-            c := e.complete_linked(job.ids, job.opts, |piece| write_all(conn, piece_event(piece, Json.Null)), link)
-            ev.end(last_event(e, c, "", 0, job.opts.probs))
+            ev := open_events(ex, out) else return
+            way := ev.out
+            c := e.complete_linked(job.ids, job.opts, |piece| way.send(piece_event(piece, Json.Null)), link)
+            way.finish(last_event(e, c, "", 0, job.opts.probs))
             return
         c := e.complete_linked(job.ids, job.opts, drop_text, link)
-        ex.respond(completion_json(e, c, job.opts.probs)) else return
+        out.answer(ex, completion_json(e, c, job.opts.probs))
         return
     mut ev := List[Events]()
     if req.flag("stream", false)
-        mut opened := open_events(ex) else return
+        mut opened := open_events(ex, out) else return
         if talk
             _ := opened.write(chat[0].open(), b"")
         ev.push(opened)
@@ -607,7 +615,7 @@ fn send_pieces(mut e llm.Engine, mut pend List[Pending])
             left.push(i)
     for i in left.reversed()
         p := pend.remove_at(i)
-        p.ev[0].conn.close()
+        p.ev[0].out.close()
         e.cancel(p.id)
 
 ## The last events of a completion: `tail`, the text not sent yet, with why it
@@ -661,28 +669,29 @@ fn take_exchange(
     link List[llm.Shared],
     lab llm.LabHead?,
     mut forms List[llm.AnswerForm],
+    out Senders,
 )
     rq := ex.request
     if h := lab
         if rq.path == "/v1/systemone"
-            text_decide(e, h, ex)
+            text_decide(e, h, ex, out)
             return
     if rq.path == "/apply-template" and rq.method == "POST"
         # The engine's task has the chat template.
-        ex.respond(applied(mut e, rq.body)) else return
+        out.answer(ex, applied(mut e, rq.body))
     elif rq.path != "/v1/completions" and rq.path != CHAT_PATH
-        ex.respond(http_error(404, "not found: {rq.path}")) else return
+        out.answer(ex, http_error(404, "not found: {rq.path}"))
     elif rq.method != "POST"
-        ex.respond(http_error(405, "use POST")) else return
+        out.answer(ex, http_error(405, "use POST"))
     else
-        start_completion(mut e, mut pend, ex, f, link, mut forms)
+        start_completion(mut e, mut pend, ex, f, link, mut forms, out)
 
 ## Sends each exchange `srv` accepts to `ch`, but for those `api` answers.
-fn accept_all(srv net.Server, ch Channel[net.Exchange], api Api)
+fn accept_all(srv net.Server, ch Channel[net.Exchange], api Api, out Senders)
     while true
         ex := srv.accept() else continue
         if r := api.answer(ex.request)
-            ex.respond(r) else continue
+            out.answer(ex, r)
         else
             ch.send(ex)
 
@@ -704,7 +713,8 @@ fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
     io.eprint("listening on http://{srv.addr()}")
     ch := Channel[net.Exchange](16)
     g := TaskGroup()
-    g.add(spawn accept_all(srv, ch, engine_api(e)))
+    out := new_senders(g)
+    g.add(spawn accept_all(srv, ch, engine_api(e), out))
     h := e.helper
     link := helper_link(h)
     lab := llm.lab_head(f.dir, e.tok) else err
@@ -717,13 +727,13 @@ fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
     while true
         while pend.len() < MAX_LIVE
             got := ch.try_recv() else break
-            take_exchange(mut e, mut pend, got, f, link, lab, mut forms)
+            take_exchange(mut e, mut pend, got, f, link, lab, mut forms, out)
         if e.live_count() == 0
             keep_start(e)
             if ahead > 0 and e.idle_pass()
                 continue
             ex := ch.recv() else continue
-            take_exchange(mut e, mut pend, ex, f, link, lab, mut forms)
+            take_exchange(mut e, mut pend, ex, f, link, lab, mut forms, out)
             continue
         for d in e.work_linked(drop_text, link)
             k := [i for i in 0..pend.len() if pend[i].id == d.id]
@@ -737,11 +747,11 @@ fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
                     completion_json(e, d.c, p.probs)
                 else
                     json_response(200, chat_obj(e, p.chat[0], d.c))
-                p.ex.respond(whole) else continue
+                out.answer(p.ex, whole)
             else
                 tail := text_after(d.c.gen.text, p.ev[0].shown)
                 last := if p.chat.is_empty() then last_event(e, d.c, tail, p.told, p.probs) else p.chat[0].close(e, d.c, tail, p.told)
-                p.ev[0].end(last)
+                p.ev[0].out.finish(last)
         send_pieces(mut e, mut pend)
     for sh in link
         sh.stop()
@@ -760,7 +770,7 @@ fn usage(why str) never
                                        [--bf16-fold kernel|ail] [--full-head] [--stepwise]
                                        [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
                                        [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh|q35 [--gpu-ctx N] [--prefix-dir DIR]]
-                                       [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
+                                       [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--allow-draft-files] [--ahead N]
                                        [--helper MODEL_DIR|mtp [--helper-k K] [--helper-p P] [--helper-threads N] [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
                                        [--hello] [--cancel-file PATH]
         ({why})
@@ -830,15 +840,16 @@ fn open(f Flags) llm.Engine
     e
 
 ## The flags that take no value.
-SWITCHES := ["--hello", "--full-head", "--stepwise", "--helper-force", "--gate", "--check-guided"]
+SWITCHES := ["--hello", "--full-head", "--stepwise", "--helper-force", "--gate", "--check-guided", "--allow-draft-files"]
 
 ## `ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8|16|exact] [--q6 fast]
 ## [--bf16-fold kernel|ail] [--full-head] [--stepwise] [--gpu-head exact|greedy|exact-msl|greedy-msl|f32]
 ## [--gpu-layers exact] [--gpu-moe exact] [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh]
 ## [--gpu-ctx N] [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
-## [--helper MODEL_DIR ...] [--hello] [--cancel-file PATH] [--gate | --check-guided]`:
+## [--allow-draft-files] [--helper MODEL_DIR ...] [--hello] [--cancel-file PATH] [--gate | --check-guided]`:
 ## `args` are the words after the program's name, `serve` first. Each `--draft-file`
-## is reference text every request drafts from (spec.ail). Each `--prefix` is a
+## is reference text every request drafts from (spec.ail); `--allow-draft-files` lets HTTP
+## requests name files of their own (`draft_files`), as those over standard input may. Each `--prefix` is a
 ## prefix cache (`--save-cache`) the engine starts with; `--memo` a memo file
 ## (memo.ail) whose tokens greedy requests draft from, and `--memo-trust` one whose
 ## tokens they emit. `--ahead N` is the work ahead between HTTP requests
@@ -881,6 +892,7 @@ pub fn run(argv List[str]) never
     )
     f.helper.force = switches.contains("--helper-force")
     f.guided = switches.contains("--check-guided")
+    f.draft_files = switches.contains("--allow-draft-files")
     if f.guided and switches.contains("--gate")
         usage("--gate and --check-guided are two modes: give one")
     if switches.contains("--gate")
