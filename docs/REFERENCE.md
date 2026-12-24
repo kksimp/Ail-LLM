@@ -392,11 +392,15 @@ other engine ran in the same session.
 | words of a 90 s song | 26.5, 26.8 s | a7d24c74 | mlx-whisper 29.2, 26.5 s | same session |
 | the same, no fallback | 13.9 s | a7d24c74, one run | mlx-whisper 18.2 s | same session |
 | words of the song, decoder on the GPU too (#580), no previous text | 14.49, 14.15, 14.51 s (without loading 14.09, 13.94, 14.17); footprint 620 to 624 MB | cfc6d752 | mlx-whisper 0.4.3, mlx 0.32.4: 28.12, 28.58, 28.48 s (transcribing 23.51, 24.09, 23.85); 3,148 to 3,211 MB | same session, alternating |
+| the same song, guesses of repeated words and the GPU ahead of the CPU (#687) | 11.27, 10.31, 10.23 s (without loading 11.02, 9.96, 9.95); footprint 625 to 634 MB | 15702b01; in turn with both off: 15.44, 15.26, 14.73 s | as above | 2026-12-23, quiet Mac |
+| a 200 s song, the same way | 31.17, 35.52 s; 691 MB | 15702b01; both off: 42.23, 41.97, 45.00 s | not timed | 2026-12-23; a short download beside the 35.52 s run |
 | the same, decoder on the CPU | 21.72, 21.71, 22.16 s; 832 to 856 MB | cfc6d752, `AIL_LLM_WHISPER_GPU_DEC=0` | as above | same session |
 | the song at temperature 0 | 10.51 s | cfc6d752, one run | not timed | - |
 | align 180 s of speech, 427 words | 2.88 s | 76aa2c80, median of 3 | PyTorch 2.10, CPU: 4.91 s | same session |
 | the same | 3.09 s | a69483f4, one run | as above | as above |
 | align 139 s of singing, 265 words | 2.20 s | 76aa2c80, median of 3 | PyTorch 4.10 s | same session |
+| one request to a loaded aligner, 180 s of speech, packed kernels (#788) | 1.38 s; footprint 0.54 GB | fe34a5f9, median of 5; before 2.19 s, 0.55 GB | not timed | 2026-12-23, in turn |
+| the same, 139 s of singing | 1.08 s; 0.49 GB | fe34a5f9, median of 5; before 1.61 s, 0.62 GB | not timed | 2026-12-23, in turn |
 | align 180 s of speech on the CPU | 11.74, 10.60 s; 680 MB | 255f11a8, 2026-12-23; in turn ce095770: 12.77, 11.41 s, 1,505 MB; 922d0eb3: 14.65, 13.46 s, 691 MB | PyTorch on the CPU: 4.91 s | 2026-12-22 |
 | align 139 s of singing on the CPU | 6.90, 6.89 s; 675 MB | 255f11a8; ce095770: 8.48, 8.66 s, 1,483 MB; 922d0eb3: 9.24, 9.56 s | PyTorch 4.10 s | 2026-12-22 |
 | vocoder, 10 s, 96-frame pieces | 5.33 s | a69483f4 with 573's tiles, median of 3 | PyTorch, MPS: 9.96 to 10.03 s | earlier the same day |
