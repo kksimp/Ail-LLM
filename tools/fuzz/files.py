@@ -158,7 +158,7 @@ def damage_gguf(rng, f):
     elif kind == "dims":
         t[1] = rng.choice([[], [0], t[1] + [1], t[1] + [2], [1] + t[1], t[1][:1], [1] * 1000, t[1] + [0]])
     elif kind == "ttype":
-        t[2] = rng.choice([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 26, 27, 28, 30, 34, 35, 39, 40, 41, 42, 43, 100, 101, 103, 111, 112, 114, 116, 117, 118, 122, 123, 124, 125, 126, 128, 129, 130, 131, 142, 143, 155, 999])
+        t[2] = rng.choice([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 26, 27, 28, 30, 34, 35, 39, 40, 41, 42, 43, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 100, 101, 103, 111, 112, 114, 116, 117, 118, 122, 123, 124, 125, 126, 128, 129, 130, 131, 142, 143, 155, 999])
     elif kind == "offset":
         t[4:] = [rng.choice([*INTS, 1, 16, 64])]
     elif kind == "tdrop":
@@ -583,7 +583,9 @@ def main():
                  "moe-atx4": gf.small("qwen3moe", 117, moe=True), "qwen3-atx6": gf.small("qwen3", 131), "qwen3-atx2h": gf.small("qwen3", 155),
                  "qwen3-atx25": gf.small("qwen3", 118), "qwen3-atx2": gf.small("qwen3", 128), "qwen3-atx3-woven": gf.small("qwen3", 111),
                  "rank-q8_0": gf.small("qwen3", 8, pooling=4), "embed-f16": gf.small("qwen3", 1, pooling=3),
-                 "qwen2-ptq1": gf.small(ty=143), "qwen2-pq2": gf.small(ty=142)}
+                 "qwen2-ptq1": gf.small(ty=143), "qwen2-pq2": gf.small(ty=142),
+                 "qwen3-fitq2": gf.small("qwen3", 58), "qwen3-fitq5": gf.small("qwen3", 63), "qwen3-vtq35": gf.small("qwen3", 67),
+                 "moe-vtq4": gf.small("qwen3moe", 68, moe=True), "moe-fitq35": gf.small("qwen3moe", 61, moe=True)}
         bases = {k: v.to_bytes() for k, v in bases.items()}
         for f in a.base:
             with open(f, "rb") as h:
