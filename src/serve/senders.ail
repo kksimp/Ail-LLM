@@ -1,0 +1,132 @@
+# What the server sends when it may have to wait for the client to read it.
+#
+# A short text goes into the socket's buffer at once, whoever reads it when,
+# so the task that made it writes it. A long one waits for the client once the
+# buffer is full, and nothing says beforehand whether it will: a pool of tasks
+# writes those, and the engine and the task that accepts requests never wait
+# for a client.
+#
+# A stream's text goes to its task through memory. The engine does not wake
+# the task for each piece, which costs the shared passes 8 to 15% of their
+# speed: the task looks every `LOOK_MS` and writes what has come.
+
+## The most bytes an answer has that its own task writes.
+SMALL := 16384
+
+## The tasks that write the others, and how many answers may wait for one.
+SENDERS := 64
+
+WAITING := 1024
+
+## How long, in milliseconds, a client may read nothing of a stream before it
+## is dropped.
+STALL_MS := 2000
+
+## How often, in milliseconds, a stream's task looks for new text.
+LOOK_MS := 15
+
+## What a task of the pool sends.
+enum Parcel
+    Whole(ex net.Exchange, r net.Response)
+    Stream(o Outlet)
+
+## The pool: its queue. `new_senders` starts the tasks in a group of the server's.
+struct Senders
+    queue Channel[Parcel]
+
+fn new_senders(g TaskGroup) Senders
+    q := Channel[Parcel](WAITING)
+    for _i in 0..SENDERS
+        g.add(spawn sender(q))
+    Senders(queue: q)
+
+fn sender(queue Channel[Parcel])
+    for p in queue
+        match p
+            Parcel.Whole(ex, r) => ex.respond(r) else continue
+            Parcel.Stream(o) => o.carry()
+
+## Whether `p` waits for a task of the pool now; false when the queue is full.
+fn Senders.take(self, p Parcel) bool
+    select
+        self.queue.send(p) => return true
+        after 0 => return false
+
+## Answers `ex` with `r`.
+fn Senders.answer(self, ex net.Exchange, r net.Response)
+    if r.body.len() <= SMALL
+        ex.respond(r) else return
+    elif not self.take(Parcel.Whole(ex, r))
+        c := ex.hijack() else return
+        c.close()
+
+## A stream's way to its client: its connection, the bytes given to `send` so
+## far, and once those are more than `SMALL` (`handed`) the text its task has
+## not written yet. `over` says that no more comes, `gone` that the client is.
+struct Outlet
+    conn net.Conn
+    pool Senders
+    wrote Atomic[int]
+    handed Atomic[bool]
+    text Mutex[List[str]]
+    over Channel[bool]
+    gone Atomic[bool]
+
+fn new_outlet(conn net.Conn, pool Senders) Outlet
+    conn.set_timeout(STALL_MS)
+    Outlet(
+        conn: conn,
+        pool: pool,
+        wrote: Atomic(0),
+        handed: Atomic(false),
+        text: Mutex(List[str]()),
+        over: Channel[bool](1),
+        gone: Atomic(false),
+    )
+
+## Sends `s`, now or soon; false once the client is gone.
+fn Outlet.send(self, s str) bool
+    if self.gone.load()
+        return false
+    if s == ""
+        return true
+    if not self.handed.load()
+        if self.wrote.add(s.len()) + s.len() <= SMALL
+            if not write_all(self.conn, s)
+                self.gone.store(true)
+            return not self.gone.load()
+        self.handed.store(true)
+        if not self.pool.take(Parcel.Stream(self))
+            self.conn.close()
+            self.gone.store(true)
+            return false
+    with self.text as mut t
+        t.push(s)
+    true
+
+## Sends the last text `s` and closes the connection.
+fn Outlet.finish(self, s str)
+    _ := self.send(s)
+    self.close()
+
+## Closes the connection, once what was sent is written.
+fn Outlet.close(self)
+    if self.handed.load()
+        self.over.send(true)
+    else
+        self.conn.close()
+
+## Writes a stream's text as it comes, on a task of the pool.
+fn Outlet.carry(self)
+    mut more := true
+    while more
+        more = not (self.over.recv_for(LOOK_MS) else false)
+        s := self.text.swap([]).join("")
+        if s != "" and not write_all(self.conn, s)
+            self.gone.store(true)
+            more = false
+    self.conn.close()
+
+fn write_all(c net.Conn, s str) bool
+    c.write(s) else return false
+    true

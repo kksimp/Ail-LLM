@@ -88,6 +88,23 @@ def member(key, value):
     return go
 
 
+def signs(how):
+    """The folded Qwen 3.5 directory with a delta net's signs not numbers, or fewer than its columns."""
+    def make():
+        import files
+        d = files.mlx_dir(1, "prism_hadamard_qwen35", 2)
+        x = json.loads(d["head"])
+        at = x["model.layers.0.linear_attn.in_proj_qkv.signs"]
+        i = at["data_offsets"][0]
+        if how == "nan":
+            d["body"] = d["body"][:i] + b"\0\0\xc0\x7f" + d["body"][i + 4:]
+        else:
+            at["shape"], at["data_offsets"] = [32], [i, i + 128]
+        d["head"] = json.dumps(x)
+        return d
+    return make
+
+
 def raw_head(n=None, body=None, kind=()):
     def make():
         import files
@@ -203,6 +220,12 @@ FILES = [
     ("2^31 layers, MLX", directory("config.json", member(["num_hidden_layers"], 1 << 31)), "num_hidden_layers"),
     ("no heads, MLX", directory("config.json", member(["num_attention_heads"], 0)), "num_attention_heads"),
     ("no key heads, MLX", directory("config.json", member(["num_key_value_heads"], 0)), "num_key_value_heads"),
+    ("2^40 loops", directory("config.json", member(["num_loops"], 1 << 40), "nanbeige"), "num_loops"),
+    ("1e30 loops", directory("config.json", member(["num_loops"], 1e30), "nanbeige"), ""),
+    ("a window of 1e30", directory("config.json", member(["sliding_window"], 1e30), "mellum"), "sliding_window"),
+    ("a rotation of 1e308 of a head", directory("config.json", member(["rope_parameters", "partial_rotary_factor"], 1e308), "qwen3_5_text"), "rope.dimension_count"),
+    ("signs that are no numbers", signs("nan"), "signs"),
+    ("a folded net's rest of odd width", signs("cut"), "in_proj_a"),
     ("weights of 0 bits", directory("config.json", member(["quantization", "bits"], 0)), ""),
     ("groups of 0", directory("config.json", member(["quantization", "group_size"], 0)), "group"),
     ("1e30 positions", directory("config.json", member(["max_position_embeddings"], 1e30)), ""),

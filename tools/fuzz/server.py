@@ -5,7 +5,7 @@
 
 Starts `BIN serve MODEL --http` (without a model, on a tiny one made by gguf_file.py) and
 sends it, in parts: `http` malformed requests as raw bytes; `slow` connections that stall,
-close half-way or never read; `json` bodies written to hurt (deep, huge, wrong types, bad
+close half-way or never read; `unread` long answers a client leaves unread; `json` bodies written to hurt (deep, huge, wrong types, bad
 UTF-8, patterns, grammars and schemas that blow up); `random` N requests of seed S with a
 few members damaged; `many` hundreds of connections at once. After each one the server has
 to be alive, answer `/health` within HEALTH seconds and hold less than MEM bytes, and after
@@ -524,6 +524,12 @@ class Run:
         if took > 5:
             print(f"  slow: {name} {took:.1f} s", flush=True)
 
+    def paths(self):
+        """What a request learns of the files of the server's machine: nothing."""
+        got = {self.s.send(request("POST", TEXT, {**PLAIN, "draft_files": [p]})) for p in ("/etc/passwd", "/none/at/all", "/")}
+        if len(got) != 1 or got.pop()[0] != 400:
+            self.finding("draft_files", "the answer tells whether a path can be read", b"")
+
     def slow(self):
         """Connections that stall: the server has to answer the others meanwhile."""
         ok = request("POST", TEXT, PLAIN)
@@ -602,6 +608,56 @@ class Run:
             self.check(f"{n} requests at once", raw)
 
 
+def unread(o, tmp):
+    """Long answers whose client reads nothing, or a little now and then, one after the
+    other: another request has to be answered meanwhile. (cases, findings)."""
+    model = os.path.join(tmp, "long.gguf")
+    f = gf.small("qwen2")
+    for e in f.meta:
+        if e[0] == "qwen2.context_length":
+            e[2] = 32768
+    with open(model, "wb") as w:
+        w.write(f.to_bytes())
+    out = os.path.join(o.out, "unread")
+    os.makedirs(out, exist_ok=True)
+    s = Server(os.path.abspath(o.bin), model, os.path.join(out, "server.log"))
+    s.start()
+    long = {**PLAIN, "max_tokens": 20000, "ignore_eos": True, "stream": True, "logprobs": 20}
+    plans = [("a stream", request("POST", TEXT, long)), ("a tokenization", request("POST", "/tokenize", {"content": "hello the " * 300000})),
+             ("a rendered chat", request("POST", "/apply-template", {"messages": [{"role": "user", "content": "hello the " * 400000}]}))]
+    ok, n = request("POST", TEXT, PLAIN), 0
+    try:
+        r = Run(s, out)
+        for what, raw in plans:
+            for some in (False, True):
+                with socket.socket() as c:
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                    c.connect(("127.0.0.1", s.port))
+                    c.sendall(raw)
+                    worst, end, read = 0, time.time() + 6, time.time()
+                    while time.time() < end:
+                        if some and time.time() > read + 1.5:
+                            c.recv(30000)
+                            read = time.time()
+                        t = time.time()
+                        try:
+                            s.send(ok)
+                        except OSError:
+                            pass
+                        worst = max(worst, time.time() - t)
+                        time.sleep(0.02)
+                name = f"{what} that its client reads {'slowly' if some else 'not at all'}"
+                print(f"  {name}: the slowest other request took {worst:.2f} s", flush=True)
+                if worst > 1.5:
+                    r.finding(name, f"another request meanwhile took {worst:.1f} s", raw)
+                r.check(name, raw)
+                n += 1
+        r.same("unread")
+    finally:
+        s.stop()
+    return n, r.found
+
+
 def encoders(o, tmp):
     """The same for the servers of an embedding model and of a reranker: (cases, findings)."""
     n = found = 0
@@ -658,6 +714,10 @@ def main():
             n, found = encoders(o, tmp)
             print(f"{n} cases, {found} findings")
             sys.exit(1 if found else 0)
+        if o.only == "unread":
+            n, found = unread(o, tmp)
+            print(f"{n} cases, {found} findings")
+            sys.exit(1 if found else 0)
         s = Server(os.path.abspath(o.bin), model, os.path.join(o.out, "server.log"))
         s.start()
         try:
@@ -675,6 +735,8 @@ def main():
                         if o.case in name:
                             r.one(name, request("POST", path, body))
                             n += 1
+                    r.paths()
+                    n += 1
                 elif part == "random":
                     for i in range(o.first, o.first + o.runs):
                         path, raw = damaged(o.seed, i, bases())
@@ -691,8 +753,9 @@ def main():
             s.stop()
         found = r.found
         if not o.only and not o.model:
-            k, more = encoders(o, tmp)
-            n, found = n + k, found + more
+            for part in (unread, encoders):
+                k, more = part(o, tmp)
+                n, found = n + k, found + more
     print(f"{n} cases, {found} findings")
     sys.exit(1 if found else 0)
 
