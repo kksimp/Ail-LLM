@@ -10,24 +10,18 @@ CHAT_MAX := 4096
 ## A request over `/v1/chat/completions` as the engine's members (`read_job`):
 ## `max_completion_tokens` is `max_tokens`, `enable_thinking` in
 ## `chat_template_kwargs` is the template's own, and `tool_choice` "none"
-## takes the tools out. An error for what this server can't do.
+## takes the tools out (serve_shape.ail has the rest of it). An error for what this server can't do.
 fn chat_request(j Json) Json ! Fail
     if j.arr("messages") == none
         return Fail(msg: "expected \"messages\"")
-    if (j.int("n") else 1) != 1
+    if (llm.member_int(j, "n") else 1) != 1
         return Fail(msg: "n: only 1 answer a request")
     mut req := j
-    if j.int("max_tokens") == none
-        req.set("max_tokens", num(j.int("max_completion_tokens") else CHAT_MAX))
-    if c := j.get("tool_choice")
-        match c
-            Str(s) =>
-                if s == "none"
-                    req.set("tools", Json.Arr([]))
-                elif s != "auto"
-                    return Fail(msg: "tool_choice: only \"auto\" and \"none\"")
-            Null => _ := 0
-            _ => return Fail(msg: "tool_choice: only \"auto\" and \"none\"")
+    if llm.member_int(j, "max_tokens") == none
+        req.set("max_tokens", num(llm.member_int(j, "max_completion_tokens") else CHAT_MAX))
+    _ := asked_tools(j)?
+    if (j.str("tool_choice") else "") == "none"
+        req.set("tools", Json.Arr([]))
     req
 
 ## A chat request being answered: how its answer is read, whole (`form`,
@@ -39,6 +33,10 @@ struct Chat
     prompt str
     prefill str
     tools List[llm.JV]
+    ## Of `probs_wanted`, and the probabilities no event has shown yet.
+    probs int
+    held List[llm.TokenProbs]
+    tok llm.Tokenizer
     seq int
     model str
     created int
@@ -55,8 +53,11 @@ fn new_chat(mut e llm.Engine, mut forms List[llm.AnswerForm], j Json) Chat ! Fai
         prompt: prompt,
         prefill: j.str("prefill") else "",
         tools: tools,
+        probs: probs_wanted(j)?,
+        held: [],
+        tok: e.tok,
         seq: now,
-        model: e.dir.split("/").last() else e.dir,
+        model: model_name(e.dir),
         created: now / 1000,
     )
 
@@ -122,6 +123,7 @@ fn chat_obj(e llm.Engine, chat Chat, c llm.Completion) Json
     mut choice := Json.Obj([])
     choice.set("index", num(0))
     choice.set("message", message_json(a, chat.seq))
+    choice.set("logprobs", probs_json(chat.tok, c.gen.probs, chat.probs))
     choice.set("finish_reason", why_json(a, c))
     mut r := chat.obj("chat.completion", choice)
     r.set("usage", usage_json(e, c))
@@ -131,11 +133,17 @@ fn Chat.chunk(self, delta Json, why Json) Json
     mut choice := Json.Obj([])
     choice.set("index", num(0))
     choice.set("delta", delta)
+    choice.set("logprobs", probs_json(
+        self.tok,
+        self.held,
+        if self.held.is_empty() then -1 else self.probs,
+    ))
     choice.set("finish_reason", why)
     self.obj("chat.completion.chunk", choice)
 
-## The event of new thoughts and new content, "" for none.
-fn Chat.said(self, got (str, str)) str
+## The event of new thoughts and new content with the probabilities of the
+## tokens since the last one, "" for none.
+fn Chat.said(mut self, got (str, str)) str
     if got.0 == "" and got.1 == ""
         return ""
     mut d := Json.Obj([])
@@ -143,24 +151,27 @@ fn Chat.said(self, got (str, str)) str
         d.set("reasoning_content", Json.Str(got.0))
     if got.1 != ""
         d.set("content", Json.Str(got.1))
-    data_line(self.chunk(d, Json.Null))
+    ev := data_line(self.chunk(d, Json.Null))
+    self.held = []
+    ev
 
 ## The first events of an answer sent as it comes.
 fn Chat.open(mut self) str
     mut d := Json.Obj([])
     d.set("role", Json.Str("assistant"))
     first := data_line(self.chunk(d, Json.Null))
-    "{first}{self.piece(self.prefill)}"
+    "{first}{self.piece(self.prefill, [])}"
 
 ## The events of the next `piece` of the text: only what no marker of a
-## thought or a call can still take back.
-fn Chat.piece(mut self, piece str) str
+## thought or a call can still take back. `ps`: its tokens' probabilities.
+fn Chat.piece(mut self, piece str, ps List[llm.TokenProbs]) str
+    self.held.extend(ps)
     self.said(self.stream.feed(piece))
 
 ## The last events: what the text still had (`tail` was not sent), the calls,
-## why it ended and the usage.
-fn Chat.close(mut self, e llm.Engine, c llm.Completion, tail str) str
-    mut out := self.piece(tail)
+## why it ended and the usage. `told`: the tokens `piece` had.
+fn Chat.close(mut self, e llm.Engine, c llm.Completion, tail str, told int) str
+    mut out := self.piece(tail, c.gen.probs[told..])
     a := self.answer(c)
     out = "{out}{self.said(self.stream.rest(a))}"
     if a.calls.len() > 0
@@ -172,6 +183,7 @@ fn Chat.close(mut self, e llm.Engine, c llm.Completion, tail str) str
         mut d := Json.Obj([])
         d.set("tool_calls", Json.Arr(calls))
         out = "{out}{data_line(self.chunk(d, Json.Null))}"
+        self.held = []
     mut last := self.chunk(Json.Obj([]), why_json(a, c))
     last.set("usage", usage_json(e, c))
     "{out}{data_line(last)}data: [DONE]\n\n"
@@ -179,14 +191,14 @@ fn Chat.close(mut self, e llm.Engine, c llm.Completion, tail str) str
 @test fn chat_requests_read_openais_members()
     j := parse_json("\{\"messages\": [], \"max_completion_tokens\": 5, \"tools\": [1], \"tool_choice\": \"none\"}")?
     r := chat_request(j)?
-    assert_eq(r.int("max_tokens"), 5)
+    assert_eq(llm.member_int(r, "max_tokens"), 5)
     assert_eq((r.arr("tools") else []).len(), 0)
     assert_eq(chat_request(parse_json("\{\"messages\": []}")?)?.int("max_tokens"), CHAT_MAX)
-    bad := parse_json("\{\"messages\": [], \"tool_choice\": \"required\"}")?
+    bad := parse_json("\{\"messages\": [], \"tool_choice\": \"always\"}")?
     r2 := chat_request(bad) else err
         assert(err.msg.contains("tool_choice"))
         return
-    assert(r2.int("max_tokens") == none)
+    assert(llm.member_int(r2, "max_tokens") == none)
 
 @test fn an_answers_message_has_calls_and_ids()
     call := |id str| llm.ToolCall(name: "f", args: "\{\"a\": 1}", id: id)

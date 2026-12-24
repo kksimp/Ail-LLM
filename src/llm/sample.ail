@@ -20,6 +20,12 @@ pub struct SampleOpts
     ## token, however often); 0 for none.
     pub presence float = 0.0
     pub presence_n int = 20
+    ## llama.cpp's frequency penalty: `freq` for each time a token is among
+    ## those `presence_n`; 0 for none.
+    pub freq float = 0.0
+    ## Added to the logits of these tokens, before anything else (OpenAI's
+    ## `logit_bias`); -infinity bans one.
+    pub bias List[(int, float)] = []
     ## mlx-lm's order of the chain (`make_sampler`): top-p on the
     ## probabilities at temperature 1, then min-p, then top-k, then a draw at
     ## the temperature; false for Hugging Face's.
@@ -37,7 +43,7 @@ pub fn gen_defaults(dir str) SampleOpts
     text := fs.read_text("{dir}/generation_config.json") else return o
     g := parse_json(text) else return o
     o.temp = g.num("temperature") else o.temp
-    o.top_k = (g.num("top_k") else o.top_k.to_float()).to_int()
+    o.top_k = member_int(g, "top_k") else o.top_k
     o.top_p = g.num("top_p") else o.top_p
     o.min_p = g.num("min_p") else o.min_p
     o.repeat_penalty = g.num("repetition_penalty") else o.repeat_penalty
@@ -48,10 +54,10 @@ pub fn gen_eos(dir str) List[int]
     text := fs.read_text("{dir}/generation_config.json") else return []
     g := parse_json(text) else return []
     mut out := List[int]()
-    if one := g.int("eos_token_id")
+    if one := member_int(g, "eos_token_id")
         out.push(one)
     for e in g.arr("eos_token_id") else []
-        if v := e.as_int()
+        if v := json_int(e)
             out.push(v)
     out
 
@@ -210,6 +216,8 @@ fn pick_uncut(ls List[float], o SampleOpts, u float) int
     vals := ls.sorted()
     n := vals.len()
     mx := vals[n - 1]
+    if not mx.is_finite() or not vals[0].is_finite() and vals[0] != -float.INF
+        return argmax(ls)
     es := [((vals[n - 1 - i] - mx) / o.temp).exp() for i in 0..n]
     sum := es.sum()
     ps := [e / sum for e in es]
@@ -224,6 +232,8 @@ fn pick_uncut(ls List[float], o SampleOpts, u float) int
 ## then the `top_k` largest, then a draw from what is left at `temp`.
 fn pick_mlx(ls List[float], o SampleOpts, u float) int
     cs := top_k(ls, o.top_k)
+    if cs.is_empty() or not cs[0].logit.is_finite()
+        return argmax(ls)
     mx := cs[0].logit
     mut z := 0.0
     for l in ls
@@ -254,37 +264,97 @@ pub fn new_sampler_after(o SampleOpts, prompt List[int]) Sampler
 
 ## The prompt's last tokens, for the presence penalty (`SampleOpts.presence`).
 pub fn Sampler.seed(mut self, prompt List[int])
-    if self.opts.presence == 0.0
+    if not self.opts.counts()
         return
     n := self.opts.presence_n.max(0)
     self.recent = if prompt.len() > n then prompt[prompt.len() - n..] else prompt
 
-## Whether `o` picks the largest logit as it is (greedy, no penalty): then
-## a pick needs no other logit (`head_pick`).
+## Whether a penalty counts the last tokens (`Sampler.recent`).
+fn SampleOpts.counts(self) bool
+    self.presence != 0.0 or self.freq != 0.0
+
+## Whether `o` picks the largest logit as it is (greedy, no penalty, no
+## bias): then a pick needs no other logit (`head_pick`).
 pub fn picks_only(o SampleOpts) bool
-    o.temp <= 0.0 and o.repeat_penalty == 1.0 and o.presence == 0.0
+    o.temp <= 0.0 and o.repeat_penalty == 1.0 and not o.counts() and o.bias.is_empty()
+
+## A token and the logarithm of its probability.
+pub struct TokenProb
+    pub id int
+    pub logprob float
+
+## What the model gave a token of the output: its own probability, and the
+## `n` likeliest tokens at that place (`GenOpts.probs`), by the logits as they
+## are, before any penalty, bias or temperature.
+pub struct TokenProbs
+    pub own TokenProb
+    pub top List[TokenProb]
+
+pub fn token_probs(logits List[float], id int, n int) TokenProbs
+    mx := logits.max() else 0.0
+    mut z := 0.0
+    for l in logits
+        z += (l - mx).exp()
+    lz := z.ln() + mx
+    top := if n > 0 then top_k(logits, n) else []
+    TokenProbs(own: TokenProb(id: id, logprob: logits[id] - lz), top: [
+        TokenProb(id: c.id, logprob: c.logit - lz)
+        for c in top[..n.max(0).min(top.len())]
+    ])
 
 ## The next token from `logits`, given the tokens `seen` so far.
 pub fn Sampler.pick(mut self, logits List[float], seen Set[int]) int
+    self.pick_of(logits, seen, |_| true)
+
+## `pick` among the tokens that `ok` allows, -1 when it allows none. A pick it
+## allows stands as it is; else the draw is made again without the others.
+pub fn Sampler.pick_of(mut self, logits List[float], seen Set[int], ok fn(int) bool) int
     o := self.opts
-    if o.presence == 0.0
-        return self.pick_in(logits, seen)
+    if o.bias.is_empty() and not o.counts()
+        return self.pick_in(logits, seen, ok)
     mut ls := logits
+    for b in o.bias
+        if b.0 >= 0 and b.0 < ls.len()
+            ls[b.0] = ls[b.0] + b.1
+    if not o.counts()
+        return self.pick_in(ls, seen, ok)
     mut done := Set[int]()
     for id in self.recent
-        if not done.contains(id) and id >= 0 and id < ls.len()
-            done.add(id)
-            ls[id] = ls[id] - o.presence
-    t := self.pick_in(ls, seen)
+        if id >= 0 and id < ls.len()
+            ls[id] = ls[id] - o.freq
+            if not done.contains(id)
+                done.add(id)
+                ls[id] = ls[id] - o.presence
+    t := self.pick_in(ls, seen, ok)
     self.recent.push(t)
     if self.recent.len() > o.presence_n
         self.recent = self.recent[self.recent.len() - o.presence_n..]
     t
 
-fn Sampler.pick_in(mut self, logits List[float], seen Set[int]) int
+fn Sampler.pick_in(mut self, logits List[float], seen Set[int], ok fn(int) bool) int
     o := self.opts
     mut ls := logits
     repeat_penalty(mut ls, seen, o.repeat_penalty)
+    t := self.draw(ls)
+    if ok(t)
+        return t
+    if o.temp <= 0.0
+        # Only the tokens likelier than the best so far are looked at.
+        mut best := -1
+        for id, l in ls.enumerate()
+            if (best < 0 or l > ls[best]) and ok(id)
+                best = id
+        return best
+    mut left := false
+    for id in 0..ls.len()
+        if ok(id)
+            left = true
+        else
+            ls[id] = -1.0 / 0.0
+    if left then self.draw(ls) else -1
+
+fn Sampler.draw(mut self, ls List[float]) int
+    o := self.opts
     if o.temp > 0.0 and o.mlx
         return pick_mlx(ls, o, self.rng.float())
     if o.temp <= 0.0
@@ -292,6 +362,9 @@ fn Sampler.pick_in(mut self, logits List[float], seen Set[int]) int
     if o.top_k <= 0 or o.top_k >= ls.len()
         return pick_uncut(ls, o, self.rng.float())
     cs := top_k(ls, o.top_k)
+    # A score that is no number, or an endless one (a bias of 1e999).
+    if cs.is_empty() or not cs[0].logit.is_finite()
+        return argmax(ls)
     ps := softmax(cs, o.temp)
     n1 := top_p_len(ps, o.top_p)
     n := min_p_len(ps[..n1], o.min_p)
@@ -400,3 +473,23 @@ fn Sampler.pick_in(mut self, logits List[float], seen Set[int]) int
     mut t := new_sampler(m)
     for _i in 0..20
         assert_eq(t.pick([5.0, 1.0, 0.5], Set[int]()), 0)
+
+@test fn bias_and_frequency_penalty()
+    mut o := greedy_opts()
+    o.bias = [(2, 5.0), (0, -1.0 / 0.0)]
+    assert(not picks_only(o), "a bias needs every logit")
+    mut b := new_sampler(o)
+    assert_eq(b.pick([3.0, 2.0, 1.0], Set[int]()), 2)
+    # Token 0 came twice, token 1 once: 2 * 0.75 is taken from the first.
+    mut f := greedy_opts()
+    f.freq = 0.75
+    mut s := new_sampler(f)
+    s.seed([0, 1, 0])
+    assert_eq(s.pick([3.0, 2.5, -1.0], Set[int]()), 1)
+
+@test fn probabilities_of_a_token()
+    p := token_probs([1.0, 3.0, 2.0, 3.0], 2, 2)
+    z := (1.0).exp() + 2.0 * (3.0).exp() + (2.0).exp()
+    assert_near(p.own.logprob, 2.0 - z.ln(), 0.000000001)
+    assert_eq([t.id for t in p.top], [1, 3])
+    assert_eq(token_probs([1.0, 3.0], 0, 0).top.len(), 0)
