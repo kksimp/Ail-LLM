@@ -165,8 +165,8 @@ settings of the other engine.
 
 | task | ail-llm | other engine |
 |---|---|---|
-| song of 30 s, draft (`ace-synth`, turbo model, 8 steps) | **13.0 to 13.5** | acestep.cpp 37.2 |
-| song of 180 s, draft | **63.2** | acestep.cpp 168.0 |
+| song of 30 s, draft (`ace-synth`, turbo model, 8 steps) | **15.0 to 15.6** (2 runs) | acestep.cpp 48.2 to 48.8 (2 runs) |
+| song of 180 s, draft | **44.9 to 47.6** (2 runs) | acestep.cpp 170.9 to 171.2 (2 runs) |
 | song of 30 s, final (SFT model, 50 steps) | **55.3 to 56.0** | acestep.cpp 83.7 to 85.8 |
 | song of 180 s, final | **331.1** (one run) | acestep.cpp 461.7 (one run) |
 | plan a 180 s song, 0.6B planner, loading left out (`ace-lm`) | **14.1 to 14.4** | acestep.cpp 17.8 |
@@ -184,6 +184,8 @@ Peak memory of the same runs:
 
 | task | ail-llm | other engine |
 |---|---|---|
+| draft song of 30 s (memory footprint) | **0.83 to 0.85 GB** | acestep.cpp 1.72 GB |
+| draft song of 180 s (memory footprint) | **1.0 GB** | acestep.cpp 1.75 GB |
 | final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
 | final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
 | song plan, 0.6B planner (memory footprint) | **0.85 GB** | acestep.cpp 1.8 GB |
@@ -194,7 +196,7 @@ Peak memory of the same runs:
 | voice converter's vocoder | **0.82 to 0.89 GB** | PyTorch 2.8 GB |
 
 mlx-whisper loaded its Python from an external drive in the song's runs, so the row without loading is the fairer one; its times are from 2026-12-22, ours from 2026-12-23. Our stem times are from 2026-12-23 too, demucs-mlx's from an earlier session. demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
-closer. A draft song's peak is 1.7 GB. The planner's rows are from 2026-12-23, three rounds in turn; the two programs draw
+closer. The draft songs are from 2026-12-24, both programs in turn; most of that lead is the audio decoder (11.0 against 126.8 s for 180 s), the music model alone is 6 to 10% faster. The planner's rows are from 2026-12-23, three rounds in turn; the two programs draw
 different plans of nearly the same length (898 codes each for 180 s, 151 and 149 for 30 s). In a final song most of the lead is in loading and in turning the result into
 sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same
 words and word times from the aligner (in the song one word of 265 ends 0.4 s later), and the transcripts
@@ -237,6 +239,9 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
 - **The 4B song planner.** 85.1 to 85.8 s for the plan of a 3 min Final song against 79.4 to 80.6 s in acestep.cpp
   (2026-12-20). Its prompts are faster since; the whole plan is not timed again yet.
+- **A song's text side.** Encoding a draft song's text takes 1.7 to 3.1 s, 0.21 s in acestep.cpp, and the detokenizer 3.1 to 3.3 s
+  for 180 s, against 1.7 to 1.8. Ours run on the CPU, because on the GPU they pushed 0.4 to 1.1 GB of other programs'
+  memory to swap on this 8 GB Mac.
 - **Word alignment without the GPU.** The table sets our GPU against PyTorch on the CPU, where the music app's Python engine runs it. On
   the M2's CPU alone ours takes about twice as long as PyTorch: 9.2 to 10.6 s for 180 s of speech against 4.9 to 5.2 s, and
   6.6 to 7.2 s for 139 s of singing against 4.1 s.
