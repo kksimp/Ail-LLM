@@ -3300,10 +3300,10 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
 upsampling ones included, is one job of a windowed product. On Metal that is `av_pk`
-([pconv_gpu.ail](../src/media/pconv_gpu.ail)) over weights packed once at load, and each of the six stages runs in
-windows of its rows whose layers take about 1.5 MB each, so that they stay in the GPU's cache from one job to the next
-(`SV_GPU_SLICE` sets the bytes, 0 for whole layers; the samples are the same). `SV_GPU_MM` changes the product: `packed` and
-a tile in 8 x 8 fragments (`packed 3x6`; 4 rows by 4 of channels otherwise) or `half` for weights rounded to half precision
+([pconv_gpu.ail](../src/media/pconv_gpu.ail)) over weights packed once at load. `SV_GPU_SLICE=6000000` runs each of
+the six stages in windows of its rows whose layers take about that many bytes: the same samples, 1-20% slower on an M2, with a
+sixth less memory. `SV_GPU_MM` changes the product: `packed` and
+a tile in 8 x 8 fragments (`packed 4x4`; 3 of rows by 6 of channels otherwise) or `half` for weights rounded to half precision
 (59 dB from PyTorch instead of 95; half their memory), `mm` for the music VAE encoder's kernel
 ([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, `96` for that with
 96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
@@ -3574,7 +3574,7 @@ decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load incl
 
 On Metal the decoder's product is `av_pk` (`src/media/pconv_gpu.ail`): 8 x 8 SIMD-group fragments, 32 keys by 32 heads a
 SIMD group, over weights packed once at load, with no threadgroup memory. A conv writes the snake of its sums, so each is
-computed once (`src/media/acevae_gpu_pk.ail`). And a block runs in windows of its rows whose layers take about 4 MB each
+computed once (`src/media/acevae_gpu_pk.ail`). And a block runs in windows of its rows whose layers take about 8 MB each
 (`AIL_VAE_GPU_SLICE` sets the bytes, 0 for whole layers) and stay in the GPU's cache; only a block's output is ever whole. A
 window makes 39 rows a side more than it keeps, the reach of the block's convs, so the audio is the same to the bit.
 `tools/media/pconv_gpu_sim.sh` checks the kernels as C++ against double precision on any host.
