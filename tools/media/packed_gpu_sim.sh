@@ -11,5 +11,8 @@ flags=(-O2)
 # the kernels' text out of the AIL string, the Metal-only lines and address spaces out
 sed -n '/^PK_MSL := """/,/^"""/p' src/media/packed_gpu.ail | sed -e '1d' -e '$d' -e 's/\\{/{/g' -e '/#include/d' \
     -e '/using namespace metal;/d' -e 's/_Pragma("clang loop unroll(full)")//' -e 's/<thread /</g' > "$out/kernels.h"
-g++ "${flags[@]}" -std=c++20 -Wno-attributes -fno-strict-aliasing -I"$out" -Itools/media -o "$out/sim" tools/media/packed_gpu_sim.cpp
-"$out/sim"
+for how in "" "-DPK_WIN -DPK_NI=4 -DPK_NJ=4" "-DPK_WIN -DPK_NI=4 -DPK_NJ=6" "-DPK_WIN -DPK_NI=2 -DPK_NJ=6"; do
+    # shellcheck disable=SC2086
+    g++ "${flags[@]}" $how -std=c++20 -Wno-attributes -fno-strict-aliasing -I"$out" -Itools/media -o "$out/sim" tools/media/packed_gpu_sim.cpp
+    "$out/sim"
+done

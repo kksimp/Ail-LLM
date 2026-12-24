@@ -3509,7 +3509,8 @@ On the CPU every number between two steps is a single, and every product is one 
 (type.bytes.103) that reads its input where it lies. The convolutions are the same product: a
 window's taps are one row of it, so no window is copied out. The weights are packed once at load
 into panels of 16 rows, a few at a time, and their file pages given back (`fs.drop`), so they are
-in memory once. A task takes 48 rows by 256 outputs. The first convolution's group norm is over
+in memory once; a layer's queries, keys and values are one product. A task takes up to 48 rows by
+256 outputs, and the steps write into a few lists in turn, so none is cleared for each step. The first convolution's group norm is over
 time, so its blocks of 256 frames are made again for each pass of the norm instead of keeping the
 whole output, and the last pass takes a block straight through the second convolution. Attention
 is one fused pass a head (`attend_full_f32`). GELU uses a rational erf in vector lanes (Eigen's
@@ -3524,17 +3525,19 @@ within the reference's 0.001 rounding.
 
 `--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
 through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
-the alignment stay on the CPU. Where no GPU can be opened, a line on standard error says so and the CPU does it all. The first convolution's output is made in parts and never held whole, since
-its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
-the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
-half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
+the alignment stay on the CPU. Where no GPU can be opened, a line on standard error says so and the CPU does it all. The first convolution's output is never held whole, since its
+norm is over the window: one kernel makes and sums it, and one norms it. On Metal the products and the convolutions
+but the first run on the packed kernels of [src/media/packed_gpu.ail](../src/media/packed_gpu.ail)
+(`AIL_W2V_GPU=nopack`: on those of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), as the
+attention does), with the weights in half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
 device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
 file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
 standard error, and so do all after it: the GPU is not asked again, and the CPU's model is loaded once.
 `AIL_W2V_GPU=fail3` fails the third window to test that. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
 window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
 
-M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
+M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off and the products were packed: the
+alignment now takes 1.38 and 1.08 s, medians of 5):
 
 | clip | `--gpu`: align, whole run, peak memory | PyTorch |
 |---|---|---|
