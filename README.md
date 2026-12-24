@@ -63,6 +63,7 @@ Music, speech and voice models on the same M2, on the GPU (seconds, lower is bet
 | align words, 180 s of speech | **2.2 to 2.3** | PyTorch (CPU) 4.9 to 5.2 |
 | convert a voice, 10 s clip | **19.0 to 19.3** | PyTorch 71 to 75 |
 | remove echo, 20 s of voice | **9.8 to 9.9** | onnxruntime (CPU) 32.8 to 33.7 |
+| upscale a picture, 1024 to 4096 px | **15.9 to 17.0** | Real-ESRGAN (ncnn) 29.7 to 30.6 |
 | lyric assistant (Qwen3.5 4B), load and read 198 tokens | **3.2** | mlx-lm 3.5 |
 
 More rows and memory:
