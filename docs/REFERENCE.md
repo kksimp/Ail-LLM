@@ -388,6 +388,7 @@ other engine ran in the same session.
 | the same | 10.47 s | a69483f4, one run | as above | as above |
 | the same | 10.20, 10.22, 10.43, 10.19, 9.99 s | f7e737e9 | demucs-mlx 1.6.1: 10.90, 11.43, 10.97 s | same session, alternating |
 | the same, activations placed by lifetime (PR 597) | 10.07 s, median of 3; before 10.25 | 5daddae against 6b32ab9d | footprint 1.53 GB, before 1.93 | 2026-12-23, quiet Mac, alternating |
+| the same, packed kernels (PR 787, `tr2 nb2`, now the default) | 6.73, 6.90, 7.12 s; footprint 1.49 GB | d4f6ab10 | its kernels before (`loose`): 9.94, 10.27, 10.21 s; 1.52 GB; stems at most 1 step apart | 2026-12-23, quiet Mac, same binary, alternating |
 | words of a 10.4 s clip | 3.89, 2.78 s | 3dfe958a | mlx-whisper 0.4.3: 8.24, 8.31 s | same session |
 | words of a 90 s song | 26.5, 26.8 s | a7d24c74 | mlx-whisper 29.2, 26.5 s | same session |
 | the same, no fallback | 13.9 s | a7d24c74, one run | mlx-whisper 18.2 s | same session |

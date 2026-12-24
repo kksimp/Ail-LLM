@@ -160,7 +160,7 @@ settings of the other engine.
 | song of 180 s, final | **331.1** (one run) | acestep.cpp 461.7 (one run) |
 | plan a 180 s song, 0.6B planner, loading left out (`ace-lm`) | **14.1 to 14.4** | acestep.cpp 17.8 |
 | plan a 30 s song, the same | **4.2 to 4.3** | acestep.cpp 7.3 to 7.4 |
-| split 180 s into stems (`demucs`) | **10.0 to 10.4** (5 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
+| split 180 s into stems (`demucs`) | **6.7 to 7.1** (3 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
 | transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song, with fallback, no previous text | **10.2 to 11.3** (3 runs) | mlx-whisper 28.1 to 28.6 (3 runs) |
 | the same, loading left out | **9.9 to 11.0** | mlx-whisper 23.5 to 24.1 |
@@ -182,7 +182,7 @@ Peak memory of the same runs:
 | voice conversion (memory footprint) | **1.3 GB** | PyTorch 6.1 GB |
 | voice converter's vocoder | **0.82 to 0.89 GB** | PyTorch 2.8 GB |
 
-mlx-whisper loaded its Python from an external drive in the song's runs, so the row without loading is the fairer one; its times are from 2026-12-22, ours from 2026-12-23. demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
+mlx-whisper loaded its Python from an external drive in the song's runs, so the row without loading is the fairer one; its times are from 2026-12-22, ours from 2026-12-23. Our stem times are from 2026-12-23 too, demucs-mlx's from an earlier session. demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
 closer. A draft song's peak is 1.7 GB. The planner's rows are from 2026-12-23, three rounds in turn; the two programs draw
 different plans of nearly the same length (898 codes each for 180 s, 151 and 149 for 30 s). In a final song most of the lead is in loading and in turning the result into
 sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same

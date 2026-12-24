@@ -3025,7 +3025,15 @@ The inputs and outputs are there twice: while the device runs a segment, the CPU
 next one's input, puts it in line and turns the one before's output into samples (one
 complex FFT for both channels, the spectrograms turned frame by frame on the device).
 
-On Metal every product with weights is `dmg_mm` (`src/media/demucs_gpu_simd.ail`): 8 x 8
+On Metal most products run over packed weights (`src/media/demucs_gpu_pack.ail`): each threadgroup is one
+SIMD group that makes 32 positions by 32 rows, its inputs and weights straight from the device, with no
+threadgroup memory. The weights are packed once at load. A product ends in what follows it where that needs
+no pass of its own: GELU, a gated unit, the scaled sum onto the residual. Keys and values are written in the
+fragments the attention reads, so it has no threadgroup memory either. A residual branch's widening
+product, 8 times as many numbers as it is made from and twice its layer's, is made twice and never stored: once for the mean and
+deviation of each line, once for the norm, gate and scaled sum onto the layer.
+
+The other products (few filters, or channels that are no multiple of 8) are `dmg_mm` (`src/media/demucs_gpu_simd.ail`): 8 x 8
 SIMD-group fragments over a tile of 64 keys by 64, 32 or 16 heads, the shape of MLX's
 `BlockMMA`, with a 2-D key, so the strided, dilated and 3x3 convolutions read their taps with
 zero padding straight from channels-last activations and the transposed convolutions are
@@ -3037,7 +3045,12 @@ norm and the adds are plain kernels, four numbers a thread where the channels al
 weights are the file's halves, activations f32; values that die inside a layer share buffers
 by role. A segment that fails on the device runs on the CPU.
 
-- `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
+- `AIL_DEMUCS_GPU` takes words, to compare. For the packed kernels: `loose` (none of them), `nocv` (not the
+  convolutions), `wide` (the residual branches' widest layer stored, as below), `fl` (not the attention), `kv16` (keys and values in half precision), `hid16` (the
+  feed-forward step's inner numbers in half precision), `winN` (that step `N` tokens at a time), `trN` and `nbN` (the
+  attention's rows of 8 a SIMD group, 1 to 4, and its fragments of 8 positions a block, 2 or 4; 2 of each unless given), `panN` (the
+  products' strips of 32 rows a pass over all positions, 4 unless given, 0 all).
+  For the others: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `pf` (a step's loads ahead of the
   step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
   (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
@@ -3046,7 +3059,7 @@ by role. A segment that fails on the device runs on the CPU.
   658 MB, the same output bytes (on an M2 the peak memory footprint falls from 1.93 to 1.53 GB).
 - `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
   stems' writing, `DM_PROF=kernels` also the device time of one segment by kernel, each job run alone.
-- `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
+- `tools/media/demucs_gpu_sim.sh` and `tools/media/demucs_pack_sim.sh` run the Metal kernels as C++ against a
   double-precision reference on any host, for every shape of product the network has.
 
 Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`: the plain
@@ -3908,6 +3921,7 @@ src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products,
 src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
 src/media/demucs_gpu.ail `demucs --gpu`: the splitter's network on the GPU, one list of jobs a segment
 src/media/demucs_gpu_simd.ail its Metal kernels: products and attention over SIMD groups (`tools/media/demucs_gpu_sim.sh` checks them)
+src/media/demucs_gpu_pack.ail its Metal kernels over packed weights, and their attention (`tools/media/demucs_pack_sim.sh` checks them)
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
