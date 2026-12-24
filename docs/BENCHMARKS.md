@@ -167,8 +167,8 @@ settings of the other engine.
 |---|---|---|
 | song of 30 s, draft (`ace-synth`, turbo model, 8 steps) | **15.0 to 15.6** (2 runs) | acestep.cpp 48.2 to 48.8 (2 runs) |
 | song of 180 s, draft | **44.9 to 47.6** (2 runs) | acestep.cpp 170.9 to 171.2 (2 runs) |
-| song of 30 s, final (SFT model, 50 steps) | **55.3 to 56.0** | acestep.cpp 83.7 to 85.8 |
-| song of 180 s, final | **331.1** (one run) | acestep.cpp 461.7 (one run) |
+| song of 30 s, final (SFT model, 50 steps) | **69.5 to 70.0** (2 runs) | acestep.cpp 121.4 (the faster of 2 runs) |
+| song of 180 s, final | **301.2 to 301.6** (2 runs) | acestep.cpp 484.9 to 497.8 (2 runs) |
 | plan a 180 s song, 0.6B planner, loading left out (`ace-lm`) | **14.1 to 14.4** | acestep.cpp 17.8 |
 | plan a 30 s song, the same | **4.2 to 4.3** | acestep.cpp 7.3 to 7.4 |
 | split 180 s into stems (`demucs`) | **6.7 to 7.1** (3 runs) | demucs-mlx 10.9 to 11.4 (3 runs) |
@@ -186,8 +186,8 @@ Peak memory of the same runs:
 |---|---|---|
 | draft song of 30 s (memory footprint) | **0.83 to 0.85 GB** | acestep.cpp 1.72 GB |
 | draft song of 180 s (memory footprint) | **1.0 GB** | acestep.cpp 1.75 GB |
-| final song of 180 s (memory footprint) | **1.65 GB** | acestep.cpp 1.73 GB |
-| final song of 30 s (resident memory) | **1.6 GB** | acestep.cpp 2.9 to 3.0 GB |
+| final song of 180 s (memory footprint) | **1.14 to 1.16 GB** | acestep.cpp 1.81 to 1.82 GB |
+| final song of 30 s (memory footprint) | **0.97 to 1.0 GB** | acestep.cpp 1.75 GB |
 | song plan, 0.6B planner (memory footprint) | **0.85 GB** | acestep.cpp 1.8 GB |
 | split into stems (memory footprint) | **1.5 GB** | demucs-mlx 5.3 GB |
 | transcribe the song (memory footprint) | **0.62 GB** | mlx-whisper 3.1 to 3.2 GB |
@@ -197,8 +197,9 @@ Peak memory of the same runs:
 
 mlx-whisper loaded its Python from an external drive in the song's runs, so the row without loading is the fairer one; its times are from 2026-12-22, ours from 2026-12-23. Our stem times are from 2026-12-23 too, demucs-mlx's from an earlier session. demucs-mlx pushed this 8 GB Mac into swap in every run, which may cost it time; with more memory the two may be
 closer. The draft songs are from 2026-12-24, both programs in turn; most of that lead is the audio decoder (11.0 against 126.8 s for 180 s), the music model alone is 6 to 10% faster. The planner's rows are from 2026-12-23, three rounds in turn; the two programs draw
-different plans of nearly the same length (898 codes each for 180 s, 151 and 149 for 30 s). In a final song most of the lead is in loading and in turning the result into
-sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same
+different plans of nearly the same length (898 codes each for 180 s, 151 and 149 for 30 s). The final songs are from 2026-12-24 too, both programs in turn. At 180 s the audio
+decoder takes 11.3 against 127 s and the music model 280 against 341 to 355 s. acestep.cpp's two runs of the 30 s song were
+16 s apart (121.4 and 137.6 s), so the table has the faster one. The outputs are the other engine's where they can be compared: the same
 words and word times from the aligner (in the song one word of 265 ends 0.4 s later), and the transcripts
 and stems of ail-llm's own CPU path (stems within one 16-bit step).
 
