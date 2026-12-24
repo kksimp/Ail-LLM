@@ -1,0 +1,242 @@
+# Checks of the kernels of `flux --gpu` against their definitions, on whatever device runs them (skipped where none does).
+use std.fs
+use std.gpu
+use std.proc
+
+## A small number made of `i`, exact in bfloat16.
+fn fgt_num(i int, step int) float
+    ((i * step % 61) - 30).to_float() / 32.0
+
+fn fgt_bf16(n int, step int, by float) bytes
+    mut l := List[u8]()
+    for i in 0..n
+        l.push_u16_le((flux_fbits(fgt_num(i, step) * by) >> 16) & 65535)
+    bytes.from_list(l)
+
+## `b` as a mapped file: what the matrices are given back to (`fs.drop`) once they are copied.
+fn fgt_mapped(b bytes, name str) bytes ! Fail
+    file := "{fs.temp_dir()}/ail-llm-{name}-{proc.pid()}.bin"
+    fs.write_bytes(file, b) else return Fail(msg: "cannot write {file}")
+    d := fs.map(file) else return Fail(msg: "cannot map {file}")
+    fs.remove(file) else return Fail(msg: "cannot remove {file}")
+    d
+
+fn fgt_near(got List[float], want List[float], tol float)
+    assert(got.len() >= want.len(), "enough numbers")
+    for i in 0..want.len()
+        assert((got[i] - want[i]).abs() <= tol, "number {i}: {got[i]}, not {want[i]}")
+
+## Row `r` of `l` by token `t` of `x`, without the bias.
+fn fgt_dot(l FluxLin, x List[float], t int, r int) float
+    mut s := 0.0
+    for c in 0..l.cols
+        q := (l.d[(r * l.cols + c) / 2].to_int() >> (4 * (c % 2))) & 15
+        g := r * (l.cols / 64) + c / 64
+        s += (l.ds.bf16_le(2 * g) * q.to_float() + l.db.bf16_le(2 * g)) * x[t * l.cols + c]
+    s
+
+## Output `o` at pixel (`y`, `x`) of the test's `ks` by `ks` convolution over `px`, doubled with `up`.
+fn fgt_conv(px List[float], h int, w int, ic int, ks int, up int, y int, x int, o int) float
+    mut s := fgt_num(o, 11)
+    for i in 0..ks
+        for j in 0..ks
+            yy := y + i - ks / 2
+            xx := x + j - ks / 2
+            if yy < 0 or yy >= (h << up) or xx < 0 or xx >= (w << up)
+                continue
+            for c in 0..ic
+                s += fgt_num(
+                    (o * ks * ks + i * ks + j) * ic + c,
+                    7,
+                ) * 0.25 * px[((yy >> up) * w + (xx >> up)) * ic + c]
+    s
+
+## Rows of a 4-bit matrix by tokens, with a row and token offset, a bias, and the gated form.
+@needs(fs) @test fn a_4_bit_product_on_the_gpu()
+    k := flux_gk_open(64) else return
+    rows := 128
+    cols := 128
+    nt := 3
+    mut w := List[u8]()
+    for i in 0..rows * cols / 2
+        w.push((i * 37 % 251).to_u8())
+    wb := fgt_mapped(bytes.from_list(w), "fluxw")?
+    sc := fgt_mapped(fgt_bf16(rows * 2, 7, 0.125), "fluxs")?
+    bi := fgt_mapped(fgt_bf16(rows * 2, 11, 0.5), "fluxb")?
+    l := FluxLin(
+        d: wb,
+        ds: sc,
+        db: bi,
+        woff: 0,
+        wn: wb.len(),
+        soff: 0,
+        sn: sc.len(),
+        boff: 0,
+        bn: bi.len(),
+        rows: rows,
+        cols: cols,
+        bias: [fgt_num(r, 5).to_f32() for r in 0..rows],
+        q4: b"",
+        qe: [],
+        qb: b"",
+        qgp: 0,
+    )
+    x := [fgt_num(i, 13) for i in 0..(nt + 2) * cols]
+    dot := |t int, r int| fgt_dot(l, x, t, r)
+    m := k.mat(l)?
+    xb := k.vec([v.to_f32() for v in x])?
+    out := k.buf(nt * 100)?
+    k.run([[k.prod_rows(m, 64, 64, FluxAt(b: xb, off: 2 * cols), nt, FluxAt(b: out), 100, 36)]])?
+    got := out.read_f32(nt * 100)
+    for t in 0..nt
+        fgt_near(
+            got[t * 100 + 36..(t + 1) * 100],
+            [dot(t + 2, 64 + r) + fgt_num(64 + r, 5) for r in 0..64],
+            0.02,
+        )
+    # the gate and the factor are the rows' halves; the matrix's own bias is not for them
+    free := FluxGMat(
+        rows: rows,
+        cols: cols,
+        w: m.w,
+        sc: m.sc,
+        bi: m.bi,
+        bias: k.zero,
+        has_bias: false,
+    )
+    tmp := k.buf(nt * rows)?
+    k.run([k.prod_glu(free, 0, 64, FluxAt(b: xb), nt, FluxAt(b: out), 64, tmp)])?
+    want := [flux_silu(dot(t, r)) * dot(t, 64 + r) for t in 0..nt for r in 0..64]
+    fgt_near(out.read_f32(nt * 64), want, 0.2)
+    # the tensor cores' way: rows unpacked to halves, and tokens rounded to them (both exact here)
+    u := FluxWide(w: k.buf(rows * cols / 2)?)
+    xh := k.buf((nt + 2) * cols / 2)?
+    k.run([[k.open_rows(u, free, 64, 64, false), k.halves(FluxAt(b: xb, off: cols), cols, 0, cols, nt, xh, cols)]])?
+    rowsh := u.w.take(64 * cols * 2)
+    xsh := xh.take(nt * cols * 2)
+    fgt_near(
+        [[rowsh.f16_le(2 * (r * cols + c)) * x[c] for c in 0..cols].sum() for r in 0..64],
+        [dot(0, 64 + r) for r in 0..64],
+        0.02,
+    )
+    fgt_near([xsh.f16_le(2 * i) for i in 0..nt * cols], x[cols..(nt + 1) * cols], 0.0)
+    # with the device's own kernels, or the plain ones where it has none; and on Metal with the packed ones
+    mut ks := [k]
+    for h in [false, true]
+        if k.simd
+            mut p := k
+            p.packed = [flux_packed_open(k.dev, 1, h)?]
+            ks.push(p)
+    for g in ks
+        at := FluxAt(b: xh, off: cols)
+        g.run([g.wide(u, free, 64, 64, at, nt - 1, FluxAt(b: out), 100, 36)])?
+        g2 := out.read_f32((nt - 1) * 100)
+        for t in 0..nt - 1
+            fgt_near(g2[t * 100 + 36..(t + 1) * 100], [dot(t + 2, 64 + r) for r in 0..64], 0.02)
+        g.run([g.wide_glu(u, free, 0, 64, at, nt - 1, tmp, 72, 8)])?
+        gh := tmp.take((nt - 1) * 72 * 2)
+        fgt_near(
+            [gh.f16_le(2 * (t * 72 + 8 + r)) for t in 0..nt - 1 for r in 0..64],
+            [flux_silu(dot(t + 2, r)) * dot(t + 2, 64 + r) for t in 0..nt - 1 for r in 0..64],
+            0.2,
+        )
+
+## The decoder's convolutions: 3x3 with the map doubled first, added onto a map, and 1x1, from bfloat16 weights in a file's layout.
+@needs(fs) @test fn a_decoder_convolution_on_the_gpu()
+    k := flux_gk_open(64) else return
+    ic := 32
+    oc := 6
+    h := 5
+    w := 7
+    mut file := List[u8]()
+    mut t := Map[str, FluxTen]()
+    for e in [("a", 3), ("b", 1)]
+        n := oc * e.1 * e.1 * ic
+        t["{e.0}.weight"] = FluxTen(
+            dtype: "BF16",
+            shape: [oc, e.1, e.1, ic],
+            f: 0,
+            off: file.len(),
+            n: 2 * n,
+        )
+        file.push_bytes(fgt_bf16(n, 7, 0.25))
+        t["{e.0}.bias"] = FluxTen(dtype: "BF16", shape: [oc], f: 0, off: file.len(), n: 2 * oc)
+        file.push_bytes(fgt_bf16(oc, 11, 1.0))
+    d := FluxDir(files: [fgt_mapped(bytes.from_list(file), "fluxv")?], t: t)
+    g := FluxVGpu.open(k, d, 16)?
+    px := [fgt_num(i, 17) for i in 0..h * w * ic]
+    pf := k.vec([v.to_f32() for v in px])?
+    x := g.map(h, w, ic)?
+    k.run([[k.dk.half(pf, x.b, ic, 0, ic, h * w)]])?
+    conv := |ks int, up int, y int, xx int, o int| fgt_conv(px, h, w, ic, ks, up, y, xx, o)
+    big := g.conv("a", x, 1, "", none)?
+    got := fgt_map(big)
+    for y in 0..2 * h
+        for xx in 0..2 * w
+            at := (y * 2 * w + xx) * big.c
+            fgt_near(got[at..at + oc], [conv(3, 1, y, xx, o) for o in 0..oc], 0.05)
+    one := g.conv("b", x, 0, "", none)?
+    both := fgt_map(g.conv("a", x, 0, "", one)?)
+    for y in 0..h
+        for xx in 0..w
+            at := (y * w + xx) * one.c
+            fgt_near(
+                both[at..at + oc],
+                [conv(1, 0, y, xx, o) + conv(3, 0, y, xx, o) for o in 0..oc],
+                0.05,
+            )
+
+fn fgt_map(m FluxVMap) List[float]
+    b := m.b.take(2 * m.h * m.w * m.c)
+    [b.f16_le(2 * i) for i in 0..m.h * m.w * m.c]
+
+## The files are read ahead in the order they are used; without files there is nothing to read.
+@needs(fs) @test fn nothing_to_read_ahead_without_files()
+    assert(flux_ahead_spans("/nonexistent").is_empty(), "no spans")
+
+## The attention with every query over every key, as the transformer asks, and a causal prompt with four query heads a key head.
+@needs(fs) @test fn the_attention_on_the_gpu()
+    k := flux_gk_open(150) else return
+    for c in [(2, 1, 37, 149, 150), (1, 4, 21, 0, 21)]
+        nh := c.0 * c.1
+        q := [((i * 37 + i / 11) % 201 - 100).to_float() / 50.0 for i in 0..c.2 * nh * FLUX_HD]
+        # sixteenths, exact as halves; rows past the last key are zeros (std.gpu's kernels read eight at a time)
+        rows := (c.4 + 7) / 8 * 8
+        w := c.0 * FLUX_HD
+        key := [
+            if i < c.4 * w then ((i * 29 + i / 7) % 65 - 32).to_float() / 16.0 else 0.0
+            for i in 0..rows * w
+        ]
+        val := [
+            if i < c.4 * w then ((i * 31 + i / 5) % 33 - 16).to_float() / 16.0 else 0.0
+            for i in 0..rows * w
+        ]
+        qb := k.vec([x.to_f32() for x in q])?
+        kf := k.vec([x.to_f32() for x in key])?
+        vf := k.vec([x.to_f32() for x in val])?
+        kh := k.buf(rows * w)?
+        vh := k.buf(rows * w)?
+        out := k.buf(c.2 * nh * FLUX_HD)?
+        k.run([[
+            k.dk.half(kf, kh, w, 0, w, rows),
+            k.dk.half(vf, vh, w, 0, w, rows),
+            k.attend(qb, kh, vh, out, c.0, c.1, 0, c.2, c.3, c.4),
+        ]])?
+        got := out.read_f32(c.2 * nh * FLUX_HD)
+        for t in 0..c.2
+            for h in 0..nh
+                at := (t * nh + h) * FLUX_HD
+                kat := h / c.1 * FLUX_HD
+                seen := (c.3 + t + 1).min(c.4)
+                sc := [
+                    [q[at + i] * key[p * w + kat + i] for i in 0..FLUX_HD].sum() / FLUX_HD.to_float().sqrt()
+                    for p in 0..seen
+                ]
+                top := sc.max() else 0.0
+                e := [(x - top).exp() for x in sc]
+                tot := e.sum()
+                fgt_near(
+                    got[at..at + FLUX_HD],
+                    [[e[p] * val[p * w + kat + i] for p in 0..seen].sum() / tot for i in 0..FLUX_HD],
+                    0.003,
+                )

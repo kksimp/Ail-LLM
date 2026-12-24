@@ -35,6 +35,8 @@ struct EgConv
 struct EsrGpu
     dev gpu.Device
     ps Map[str, gpu.Pipeline]
+    ## The product: `eg_mul`, or wino_simd.ail's.
+    mm WnMul
     raw gpu.Buffer
     convs List[EgConv]
     ## Dense blocks of three.
@@ -146,6 +148,9 @@ fn esrgan_gpu_load(path str, side int) EsrGpu ! Fail
     for e in ["eg_weight", "eg_in", "eg_fwd", "eg_mul", "eg_inv", "eg_out"]
         ps[e] = lib.pipeline(dev, e) else err
             return Fail(msg: "esrgan --gpu: {e}: {err.why}")
+    # the fastest of six tiles on an M2 at 512x512: 3829 ms, `plain` 5006, the same pixels
+    mm := wn_mul_open(dev, ps["eg_mul"], single, 32, if single then "plain" else "64 32 16") else err
+        return Fail(msg: "esrgan --gpu: {err.why}")
     raw := dev.upload(f.d) else err
         return Fail(msg: "esrgan --gpu: weights: {err.why}")
     mut convs := List[EgConv]()
@@ -187,6 +192,7 @@ fn esrgan_gpu_load(path str, side int) EsrGpu ! Fail
     EsrGpu(
         dev: dev,
         ps: ps,
+        mm: mm,
         raw: raw,
         convs: convs,
         nb: nb,
@@ -216,14 +222,7 @@ fn EsrGpu.fwd(self, x EgMap, up int, by0 int, n int, at int, stride int) gpu.Job
 
 ## The products of convolution `c` over `n` blocks of `v` (`stride` channels a block) into `m`.
 fn EsrGpu.mul(self, c EgConv, n int, stride int) gpu.Job
-    tiles := 36 * ((n + EG_TM - 1) / EG_TM) * ((c.ocp + EG_TN - 1) / EG_TN)
-    gpu.Job(
-        p: self.ps["eg_mul"],
-        bufs: [self.v, c.w, self.m],
-        consts: [n, c.icp, c.ocp / 4, stride / 4],
-        n: tiles * EG_TT,
-        tg: EG_TT,
-    )
+    self.mm.job(36, self.v, c.w, self.m, n, c.icp, c.ocp, stride, [])
 
 ## `m` back to pixels of `out`: `v` with the bias and the slope of `c`; with `mode` 1 `r1 + s v`, with 2
 ## `r2 + s (r1 + s v)`. `out` may be `r1` or `r2`.
@@ -351,6 +350,32 @@ fn EsrGpu.tile(
     chunks.push(jobs)
     chunks
 
+## Runs `chunks` a job at a time and says what each kernel took on the device (`AIL_ESRGAN_PROF=gpu`): slower than a normal
+## run, for the shares. The time is the CPU's where the device reports none.
+fn EsrGpu.prof(self, chunks List[List[gpu.Job]]) ! Fail
+    names := ["eg_in", "eg_fwd", "eg_mul", "eg_inv", "eg_out"]
+    mut ns := [0 for _ in names]
+    mut count := [0 for _ in names]
+    for js in chunks
+        for j in js
+            t := time.mono_ns()
+            p := self.dev.submit_chunks([[j]], 0) else err
+                return Fail(msg: "esrgan --gpu: {err.why}")
+            self.dev.wait_prepared(p, 0) else err
+                return Fail(msg: "esrgan --gpu: {err.why}")
+            took := self.dev.prepared_ns(p)
+            # by its buffers: the product alone has three, the transform two
+            k := match (j.bufs.len(), j.consts.len())
+                (3, _) => 2
+                (5, _) => 3
+                (2, 10) => 1
+                (2, 7) => 4
+                _ => 0
+            ns[k] = ns[k] + (if took > 0 then took else time.mono_ns() - t)
+            count[k] = count[k] + 1
+    parts := ["{names[i]} {ns[i] / 1000000} ms ({count[i]})" for i in 0..names.len()].join(", ")
+    io.eprint("esrgan: {parts}")
+
 ## `esrgan_picture` on the GPU: the model at `path`, the whole picture `px` (RGBA bytes, `h` by `w`) in tiles of `tile`
 ## pixels with the same mirrored margin. Returns RGBA bytes 4 times larger.
 pub fn esrgan_picture_gpu(path str, px bytes, h int, w int, tile int, verbose bool) bytes ! Fail
@@ -361,7 +386,7 @@ pub fn esrgan_picture_gpu(path str, px bytes, h int, w int, tile int, verbose bo
         return Fail(msg: "esrgan --gpu: picture: {err.why}")
     big := eg_buf(g.dev, 64 * h * w)?
     if verbose
-        io.eprint("esrgan: {g.dev.name()}, {g.nb} blocks, {g.mb + (68 * h * w) / 1048576} MB on the device, loaded in {(time.mono_ns() - t0) / 1000000} ms")
+        io.eprint("esrgan: {g.dev.name()}, {g.nb} blocks, product {g.mm.name}, {g.mb + (68 * h * w) / 1048576} MB on the device, loaded in {(time.mono_ns() - t0) / 1000000} ms")
     ty := (h + tile - 1) / tile
     tx := (w + tile - 1) / tile
     for yi in 0..ty
@@ -371,7 +396,11 @@ pub fn esrgan_picture_gpu(path str, px bytes, h int, w int, tile int, verbose bo
             y0 := yi * tile
             tw := tile.min(w - x0)
             th := tile.min(h - y0)
-            g.dev.run_chunks(g.tile(pic, h, w, x0, y0, tw, th, big)) else err
+            chunks := g.tile(pic, h, w, x0, y0, tw, th, big)
+            if (env.get("AIL_ESRGAN_PROF") else "") == "gpu"
+                g.prof(chunks)?
+                continue
+            g.dev.run_chunks(chunks) else err
                 return Fail(msg: "esrgan --gpu: {err.why}")
             if verbose
                 io.eprint("esrgan: tile {yi * tx + xi + 1} of {ty * tx} ({tw}x{th}) in {(time.mono_ns() - t1) / 1000000} ms")
