@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Mac job, after mac-fused.sh: which window size and tile are fastest for the decoder and the vocoder once a pass over the
+# keys takes several strips of heads (pan). The same two binaries. One process at a time.
+#   bash mac-pan-voc.sh (mac-pan.sh without its decoder part)        (this folder: the two ail-llm-*-macos.xz)
+# Needs what earlier jobs left: ~/ail-train-work/mac-gpu-check (a dit-*/dump/dit_x0.bin, models/vae-BF16.gguf) and
+# ~/ail-train-work/seedvc-voc-gpu (voc.safetensors, dump/).
+# Book: 4 cores, 3000 MB, 10 minutes, GPU, quiet. Downloads nothing, deletes nothing: it leaves about 250 MB of WAVs in its
+# results folder, named on the last line. Stops under 10 GB free disk or with Discord open.
+set -uo pipefail
+D="$(cd "$(dirname "$0")" && pwd)"; G="$HOME/ail-train-work/mac-gpu-check"; V="$HOME/ail-train-work/seedvc-voc-gpu"
+VAE="$G/models/vae-BF16.gguf"; X=""; for d in "$G"/dit-*/dump; do [ -f "$d/dit_x0.bin" ] && X="$d/dit_x0.bin"; done
+RES="$HOME/ail-train-work/vae-fused/$(date -u +%Y%m%dT%H%MZ)"; mkdir -p "$RES"; OUT="$RES/result.md"
+put() { echo "$*" | tee -a "$OUT"; }
+die() { put "STOP: $*"; exit 1; }
+ok() { [ "$(df -g "$HOME" | awk 'NR==2{print $4}')" -ge 10 ] || die "under 10 GB free disk"; if pgrep -x Discord >/dev/null; then die "Discord is open"; fi; }
+ok
+for f in "$VAE" "$X" "$V/voc.safetensors" "$V/dump/vc_mel.f32" "$V/dump/wav.f32"; do [ -s "$f" ] || die "missing $f"; done
+N="$RES/new"; O="$RES/old"; xz -dc "$D"/ail-llm-fuse-*-macos.xz >"$N" && xz -dc "$D"/ail-llm-main-*-macos.xz >"$O" || die "cannot unpack"
+chmod +x "$N" "$O"
+put "# $(sysctl -n machdep.cpu.brand_string), $(date -u), load $(sysctl -n vm.loadavg), $(ls "$D" | grep xz | tr '\n' ' ')"
+mb() { awk '/peak memory footprint/{print int($1/1048576)}' "$1"; }
+vae() { # run knob slice seconds binary
+    ok; local n="vae$4-$1-$R" l; l="$RES/$n.log"
+    AIL_VAE_TIME=1 AIL_VAE_GPU_MM="$2" AIL_VAE_GPU_SLICE="$3" /usr/bin/time -l "$5" ace vae decode "$VAE" "$RES/s$4.vae" "$RES/vae$4-$1.wav" --format wav32 --chunk 256 --overlap 32 --gpu >"$l" 2>&1
+    local rc=$?; [ $rc = 0 ] || put "- $n: exit $rc: $(tail -3 "$l")"
+    put "| $1 | $R | $(grep -oE 'load [0-9]+ ms \| decode .* in [0-9]+ ms' "$l" | sed -E 's/load ([0-9]+) ms.* in ([0-9]+) ms/\1 | \2/') | $(awk '/ real /{print $1}' "$l") | $(mb "$l") |"
+    grep -iE 'error|failed|not compile' "$l" | head -3 | tee -a "$OUT"
+}
+voc() { # run knob slice binary
+    ok; local n="voc-$1-$R" l; l="$RES/$n.log"
+    SV_GPU_MM="$2" SV_GPU_SLICE="$3" SV_GPU_ONLY=1 /usr/bin/time -l "$4" seedvc voc "$V/voc.safetensors" "$V/dump" --gpu >"$l" 2>&1
+    local rc=$?; [ $rc = 0 ] || put "- $n: exit $rc: $(tail -3 "$l")"
+    put "| $1 | $R | $(sed -nE 's/^vocoder on .* load ([0-9]+) ms/\1/p' "$l") | $(sed -nE 's/^wav on the GPU, .*: ([0-9]+) ms/\1/p' "$l" | tail -1) | $(sed -nE 's/^wav_pieces on the GPU, .*: ([0-9]+) ms/\1/p' "$l" | tail -1) | $(grep -oE 'SNR [0-9.]+ dB' "$l" | tr '\n' ' ') | $(mb "$l") |"
+    grep -iE 'error|failed|not compile|runs on the CPU' "$l" | head -3 | tee -a "$OUT"
+}
+put ""; put "## Vocoder, 10 s clip"; put "| run | round | load ms | whole ms | pieces ms | against PyTorch | footprint MB |"; put "|---|---|---|---|---|---|---|"
+for R in 1 2 3; do
+    voc main "" 0 "$O"
+    for c in "whole-pan4|packed pan4|0" "s1.5-pan4|packed pan4|1500000" "s3-pan4|packed pan4|3000000" "s6-pan4|packed pan4|6000000" "s1.5-pan2|packed pan2|1500000" "whole-3x6-pan2|packed 3x6 pan2|0" "s1.5-3x6-pan2|packed 3x6 pan2|1500000" "s3-3x6-pan2|packed 3x6 pan2|3000000" "s6-3x6-pan2|packed 3x6 pan2|6000000"; do
+        IFS='|' read -r a k s <<<"$c"; voc "$a" "$k" "$s" "$N"
+    done
+done
+put ""
+put "done $(date -u), load $(sysctl -n vm.loadavg), results $RES"
