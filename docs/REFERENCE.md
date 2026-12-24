@@ -442,6 +442,8 @@ other engine ran in the same session.
 | the same with the packed vocoder (#776) | 18.98, 19.26 s (diffusion 15.5 to 15.6, vocoder 1.43 to 1.47 s); footprint 1,310 and 1,314 MB | 8e09bdae; 922d0eb3 in turn: 21.44, 21.46 s (vocoder 2.52 to 2.53 s) | PyTorch as above | 2026-12-23, late evening, quiet Mac |
 | the same with joined products (#798) | 19.67, 19.49 s (diffusion 14.77, 14.62 s); footprint 1,230 and 1,191 MB | 06db1285; 111ffad7 in turn: 20.27, 20.50 s (diffusion 15.88, 15.98 s), 1,309 and 1,260 MB | PyTorch as above | 2026-12-24, quiet Mac; both builds slower than the evening before, so only the pairs compare |
 | echo removal, 20 s of voice, `dereverb --gpu` (#806) | 9.92, 9.78, 9.78 s; footprint 895 MB; 26.76 s on the CPU, one run | 4891e03f | onnxruntime 1.32.0 on the CPU, the music app's script: 32.75, 33.68, 33.03 s; 2,236 MB. Against our CPU path ours agrees to 139 dB, theirs to 117 dB | 2026-12-24, same session, in turn |
+| picture upscaling, 1024x1024 to 4096x4096, `esrgan --gpu` (#808) | 15.9, 15.9, 17.0 s; footprint 769 MB | be1b1191 | Real-ESRGAN's ncnn tool 29.7, 29.8, 30.6 s; 1,512 MB; the pictures are 55.5 dB apart | 2026-12-24, same session, in turn |
+| the same, later that day | 15.96, 15.80, 16.04 s; 789 MB; the same pixels | bf928c43 (main c930fec3); be1b1191 in turn, median 16.0 s | not timed | 2026-12-24, quiet Mac |
 | the same, 180 s vocal in 19 pieces | 345.46, 345.02, 345.14 s; 1,631 to 1,644 MB | 922d0eb3; 548c68b2 638.69 s, 1,468 MB, one run | not timed | - |
 | song planner, Draft / Final, 3 min | 19.6 / 85.1 to 85.8 s | 2026-12-20 | acestep.cpp 17.7 to 17.8 / 79.4 to 80.6 s | 2026-12-20 |
 | lyric assistant, decode | 35.5 tok/s | a69483f4, two runs | mlx-lm 0.32.2: 32.8 tok/s | earlier the same day |
