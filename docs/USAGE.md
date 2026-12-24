@@ -2179,7 +2179,8 @@ decoder ([src/media/whisper_gpu_dec.ail](../src/media/whisper_gpu_dec.ail)) on t
 system's GPU through `std.gpu` (Metal, Vulkan or CUDA): the activations stay on the device from
 the mel frames to the encoder's output and the decoder's cross keys and values, one command buffer
 a block. The products read the file's half-precision weights where they lie (on Metal the file's
-own pages, no copy). Where a device cannot run those kernels (a Vulkan device without SIMD
+own pages, no copy; a card with memory of its own gets a copy, made by four tasks that read the file,
+`AIL_LLM_UP_TASKS`). Where a device cannot run those kernels (a Vulkan device without SIMD
 groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
 single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280).
 `AIL_LLM_WHISPER_GPU_W=half` reads them where they lie and also rounds the activations a product
