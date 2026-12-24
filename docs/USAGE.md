@@ -3561,7 +3561,7 @@ the two projection heads stay on the CPU, and it falls back to the CPU path as `
 Metal takes the products in half precision, packed as for `dereverb --gpu`; elsewhere and with `AIL_AUDIO_GPU=plain`
 in single. On lavapipe (single precision) every score is within 7e-7 of the CPU path's and the JSON
 is the same on two test songs. On an M2 in half precision the tags and effects are the CPU path's on two clips and no
-score moves by more than 0.01; its speed there is not measured yet.
+score moves by more than 0.01; after a warm-up a 25 s clip takes 0.29 s and a 75 s clip 0.36 s (`dense` 0.30 and 0.38 s).
 
 ## Word alignment (`fa-serve`)
 
