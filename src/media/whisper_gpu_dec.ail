@@ -2,9 +2,7 @@
 # keys and values of a window, the decoder's passes, and what the word times need of one. A pass takes `n` tokens: a prompt or
 # a whole text (one row of the caches, each token seeing the ones before it), or one token of each of up to `WHD_ROWS`
 # decodes of the same window side by side. A step's time goes into reading the weights once from memory, so six decodes a
-# step cost little more than one; the temperatures of a window's fallback are run that way (`wh_gpu_decode`). For the same
-# reason a step also takes guesses of the tokens after a decode's last one, where its text repeats something (`wh_draft`):
-# the guesses that are what the decode picks anyway save a step each, the rest are dropped.
+# step cost little more than one; the temperatures of a window's fallback are run that way (`wh_gpu_decode`).
 # Everything is f32 but the weights (whisper_gpu.ail's two forms) and the cross keys and values, which are half precision.
 use std.env
 use std.gpu
@@ -16,10 +14,8 @@ use std.time
 WHD_ROWS := 6
 ## At most this many threads a head of the plain attention on a SPIR-V device; 32 KiB of threadgroup memory hold their sums.
 WHD_THREADS := 96
-## Rows of logits at a time: a step's most tokens, and the word times' pass.
+## Rows of logits at a time in the word times' pass.
 WHD_LROWS := 32
-## Guessed tokens a decode a step, at most.
-WHD_DRAFT := 7
 
 ## A decoder block; the norms as whisper_gpu.ail's.
 struct WhdBlock
@@ -45,10 +41,6 @@ pub struct WhGpuDec
     ## Attention over f32 keys and values, and over half-precision ones where there is no flash attention; the scores of one head; a token's probability; rows copied.
     at gpu.Pipeline
     ah gpu.Pipeline
-    ## Attention where each query has its own row of the caches and number of keys (`mp`), and the keys or values put there.
-    am gpu.Pipeline
-    pt gpu.Pipeline
-    mp gpu.Buffer
     sc gpu.Pipeline
     pr gpu.Pipeline
     cp gpu.Pipeline
@@ -58,14 +50,6 @@ pub struct WhGpuDec
     att gpu.Buffer
     g gpu.Buffer
     lg gpu.Buffer
-    ## The pass sent ahead of the CPU (`whd_greedy`): its kernels, logits, the tokens of the decode, the learned positions, and
-    ## one number a token of the vocabulary, 1 where the decoder never picks it.
-    pk gpu.Pipeline
-    em gpu.Pipeline
-    lg2 gpu.Buffer
-    tk gpu.Buffer
-    pe gpu.Buffer
-    mk gpu.Buffer
     ## The self keys and values, a layer each: `WHD_ROWS` rows of `cap` positions of `ns` numbers.
     kc List[gpu.Buffer]
     vc List[gpu.Buffer]
@@ -96,8 +80,8 @@ fn whd_names(m WhWModel) List[str]
     out.push("decoder.token_embedding")
     out
 
-## The decoder of `m` on `dev`, its matrices `ws` in the order of `whd_names`, `half` as they are in the file or widened.
-fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin], half bool) WhGpuDec ! Fail
+## The decoder of `m` on `dev`, its matrices `ws` in the order of `whd_names`.
+fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin]) WhGpuDec ! Fail
     ns := m.n_state
     na := m.n_audio_ctx
     cap := m.n_text_ctx
@@ -110,9 +94,6 @@ fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin], half bool) WhGpuDec ! F
         return whg_err(e)
     hl := dev.library("#define WHD_TH {th}\n#define WHD_HD {hd}\n#define WHD_T half\n#define WHD_T4 {al}half4\n#define WHD_V4 half4\n{WHD_MSL}") else e
         return whg_err(e)
-    ml := dev.library("#define WHD_MAP 1\n#define WHD_TH {th}\n#define WHD_HD {hd}\n#define WHD_T float\n#define WHD_T4 {al}float4\n#define WHD_V4 float4\n{WHD_MSL}") else e
-        return whg_err(e)
-    pw := m.mat("decoder.positional_embedding")
     fn pipe(l gpu.Library, name str) gpu.Pipeline ! Fail
         l.pipeline(dev, name) else e
             return whg_err(e)
@@ -142,15 +123,6 @@ fn whd_open(dev gpu.Device, m WhWModel, ws List[WhgLin], half bool) WhGpuDec ! F
         emb: ws[10 * m.n_dec],
         at: pipe(fl, "whd_attn")?,
         ah: pipe(hl, "whd_attn")?,
-        am: pipe(ml, "whd_attn")?,
-        pt: pipe(fl, "whd_put")?,
-        pk: pipe(fl, "whd_pick")?,
-        em: pipe(if half then hl else fl, "whd_embed")?,
-        lg2: whg_buf(dev, m.n_vocab)?,
-        tk: whg_buf(dev, cap + 1)?,
-        pe: whg_vec(dev, m.d.f16s_le(pw.off, cap * ns))?,
-        mk: whg_buf(dev, m.n_vocab)?,
-        mp: whg_buf(dev, 2 * WHD_LROWS)?,
         sc: pipe(fl, "whd_scores")?,
         pr: pipe(fl, "whd_prob")?,
         cp: pipe(fl, "whd_copy")?,
@@ -179,7 +151,7 @@ fn WhGpu.rows(self, a WhgLin, xb gpu.Buffer, xa int, n int, out gpu.Buffer, om i
     if not self.hp.is_empty()
         d := dense.Shape(rows: a.rows, cols: a.cols, ntok: n, wat: a.wat, biased: a.has_b, add: res, ostride: om * a.rows,
             offs: [0, 4 * xa * a.cols, 0, 4 * oa * a.rows])
-        return self.hp[0].job(false, a, xb, out, d)
+        return self.hp[0].p.job(a.w, xb, a.b, out, d)
     z := self.zero
     s := conv.Shape(n: n, heads: a.rows, k: a.cols, step: a.cols, xbase: xa * a.cols, ch: a.cols, rj: a.cols, ostride: a.rows,
         om: om, oa: oa, orows: orows, pw: a.rows, snake: false, res: res, bias: a.has_b)
@@ -211,8 +183,8 @@ fn WhGpu.cross_jobs(self) List[gpu.Job]
 
 ## The decoder's blocks over the `n` rows of `x`: `side` one token a decode, at position `n0` of row `t` of the caches; else
 ## tokens `n0 + t` of row 0. Then the final norm into `n`. With `heads`, those alignment heads' scores (over the first `nf`
-## frames) into `qk`. With `mapped`, token `t` is of the row and position that `mp` says (`whd_drafted`).
-fn WhGpu.d_blocks(self, n int, n0 int, side bool, heads List[(int, int)], nf int, mapped bool) List[gpu.Job]
+## frames) into `qk`.
+fn WhGpu.d_blocks(self, n int, n0 int, side bool, heads List[(int, int)], nf int) List[gpu.Job]
     d := self.dec[0]
     ns := self.ns
     hd := ns / self.nh
@@ -223,17 +195,9 @@ fn WhGpu.d_blocks(self, n int, n0 int, side bool, heads List[(int, int)], nf int
         b := d.blocks[l]
         js.push(self.dk.ln_mod(d.x, b.ln1, d.n, ns, 0.00001, 0, ns, n, [0, 0, 0]))
         js.push(self.rows(b.q, d.n, 0, n, d.q, 1, 0, n, false))
-        if mapped
-            js.push(self.rows(b.k, d.n, 0, n, d.g, 1, 0, 2 * n, false))
-            js.push(self.rows(b.v, d.n, 0, n, d.g, 1, n, 2 * n, false))
-            js.push(gpu.Job(p: d.pt, bufs: [d.g, d.kc[l], d.mp], consts: [ns, 0], n: n * ns))
-            js.push(gpu.Job(p: d.pt, bufs: [d.g, d.vc[l], d.mp], consts: [ns, n], n: n * ns))
-            js.push(gpu.Job(p: d.am, bufs: [d.q, d.kc[l], d.vc[l], d.att, d.mp], consts: [self.nh, 0, 0, 0, whd_bits(1.0 / hd.to_float().sqrt())],
-                n: n * self.nh * d.th, tg: d.th))
-        else
-            js.push(self.rows(b.k, d.n, 0, n, d.kc[l], om, n0, orows, false))
-            js.push(self.rows(b.v, d.n, 0, n, d.vc[l], om, n0, orows, false))
-            js.push(self.d_attn(d.at, d.kc[l], d.vc[l], n, if side then d.cap else 0, n0 + 1, if side then 0 else 1))
+        js.push(self.rows(b.k, d.n, 0, n, d.kc[l], om, n0, orows, false))
+        js.push(self.rows(b.v, d.n, 0, n, d.vc[l], om, n0, orows, false))
+        js.push(self.d_attn(d.at, d.kc[l], d.vc[l], n, if side then d.cap else 0, n0 + 1, if side then 0 else 1))
         js.push(self.rows(b.o, d.att, 0, n, d.x, 1, 0, n, true))
         js.push(self.dk.ln_mod(d.x, b.ln2, d.n, ns, 0.00001, 0, ns, n, [0, 0, 0]))
         js.push(self.rows(b.xq, d.n, 0, n, d.q, 1, 0, n, false))
@@ -250,14 +214,14 @@ fn WhGpu.d_blocks(self, n int, n0 int, side bool, heads List[(int, int)], nf int
             js.push(self.rows(b.up, d.n, 0, n, d.g, 1, 0, n, false))
             js.push(self.gelu(d.g, n * b.up.rows, self.zero, false))
         else
-            js.push(self.hp[0].job(true, b.up, d.n, d.g, dense.Shape(rows: b.up.rows, cols: b.up.cols, ntok: n,
+            js.push(self.hp[0].up.job(b.up.w, d.n, b.up.b, d.g, dense.Shape(rows: b.up.rows, cols: b.up.cols, ntok: n,
                 wat: b.up.wat, biased: b.up.has_b)))
         js.push(self.rows(b.down, d.g, 0, n, d.x, 1, 0, n, true))
     js.push(self.dk.ln_mod(d.x, d.ln, d.n, ns, 0.00001, 0, ns, n, [0, 0, 0]))
     js
 
-## The embeddings of `toks` at the positions `pos`, into `x`.
-fn whd_embed(m WhWModel, g WhGpu, toks List[int], pos List[int])
+## The embeddings of `toks` at positions `pos + t * inc`, into `x`.
+fn whd_embed(m WhWModel, g WhGpu, toks List[int], pos int, inc int)
     ns := g.ns
     emb := m.mat("decoder.token_embedding.weight")
     pe := m.mat("decoder.positional_embedding")
@@ -265,7 +229,7 @@ fn whd_embed(m WhWModel, g WhGpu, toks List[int], pos List[int])
     x.reserve(toks.len() * ns)
     for i in 0..toks.len()
         e := m.d.f16s_le(emb.off + 2 * ns * toks[i], ns)
-        p := m.d.f16s_le(pe.off + 2 * ns * pos[i], ns)
+        p := m.d.f16s_le(pe.off + 2 * ns * (pos + i * inc), ns)
         x.extend([e[c] + p[c] for c in 0..ns])
     g.dec[0].x.write_f32(x)
 
@@ -273,104 +237,28 @@ fn whd_embed(m WhWModel, g WhGpu, toks List[int], pos List[int])
 fn whd_prompt(m WhWModel, g WhGpu, toks List[int], n0 int) List[float] ! Fail
     d := g.dec[0]
     n := toks.len()
-    whd_embed(m, g, toks, [n0 + i for i in 0..n])
-    mut js := g.d_blocks(n, n0, false, List[(int, int)](), 0, false)
+    whd_embed(m, g, toks, n0, 1)
+    mut js := g.d_blocks(n, n0, false, List[(int, int)](), 0)
     js.push(g.rows(d.emb, d.n, n - 1, 1, d.lg, 1, 0, 1, false))
     g.dev.run_all(js) else e
         return whg_err(e)
     d.lg.read_f32(d.nv)
 
-## A step: tokens `toks[i]` of decode `rows[i]` from its position `at[i]` on, `WHD_LROWS` in all at most: the logits after each token.
-fn whd_step(m WhWModel, g WhGpu, toks List[List[int]], rows List[int], at List[int]) List[List[List[float]]] ! Fail
+## One token of each of `toks.len()` decodes, all at position `n0`: their logits.
+fn whd_step(m WhWModel, g WhGpu, toks List[int], n0 int) List[List[float]] ! Fail
     d := g.dec[0]
-    nr := toks.len()
-    all := toks.flatten()
-    n := all.len()
-    pos := [at[r] + i for r in 0..nr for i in 0..toks[r].len()]
-    whd_embed(m, g, all, pos)
-    # One decode, or one token of each at one position: the products write the caches.
-    side := n == nr and [i for i in 0..nr if at[i] != at[0] or rows[i] != i].is_empty()
-    mapped := not side and (nr > 1 or rows[0] != 0)
-    if mapped
-        d.mp.write_i32([x for r in 0..nr for i in 0..toks[r].len() for x in [rows[r] * d.cap, at[r] + i + 1]])
-    mut js := g.d_blocks(n, at[0], side, List[(int, int)](), 0, mapped)
+    n := toks.len()
+    whd_embed(m, g, toks, n0, 0)
+    mut js := g.d_blocks(n, n0, true, List[(int, int)](), 0)
     js.push(g.rows(d.emb, d.n, 0, n, d.lg, 1, 0, n, false))
     # AIL_LLM_WHISPER_PROF=2 with AIL_GPU_CHUNK_TIMING=1: each job's time.
     chunks := if (env.get("AIL_LLM_WHISPER_PROF") else "") == "2" then [[j] for j in js] else [js]
     g.dev.run_chunks(chunks) else e
         return whg_err(e)
     lg := d.lg.read_f32(n * d.nv)
-    mut out := List[List[List[float]]]()
-    mut k := 0
-    for ts in toks
-        out.push(if n == 1 then [lg] else [lg[(k + i) * d.nv..(k + i + 1) * d.nv] for i in 0..ts.len()])
-        k += ts.len()
-    out
-
-## Sends the step of one decode's token at position `pos` without waiting: its logits to `lg` (to `lg2` with `second`), and the
-## token the GPU picks from them to `tk[pos + 1]`. The token is `tk[pos]`, which the pass before may still be picking.
-fn whd_send(g WhGpu, v WhVocab, pos int, n0 int, second bool) gpu.Prepared ! Fail
-    d := g.dec[0]
-    out := if second then d.lg2 else d.lg
-    mut js := [gpu.Job(p: d.em, bufs: [d.emb.w, d.pe, d.tk, d.x], consts: [g.ns, d.emb.wat, pos], n: g.ns)]
-    js.extend(g.d_blocks(1, pos, false, List[(int, int)](), 0, false))
-    js.push(g.rows(d.emb, d.n, 0, 1, out, 1, 0, 1, false))
-    js.push(gpu.Job(p: d.pk, bufs: [out, d.mk, d.tk], consts: [d.nv, v.ts_begin, v.eot, n0, pos], n: 256, tg: 256))
-    g.dev.submit_chunks([js], 0) else e
-        return whg_err(e)
-
-fn whd_wait(g WhGpu, p gpu.Prepared) ! Fail
-    g.dev.wait_prepared(p, 0) else e
-        return whg_err(e)
-
-## The greedy decode after the prompt `initial`, `lg0` the logits after it: the same tokens as one step after another. The GPU
-## goes on with the token it picks itself while the CPU, whose pick counts, reads the logits; where they differ the pass is
-## made again. Where the text repeats something, steps with guesses instead. Counts steps, passes thrown away and tokens fed.
-fn whd_greedy(m WhWModel, g WhGpu, v WhVocab, start WhRow, lg0 List[float], n0 int, suppress List[int], blank List[int], most int, draft int, seen List[List[int]]) (WhRow, int, int, int) ! Fail
-    d := g.dec[0]
-    mut mask := [0 for _i in 0..d.nv]
-    for t in suppress
-        mask[t] = 1
-    mask[v.no_timestamps] = 1
-    d.mk.write_i32(mask)
-    mut row := wh_row_next(start, lg0, n0, v, suppress, blank, m.n_text_ctx)
-    mut steps := 0
-    mut lost := 0
-    mut fed := 0
-    # The pass under way for the token at position `len - 1`, and which logits it writes.
-    mut ahead := List[gpu.Prepared]()
-    mut second := false
-    while not row.done and row.toks.len() - n0 < most
-        steps += 1
-        pos := row.toks.len() - 1
-        left := most - (row.toks.len() - n0) - 1
-        ds := if draft > 0 then wh_draft(row.toks, seen, n0, v.ts_begin, draft.min(left).max(0)) else List[int]()
-        # The GPU finds by itself that a segment starts where one ends.
-        repeats := ds.len() > 1
-        if not ahead.is_empty() and d.tk.read_i32(pos + 1)[pos] != row.toks[pos]
-            whd_wait(g, ahead[0])?
-            ahead = []
-            lost += 1
-        if ahead.is_empty() and repeats
-            lg := whd_step(m, g, [[row.toks[pos]].concat(ds)], [0], [pos])?
-            row = wh_row_steps(row, ds, lg[0], n0, v, suppress, blank, m.n_text_ctx, most)
-            fed += 1 + ds.len()
-            continue
-        if ahead.is_empty()
-            d.tk.write_i32(row.toks)
-            second = false
-            ahead = [whd_send(g, v, pos, n0, second)?]
-        now := ahead[0]
-        ahead = if repeats or left == 0 then List[gpu.Prepared]() else [whd_send(g, v, pos + 1, n0, not second)?]
-        whd_wait(g, now)?
-        fed += 1
-        lg := (if second then d.lg2 else d.lg).read_f32(d.nv)
-        second = not second
-        row = wh_row_next(row, lg, n0, v, suppress, blank, m.n_text_ctx)
-    if not ahead.is_empty()
-        whd_wait(g, ahead[0])?
-        lost += 1
-    (row, steps, lost, fed)
+    if n == 1
+        return [lg]
+    [lg[i * d.nv..(i + 1) * d.nv] for i in 0..n]
 
 ## Copies the first `n` positions of row 0 of the caches to rows 1 to `rows - 1`.
 fn whd_share(g WhGpu, n int, rows int) ! Fail
@@ -381,86 +269,9 @@ fn whd_share(g WhGpu, n int, rows int) ! Fail
     g.dev.run_all(js) else e
         return whg_err(e)
 
-## Guesses of the tokens after `toks` (at most `most`): what followed the longest run like its end, in `toks` itself or in a text
-## of `seen` before it. A run of `m` tokens counts from 2 on and gives `m` guesses. Times (from `ts` on) match one another, and
-## a guessed time is as far from the last one as it was there. Without a run, a time after text comes again: the next segment starts
-## where one ends. `n0` tokens are the prompt's.
-fn wh_draft(toks List[int], seen List[List[int]], n0 int, ts int, most int) List[int]
-    n := toks.len()
-    like := |a int, b int| a == b or (a >= ts and b >= ts)
-    mut best := 1
-    mut from := List[int]()
-    mut at := 0
-    for i in 0..seen.len() + 1
-        s := if i == seen.len() then toks else seen[i]
-        mut e := s.len() - 1
-        while e > 0
-            if like(s[e - 1], toks[n - 1])
-                mut m := 1
-                while m < e and m < n and m < 12 and like(s[e - 1 - m], toks[n - 1 - m])
-                    m += 1
-                if m > best or (m == best and i == seen.len() and from.is_empty() and best > 1)
-                    best = m
-                    from = s
-                    at = e
-            e -= 1
-    mut out := List[int]()
-    if from.is_empty()
-        if most > 0 and n - n0 >= 2 and toks[n - 1] >= ts and toks[n - 2] < ts
-            out.push(toks[n - 1])
-        return out
-    here := whd_last_time(toks, n, ts)
-    there := whd_last_time(from, at, ts)
-    for t in from[at..from.len().min(at + best.min(most))]
-        if t < ts or here < 0 or there < 0
-            out.push(t)
-        else
-            q := here + t - there
-            if q < here or q > ts + 1500
-                break
-            out.push(q)
-    out
-
-## The last time among the first `n` of `toks`, or -1.
-fn whd_last_time(toks List[int], n int, ts int) int
-    mut i := n - 1
-    while i >= 0 and toks[i] < ts
-        i -= 1
-    if i < 0 then -1 else toks[i]
-
-## `r` after a step over its last token and the guesses `ds`, `lg` the logits after each: the tokens it picks as far as the
-## guesses were right, and the first that was not guessed. The same as one step a token.
-fn wh_row_steps(r WhRow, ds List[int], lg List[List[float]], n0 int, v WhVocab, suppress List[int], blank List[int], cap int, most int) WhRow
-    if r.done
-        return r
-    if ds.is_empty()
-        return wh_row_next(r, lg[0], n0, v, suppress, blank, cap)
-    # Each position as if the guesses before it were right.
-    mut starts := List[WhRow]()
-    mut q := r
-    q.sum_lp = 0.0
-    for i in 0..ds.len() + 1
-        starts.push(q)
-        if i < ds.len()
-            q.toks.push(ds[i])
-            if q.temp != 0.0
-                q.rng = wh_rng_next(q.rng)
-    nexts := [wh_row_next(starts[i], lg[i], n0, v, suppress, blank, cap) par for i in 0..starts.len()]
-    mut o := r
-    for i in 0..nexts.len()
-        t := nexts[i].toks[nexts[i].toks.len() - 1]
-        o.toks.push(t)
-        o.sum_lp += nexts[i].sum_lp
-        o.rng = nexts[i].rng
-        o.done = nexts[i].done
-        if o.done or o.toks.len() - n0 >= most or i == ds.len() or ds[i] != t
-            break
-    o
-
 ## One decode a job of `jobs` (temperature, sampling stream) side by side, at most `WHD_ROWS`. With `stop`, they are a
 ## fallback's, in order: the decodes end as soon as one passes and all before it have failed, and it is the last one given.
-## `seen`: texts the window's may repeat, for the guesses (AIL_LLM_WHISPER_DRAFT=N: at most N a step, 0 none).
-pub fn wh_gpu_decode(m WhWModel, g WhGpu, v WhVocab, initial List[int], sot_index int, jobs List[(float, int)], suppress List[int], blank List[int], o WhWOpts, stop bool, seen List[List[int]]) List[WhDRes] ! Fail
+pub fn wh_gpu_decode(m WhWModel, g WhGpu, v WhVocab, initial List[int], sot_index int, jobs List[(float, int)], suppress List[int], blank List[int], o WhWOpts, stop bool) List[WhDRes] ! Fail
     t0 := time.mono_ns()
     nr := jobs.len()
     first := whd_prompt(m, g, initial[0..sot_index + 1], 0)?
@@ -470,52 +281,32 @@ pub fn wh_gpu_decode(m WhWModel, g WhGpu, v WhVocab, initial List[int], sot_inde
     if nr > 1
         whd_share(g, n0, nr)?
     prompt_ms := time.since_ms(t0)
-    draft := (env.get("AIL_LLM_WHISPER_DRAFT") else "{WHD_DRAFT}").to_int() else WHD_DRAFT
-    # The most tokens of a decode.
-    most := (m.n_text_ctx / 2).min(m.n_text_ctx + 1 - n0)
     mut rows := [WhRow(toks: initial, sum_lp: 0.0, rng: j.1, temp: j.0, done: false) for j in jobs]
-    mut lg := [[lg0] for _r in 0..nr]
-    mut ds := [List[int]() for _r in 0..nr]
-    mut live := [r for r in 0..nr]
+    mut lg := [lg0 for _r in 0..nr]
     mut res := List[WhDRes]()
     mut steps := 0
-    mut fed := 0
     mut gpu_ns := 0
-    # The GPU ahead of the CPU: on Metal, where a buffer is read while the next pass runs (AIL_LLM_WHISPER_AHEAD=1 or 0 chooses).
-    want := env.get("AIL_LLM_WHISPER_AHEAD") else ""
-    if nr == 1 and jobs[0].0 == 0.0 and (want == "1" or (want != "0" and not g.dev.spirv()))
-        r, n, lost, f := whd_greedy(m, g, v, rows[0], lg0, n0, suppress, blank, most, draft, seen)?
-        if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
-            io.eprint("whisper --gpu decoder ms: {r.toks.len() - n0} tokens in {n} steps of {f}, {lost} passes thrown away, in {time.since_ms(t0)}, the prompt of {n0} in {prompt_ms}")
-        return [wh_row_result(r, n0, no_speech, v)]
-    while true
-        next := [wh_row_steps(rows[live[i]], ds[i], lg[i], n0, v, suppress, blank, m.n_text_ctx, most) par for i in 0..live.len()]
-        for i in 0..live.len()
-            rows[live[i]] = next[i]
+    for i in 0..m.n_text_ctx / 2
+        rows = [wh_row_next(rows[r], lg[r], n0, v, suppress, blank, m.n_text_ctx) par for r in 0..nr]
         steps += 1
         # The finished ones in order.
-        while res.len() < nr and (rows[res.len()].done or rows[res.len()].toks.len() - n0 >= most)
+        while res.len() < nr and rows[res.len()].done
             res.push(wh_row_result(rows[res.len()], n0, no_speech, v))
             if stop and not wh_falls_back(res[res.len() - 1], o)
                 break
         if res.len() == nr or (stop and not res.is_empty() and not wh_falls_back(res[res.len() - 1], o))
             break
-        live = [r for r in 0..nr if not rows[r].done and rows[r].toks.len() - n0 < most]
-        # The guesses share what a step can hold; the first decodes of a fallback are the likeliest to be kept.
-        mut room := WHD_LROWS - live.len()
-        ds = List[List[int]]()
-        for r in live
-            left := most - (rows[r].toks.len() - n0) - 1
-            d := if draft > 0 then wh_draft(rows[r].toks, seen, n0, v.ts_begin, draft.min(left).min(room).max(0)) else List[int]()
-            room -= d.len()
-            ds.push(d)
+        if i + 1 == m.n_text_ctx / 2 or n0 + i >= m.n_text_ctx
+            break
         t1 := time.mono_ns()
-        lg = whd_step(m, g, [[rows[live[i]].toks[rows[live[i]].toks.len() - 1]].concat(ds[i]) for i in 0..live.len()], live, [rows[r].toks.len() - 1 for r in live])?
+        # A finished decode goes on with its end token; nothing reads it.
+        lg = whd_step(m, g, [r.toks[r.toks.len() - 1] for r in rows], n0 + i)?
         gpu_ns += time.mono_ns() - t1
-        fed += live.len() + ds.map(|d| d.len()).sum()
+    if not (stop and not res.is_empty() and not wh_falls_back(res[res.len() - 1], o))
+        while res.len() < nr
+            res.push(wh_row_result(rows[res.len()], n0, no_speech, v))
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
-        kept := rows.map(|r| r.toks.len() - n0).sum()
-        io.eprint("whisper --gpu decoder ms: {nr} side by side, {kept} tokens in {steps} steps of {fed} in {time.since_ms(t0)}, the prompt of {n0} in {prompt_ms}, the steps' passes in {gpu_ns / 1000000}")
+        io.eprint("whisper --gpu decoder ms: {nr} side by side, {steps} steps in {time.since_ms(t0)}, the prompt of {n0} in {prompt_ms}, the steps' passes in {gpu_ns / 1000000}")
     res
 
 ## What the word times need of a pass over `toks`: the alignment heads' scores over the first `nf` frames, `[token][frame]`
@@ -525,9 +316,9 @@ pub fn wh_gpu_align(m WhWModel, g WhGpu, toks List[int], text List[int], at int,
     n := toks.len()
     if n > d.cap
         return Fail(msg: "whisper --gpu: {n} tokens in one window")
-    whd_embed(m, g, toks, [i for i in 0..n])
+    whd_embed(m, g, toks, 0, 1)
     d.tg.write_i32(text)
-    mut chunks := [g.d_blocks(n, 0, false, m.align, nf, false)]
+    mut chunks := [g.d_blocks(n, 0, false, m.align, nf)]
     mut a := 0
     while a < text.len()
         k := WHD_LROWS.min(text.len() - a)
@@ -543,9 +334,6 @@ pub fn wh_gpu_align(m WhWModel, g WhGpu, toks List[int], text List[int], at int,
     ([qk[h * n * nf..(h + 1) * n * nf] for h in 0..na], d.pb.read_f32(text.len()))
 
 WHD_MSL := """
-    #ifndef WHD_MAP
-    #define WHD_MAP 0
-    #endif
     #ifdef __METAL_VERSION__
     #include <metal_stdlib>
     using namespace metal;
@@ -555,19 +343,13 @@ WHD_MSL := """
     #define WHD_UNROLL _Pragma("clang loop unroll(full)")
 
     // The attention of query `t` (threadgroup `t * nh + h`: its head `h`) over the first `nk + t * inc` keys from row `t * kb`
-    // of `k` and `v`, rows of `nh * WHD_HD` numbers; with WHD_MAP, over the first `mp[2 t + 1]` keys from row `mp[2 t]`. Each of the WHD_TH threads takes every WHD_TH-th key and keeps a softmax of its
+    // of `k` and `v`, rows of `nh * WHD_HD` numbers. Each of the WHD_TH threads takes every WHD_TH-th key and keeps a softmax of its
     // own (the largest score so far, the sum of the exponentials, the sums of the values); then they are joined. The loops over
     // a head are unrolled in full: indexed by a variable, a thread's sums would live in memory (an M2 then took 1.4 ms for a
     // query over 1,500 keys).
     kernel void whd_attn(device const float *q [[buffer(0)]], device const WHD_T *k [[buffer(1)]], device const WHD_T *v [[buffer(2)]],
-        device float *out [[buffer(3)]],
-    #if WHD_MAP
-        device const int *mp [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &kb [[buffer(6)]],
-        constant int &nk [[buffer(7)]], constant int &inc [[buffer(8)]], constant int &scb [[buffer(9)]],
-    #else
-        constant int &nh [[buffer(4)]], constant int &kb [[buffer(5)]],
+        device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &kb [[buffer(5)]],
         constant int &nk [[buffer(6)]], constant int &inc [[buffer(7)]], constant int &scb [[buffer(8)]],
-    #endif
         uint i [[thread_position_in_threadgroup]], uint tg [[threadgroup_position_in_grid]]) \{
         threadgroup float ms[WHD_TH];
         threadgroup float ls[WHD_TH];
@@ -578,13 +360,8 @@ WHD_MSL := """
         int c = nh * WHD_HD;
         float sc = as_type<float>(scb);
         q += long(t) * long(c) + long(h * WHD_HD);
-        long at = long(t) * long(kb);
-    #if WHD_MAP
-        n = mp[2 * t + 1];
-        at = long(mp[2 * t]);
-    #endif
-        k += at * long(c) + long(h * WHD_HD);
-        v += at * long(c) + long(h * WHD_HD);
+        k += long(t) * long(kb) * long(c) + long(h * WHD_HD);
+        v += long(t) * long(kb) * long(c) + long(h * WHD_HD);
         float m = -1e30f;
         float l = 0.0f;
         float4 qv[WHD_N4];
@@ -667,93 +444,6 @@ WHD_MSL := """
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (i == 0) out[at + int(r)] = 1.0f / red[0];
-    }
-
-    // The embedding of token `tk[pos]` at position `pos`.
-    kernel void whd_embed(device const WHD_T *w [[buffer(0)]], device const float *pe [[buffer(1)]], device const int *tk [[buffer(2)]],
-        device float *x [[buffer(3)]], constant int &c [[buffer(4)]], constant int &wat [[buffer(5)]], constant int &pos [[buffer(6)]],
-        uint i [[thread_position_in_grid]]) \{
-        x[i] = float(w[long(wat) + long(tk[pos]) * long(c) + long(i)]) + pe[long(pos) * long(c) + long(i)];
-    }
-
-    // The likeliest token by the logits `lg` that the decoder's rules allow (whisper_run.ail's `wh_filter_logits`) after the tokens
-    // `tk[n0 ..= pos]`, into `tk[pos + 1]`: none of `mask`; times in pairs, never back; a time where the times together are likelier
-    // than any other token.
-    kernel void whd_pick(device const float *lg [[buffer(0)]], device const int *mask [[buffer(1)]], device int *tk [[buffer(2)]],
-        constant int &nv [[buffer(3)]], constant int &ts [[buffer(4)]], constant int &eot [[buffer(5)]], constant int &n0 [[buffer(6)]],
-        constant int &pos [[buffer(7)]], uint i [[thread_position_in_threadgroup]]) \{
-        threadgroup float tv[256];
-        threadgroup int tj[256];
-        threadgroup float sv[256];
-        threadgroup int sj[256];
-        bool last = tk[pos] >= ts;
-        bool pen = pos == n0 || tk[pos - 1] >= ts;
-        int from = ts;
-        for (int p = n0; p <= pos; p++) if (tk[p] >= ts) from = tk[p] + 1;
-        if (last && !pen) from = from - 1;
-        if (last && pen) from = nv;
-        int first = 0;
-        if (last && !pen) first = eot;
-        float a = -1e30f;
-        int aj = first;
-        float b = -1e30f;
-        int bj = from;
-        for (int j = int(i); j < nv; j += 256) \{
-            float l = lg[j];
-            if (j < ts) \{
-                if (j >= first && mask[j] == 0 && l > a) \{
-                    a = l;
-                    aj = j;
-                }
-            } else if (j >= from && l > b) \{
-                b = l;
-                bj = j;
-            }
-        }
-        tv[i] = a;
-        tj[i] = aj;
-        sv[i] = b;
-        sj[i] = bj;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 128; k > 0; k >>= 1) \{
-            if (i < k) \{
-                if (tv[i + k] > tv[i]) \{
-                    tv[i] = tv[i + k];
-                    tj[i] = tj[i + k];
-                }
-                if (sv[i + k] > sv[i]) \{
-                    sv[i] = sv[i + k];
-                    sj[i] = sj[i + k];
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        // The times together: the sum of their exponentials against the likeliest text's.
-        float top = tv[0];
-        int tok = tj[0];
-        float best = sv[0];
-        int bt = sj[0];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s = 0.0f;
-        for (int j = from + int(i); j < nv; j += 256) s += exp(lg[j] - best);
-        sv[i] = s;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k = 128; k > 0; k >>= 1) \{
-            if (i < k) sv[i] += sv[i + k];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (i == 0) \{
-            if (from < nv && best + log(sv[0]) > top) tok = bt;
-            tk[pos + 1] = tok;
-        }
-    }
-
-    // Row `at + t` of `x` (rows of `c` numbers) onto row `mp[2 t] + mp[2 t + 1] - 1` of `b`.
-    kernel void whd_put(device const float *x [[buffer(0)]], device float *b [[buffer(1)]], device const int *mp [[buffer(2)]],
-        constant int &c [[buffer(3)]], constant int &at [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
-        int t = int(i) / c;
-        int j = int(i) % c;
-        b[long(mp[2 * t] + mp[2 * t + 1] - 1) * long(c) + long(j)] = x[long(at + t) * long(c) + long(j)];
     }
 
     // The first `n` numbers of row 0 (of `w`) onto row 1 and on.
