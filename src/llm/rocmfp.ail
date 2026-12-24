@@ -1,0 +1,163 @@
+# The matrix types of ROCmFPX and Super Roc files, written for AMD GPUs and
+# unknown to llama.cpp. The layouts were found from the files by comparing
+# them with the same models in BF16.
+#
+# - GGUF type 101 (ROCmFP4), 17 bytes for 32 weights: 4-bit floats (E2M1),
+#   byte `j` with weight `j` in its low nibble and `16 + j` in its high one,
+#   then the block's scale, an E4M3 byte.
+# - Type 100, 18 bytes: the same with two scales, for weights 0 to 15 and 16
+#   to 31.
+# - Type 103, 33 bytes: 32 signed bytes, then a scale, in halves of the E4M3
+#   byte's value.
+#
+# As with NVFP4 (smallfp.ail), `NAME.scale` may lie beside `NAME.weight`.
+# A 4-bit float is one of 0, 1, 2, 3, 4, 6, 8 and 12 halves, so type 101 is
+# Q5_0 value for value, and type 103 is Q8_0. Type 100 is Q6_K where its
+# scales are 8-bit integers times one power of two, else F16.
+
+ROCM_TYPES := ["ROCMFP4", "ROCMFP4_2", "ROCMFP8"]
+
+## The type that `t` widens to.
+fn rocm_kind(d bytes, t TensorInfo) str
+    if t.dtype == "ROCMFP8"
+        return "Q8_0"
+    if t.dtype == "ROCMFP4"
+        return "Q5_0"
+    if nv_cols(t) % 256 != 0
+        return "F16"
+    rows := nv_rows(t)
+    rb := gguf_nbytes(t.dtype, nv_cols(t))
+    mut u := List[int]()
+    u.reserve(16)
+    for r in 0..rows
+        for sb in 0..nv_cols(t) / 256
+            k := rocm_shift(mut u, d, t.off + r * rb + 144 * sb)
+            q := nv_scale(t, rows, r).abs() * (1 << k.max(0)).to_float() / 1024.0
+            if k < 0 or q > 65504.0 or (q < 1.0 / 65536.0 and q > 0.0 and u.any(|v| v >= 512))
+                return "F16"
+    "Q6_K"
+
+## The 16 scales of the 8 blocks of type 100 at `at`, as `nv_shift`.
+fn rocm_shift(mut u List[int], d bytes, at int) int
+    u.clear()
+    mut all := 0
+    mut top := 0
+    for b in 0..8
+        for h in 0..2
+            v := NV_UNITS[d.u8(at + 18 * b + 16 + h) & 127]
+            u.push(v)
+            all = all | v
+            top = top.max(v)
+    if all == 0
+        return 0
+    mut k := 0
+    while ((all >> k) & 1) == 0
+        k += 1
+    if (top >> k) > 254 then -1 else k
+
+## Rows `r0` to `r1 - 1` of `t` as `t.wide`.
+fn rocm_part(d bytes, t TensorInfo, r0 int, r1 int) List[u8]
+    cols := nv_cols(t)
+    rows := nv_rows(t)
+    rb := gguf_nbytes(t.dtype, cols)
+    mut out := List[u8]()
+    out.reserve((r1 - r0) * gguf_nbytes(t.wide, cols))
+    mut u := List[int]()
+    mut q := List[int]()
+    u.reserve(16)
+    q.reserve(256)
+    for r in r0..r1
+        s := nv_scale(t, rows, r)
+        at := t.off + r * rb
+        if t.wide == "Q6_K"
+            for sb in 0..cols / 256
+                p := at + 144 * sb
+                k := rocm_shift(mut u, d, p)
+                q.clear()
+                for i in 0..16
+                    # A scale of 8 bits is even: half of it, the values doubled.
+                    v := u[i] >> k
+                    m := if v > 127 then 2 else 1
+                    u[i] = v / m
+                    for j in 0..16
+                        q.push(m * NV_VALUES[(d.u8(p + 18 * (i / 2) + j) >> (4 * (i & 1))) & 15])
+                push_q6_k(mut out, s * (1 << k).to_float() / 1024.0, u, q)
+            continue
+        for b in 0..cols / 32
+            if t.dtype == "ROCMFP8"
+                p := at + 33 * b
+                out.push_f16_le(s * NV_UNITS[d.u8(p + 32) & 127].to_float() / 1024.0)
+                for j in 0..32
+                    out.push(d.u8(p + j).to_u8())
+            elif t.dtype == "ROCMFP4"
+                p := at + 17 * b
+                out.push_f16_le(s * NV_UNITS[d.u8(p + 16) & 127].to_float() / 1024.0)
+                mut high := 0
+                q.clear()
+                for j in 0..16
+                    c := d.u8(p + j)
+                    lo := NV_VALUES[c & 15] + 16
+                    hi := NV_VALUES[c >> 4] + 16
+                    high = high | ((lo >> 4) << j) | ((hi >> 4) << (16 + j))
+                    q.push((lo & 15) | ((hi & 15) << 4))
+                for j in 0..4
+                    out.push(((high >> (8 * j)) & 255).to_u8())
+                for v in q
+                    out.push(v.to_u8())
+            else
+                p := at + 18 * b
+                for i in 0..32
+                    v := NV_VALUES[(d.u8(p + (i & 15)) >> (4 * (i / 16))) & 15]
+                    out.push_f16_le(s * (NV_UNITS[d.u8(p + 16 + i / 16) & 127] * v).to_float() / 1024.0)
+    out
+
+## A matrix of `blocks` blocks of `dtype` whose scale bytes go up from `s`,
+## and its weights by the description above.
+fn rocm_test_matrix(dtype str, blocks int, s int)(List[u8], List[float])
+    small := [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    mut b := List[u8]()
+    mut w := List[float]()
+    for k in 0..blocks
+        code := |j int| (j * 37 + k * 11 + 5) & 255
+        s0 := e4m3(s + k % 9)
+        s1 := e4m3(s + (k * 5) % 9)
+        for j in 0..(if dtype == "ROCMFP8" then 32 else 16)
+            b.push(code(j).to_u8())
+        b.push((s + k % 9).to_u8())
+        if dtype == "ROCMFP4_2"
+            b.push((s + (k * 5) % 9).to_u8())
+        for i in 0..32
+            if dtype == "ROCMFP8"
+                c := code(i)
+                w.push((if c > 127 then c - 256 else c).to_float() * s0 / 2.0)
+            else
+                c := if i < 16 then code(i) & 15 else code(i - 16) >> 4
+                v := small[c & 7] * (if i >= 16 and dtype == "ROCMFP4_2" then s1 else s0)
+                w.push(if c > 7 then -v else v)
+    (b, w)
+
+@test fn rocm_matrices_keep_every_weight() !
+    for dtype, s, wide in [
+        ("ROCMFP4", 1, "Q5_0"),
+        ("ROCMFP4", 60, "Q5_0"),
+        ("ROCMFP4_2", 1, "Q6_K"),
+        ("ROCMFP4_2", 20, "Q6_K"),
+        ("ROCMFP8", 1, "Q8_0"),
+        ("ROCMFP8", 30, "Q8_0"),
+    ]
+        raw, w := rocm_test_matrix(dtype, 32, s)
+        assert_eq(raw.len(), gguf_nbytes(dtype, 1024))
+        d, g := nv_test_file(dtype, [2, 512], raw, [0.25])
+        dt, got := nv_test_rows(d, g)?
+        assert_eq(dt, wide)
+        assert(got == [v * 0.25 for v in w])
+
+@test fn rocm_scales_far_apart_become_f16() !
+    mut raw, w := rocm_test_matrix("ROCMFP4_2", 16, 1)
+    # The last block's scales: 1 / 512 and 15.
+    raw[raw.len() - 2] = 1.to_u8()
+    raw[raw.len() - 1] = 86.to_u8()
+    d, g := nv_test_file("ROCMFP4_2", [1, 512], raw, [1.0])
+    dt, got := nv_test_rows(d, g)?
+    assert_eq(dt, "F16")
+    assert(got[0..480] == w[0..480])

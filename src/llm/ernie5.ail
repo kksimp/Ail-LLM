@@ -1,0 +1,263 @@
+# ERNIE 5.5 Flash (`ernie5_5`): DeepSeek V4's streams and compressed
+# attention beside latent attention with a lightning indexer, both with an
+# output gate and a mix of the heads, and Kimi K3's latent experts with two
+# routers.
+#
+# The hidden state is `hyper_connection.count` streams, DeepSeek V4's
+# (ds4.ail, `G5`) but for their norms, which add the epsilon to the root
+# mean square (`G5.eout`).
+#
+# A layer whose `attention.compress_ratios` entry is not 0 is DeepSeek V4's
+# compressed attention (`ds4_heads_k`: a window and every complete block,
+# with sinks). The others are DeepSeek 3.2's latent attention in the
+# absorbed form (mla.ail) with its indexer (dsa.ail) and sinks, turned
+# plainly by `rope.freq_base`; YaRN is the compressed layers' alone.
+#
+# In both the heads' outputs are mixed, head i's being
+# `sum_j attn_vha[i, j] head_j`, and the sigmoid of `attn_gate` of the
+# normed query latent multiplies an intermediate output: the groups'
+# (`attn_output_a`'s) on a compressed layer, the mixed heads on a latent one.
+# (A compressed layer's heads are mixed after they are turned back: every
+# head turns alike, so the order does not matter.)
+#
+# The MLPs use SiTU; the experts are Kimi K3's (`k3_moe_k`: a latent width,
+# the shared expert at full width). `ffn_gate_inp` stacks two routers, and
+# an expert's probability is the sum of its two sigmoids (moe.ail
+# `moe_probs`); the picked weights, normalised, are scaled by the expert's
+# `exp_scale`. The logits go through `multimax` (`Config.multimax`).
+#
+# A pass's tokens run together in `ern_steps`, one token too.
+
+pub struct Ernie5
+    ## The streams, the angles and the geometry of the compressed layers
+    ## (`Ds4.layers` is empty).
+    d4 Ds4
+    ## Each compressed layer's own matrices; `none` for a latent one.
+    hca List[Ds4Layer?]
+    ## Each layer's head mix, `heads * heads` row by row.
+    mix List[List[float]]
+    ## The latent layers' indexers.
+    dsa Dsa
+    ## SiTU's numbers and the experts' latent norms.
+    k3 K3
+
+## Whether `m` is ERNIE 5.5.
+fn is_ern(m Model) bool
+    m.ern != none
+
+## The numbers a position of layer `li`'s history: a compressed layer's row
+## (`ds4_row`), a latent layer's indexer key.
+fn ern_row(er Ernie5, li int) int
+    if er.hca[li] != none then ds4_row(er.d4) else er.dsa.idim
+
+## The heads `a` (`nh` of one width) mixed by `mix`.
+fn ern_mix(a List[float], mix List[float], nh int) List[float]
+    [ern_mix_head(a, mix, nh, i) par for i in 0..nh].flatten()
+
+## The mixed head `i` of `ern_mix`.
+fn ern_mix_head(a List[float], mix List[float], nh int, i int) List[float]
+    w := a.len() / nh
+    mut out := [0.0 for _i in 0..w]
+    for j in 0..nh
+        c := mix[i * nh + j]
+        for f in 0..w
+            out[f] = out[f] + c * a[j * w + f]
+    out
+
+## `a` times the sigmoid of `g`, number by number.
+fn ern_gated(a List[float], g List[float]) List[float]
+    [a[i] * sigmoid(g[i]) for i in 0..a.len()]
+
+## Feeds `toks` from `c.pos` in one pass and returns what the final norm
+## reads of each.
+fn ern_steps(m Model, er Ernie5, mut c Cache, toks List[int]) List[List[float]]
+    cfg := m.cfg
+    eps := cfg.eps
+    g5 := er.d4.hc
+    nt := toks.len()
+    p0 := c.pos
+    mut xss := List[List[List[float]]]()
+    for t in 0..nt
+        e := embed_row(m, toks[t])
+        xss.push([e for _s in 0..g5.hc])
+    for li in 0..cfg.n_layers
+        l := m.layers[li]
+        gl := g5.layers[li]
+        curs, posts, mixes := g5_pre_k(m, g5, gl.afn, gl.ab, gl.asc, xss)
+        hs := [rms(curs[ti], l.ln1, eps) par for ti in 0..curs.len()]
+        atts := if dl := er.hca[li] then ern_hca_k(
+            m,
+            er,
+            dl,
+            l,
+            li,
+            hs,
+            c.conv[li],
+            hist_form(c),
+            p0,
+        ) else ern_mla_k(m, er, l, li, hs, mut c)
+        xss = [g5_post(atts[t], xss[t], posts[t], mixes[t]) par for t in 0..nt]
+        curs2, posts2, mixes2 := g5_pre_k(m, g5, gl.ffn, gl.fb, gl.fsc, xss)
+        h2s := [rms(curs2[ti], l.ln2, eps) par for ti in 0..curs2.len()]
+        fs := if mo := l.moe then k3_moe_k(
+            m,
+            er.k3,
+            mo,
+            er.k3.layers[li],
+            h2s,
+        ) else ern_dense_k(m, er, l, h2s)
+        xss = [g5_post(fs[t], xss[t], posts2[t], mixes2[t]) par for t in 0..nt]
+    c.pos += nt
+    g5_out_k(m, g5, xss)
+
+## The dense MLP of a pass's normed inputs `h2s`, with SiTU.
+fn ern_dense_k(m Model, er Ernie5, l Layer, h2s List[List[float]]) List[List[float]]
+    gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2s)
+    acts := [k3_situ(er.k3, gu[0][t], gu[1][t]) par for t in 0..h2s.len()]
+    matvecs_k(m.d, [l.down], m.bf, acts)[0]
+
+## The gate's products of a pass's normed query latents.
+fn ern_gate_k(m Model, l Layer, qrs List[List[float]]) List[List[float]]
+    g := l.att_gate.first() else unreachable("ernie5_5: an attention without a gate")
+    matvecs_k(m.d, [g], m.bf, qrs)[0]
+
+## A compressed layer's attention of a pass's normed inputs `hs` from
+## position `p0`.
+fn ern_hca_k(
+    m Model,
+    er Ernie5,
+    dl Ds4Layer,
+    l Layer,
+    li int,
+    hs List[List[float]],
+    hc ref ConvHist,
+    hf int,
+    p0 int,
+) List[List[float]]
+    d4 := er.d4
+    nt := hs.len()
+    outs, qrs := ds4_heads_k(m, d4, dl, l, hs, hc, hf, p0)
+    gts := ern_gate_k(m, l, qrs)
+    mix := er.mix[li]
+    mixed := [ern_mix(o, mix, m.cfg.n_heads) for o in outs]
+    ys := group_rows_k(m, dl.oa, dl.oa_dt, d4.groups, d4.orank, mixed)
+    matvecs_k(m.d, [dl.ob], m.bf, [ern_gated(ys[t], gts[t]) par for t in 0..nt])[0]
+
+## A latent layer's attention of a pass's normed inputs `hs` from `c.pos`
+## (not yet moved): `dsa_att_k` with the mix and the gate of the query
+## latent.
+fn ern_mla_k(
+    m Model,
+    er Ernie5,
+    l Layer,
+    li int,
+    hs List[List[float]],
+    mut c Cache,
+) List[List[float]]
+    nt := hs.len()
+    p0 := c.pos
+    d := er.dsa
+    a := l.mla else unreachable("ernie5_5: a layer without attention")
+    ix := d.layers[li] else unreachable("ernie5_5: a latent layer without an indexer")
+    mut css := List[List[float]]()
+    mut sns := List[List[float]]()
+    for t in 0..nt
+        cs, sn := ds4_angles(m.inv_freq, p0 + t)
+        css.push(cs)
+        sns.push(sn)
+    first := matvecs_k(m.d, [a.q[0], a.kv_a], m.bf, hs)
+    le := mla_eps(m, a)
+    qrs := [rms(x, a.q_norm, le) par for x in first[0]]
+    gts := ern_gate_k(m, l, qrs)
+    qs0 := mla_q_absorbed_k(m, a, matvecs_k(m.d, [a.q[1]], m.bf, qrs)[0])
+    kvas := first[1]
+    kvs := [mla_kv_absorbed(m, a, kvas[t]) par for t in 0..nt]
+    qs := [dsa_q(m, l, a, qs0[t], css[t], sns[t], p0 + t + 1) par for t in 0..nt]
+    ks := [dsa_k(m, l, kvs[t][0], css[t], sns[t]) par for t in 0..nt]
+    for t in 0..nt
+        kv_add1(mut c.kv[li], ks[t], kvs[t][1], m)
+    mut sels := [List[int]() for _t in 0..nt]
+    dsa_picks(m, d, ix, a, l, hs, css, sns, c.conv[li], c.f16, p0, mut sels)
+    kv := c.kv[li]
+    dense := [t for t in 0..nt if sels[t].is_empty()]
+    dh := dsa_heads_k(m, l, qs, kv, dense, p0)
+    mut di := 0
+    mut atts := List[List[float]]()
+    for t in 0..nt
+        if di < dense.len() and dense[di] == t
+            atts.push(dh[di])
+            di += 1
+        else
+            atts.push(dsa_attend(m, d.top_k, l, qs[t], kv, sels[t], p0 + t + 1))
+    vs := att_out_k(m, l, atts)
+    mix := er.mix[li]
+    mixed := [ern_mix(v, mix, a.nh) for v in vs]
+    matvecs_k(m.d, [l.o], m.bf, [ern_gated(mixed[t], gts[t]) par for t in 0..nt])[0]
+
+## ERNIE 5.5's own parts, layer by layer; `hd` and `n_rot` the latent
+## cache's row and the rotated features of `m`'s loader.
+fn gload_ern(d bytes, g Gguf, arch str, n_layers int, heads int, n_rot int) Ernie5 ! Fail
+    ratios := meta_layers(d, g, "{arch}.attention.compress_ratios", n_layers, [])?
+    if ratios.len() != n_layers
+        return Fail(msg: "{arch}.attention.compress_ratios: {ratios.len()} entries for {n_layers} layers")
+    if ratios.any(|r| r < 0 or r == 1 or r == 4)
+        return Fail(msg: "{arch}: a compression ratio of 1 or 4 is not supported yet")
+    chd := meta_int(g, "{arch}.attention.key_length_swa")?
+    mut hca := List[Ds4Layer?]()
+    mut mixes := List[List[float]]()
+    mut g5l := List[G5Layer]()
+    for i in 0..n_layers
+        p := "blk.{i}"
+        comp := ratios[i] > 0
+        if comp != g.tensors.contains("{p}.attn_output_a.weight")
+            return Fail(msg: "{p}: its matrices do not fit a compression ratio of {ratios[i]}")
+        mix := gvec(d, g, "{p}.attn_vha.weight")?
+        if mix.len() != heads * heads
+            return Fail(msg: "{p}.attn_vha: {mix.len()} numbers for {heads} heads")
+        mixes.push(mix)
+        if comp
+            dl := gload_ds4_layer(d, g, p, ratios[i], [])?
+            if dl.qb.rows != heads * chd or dl.kv.rows != chd
+                return Fail(msg: "{p}: compressed attention shapes do not match {heads} heads of {chd}")
+            hca.push(dl)
+        else
+            hca.push(none)
+        g5l.push(gload_ds4_streams(d, g, p)?)
+    # A layer's indexer is dsa.ail's; only the latent layers have one.
+    ds := gload_dsa(
+        d,
+        g,
+        arch,
+        n_layers,
+        [if r > 0 then 0 else 1 for r in ratios],
+        0.000001,
+    )? else return Fail(msg: "{arch}: no attention.indexer.top_k")
+    for i in 0..n_layers
+        if hca[i] == none and ds.layers[i] == none
+            return Fail(msg: "blk.{i}: latent attention without an indexer is not supported yet")
+    mut d4 := gload_ds4_nums(d, g, arch, chd, n_rot, 0, [], g5l)?
+    d4.hc.eout = true
+    d4.hc.hout = true
+    Ernie5(d4: d4, hca: hca, mix: mixes, dsa: ds, k3: gload_k3(d, g, arch, n_layers)?)
+
+## ERNIE 5.5's limits on the logits (`logit_multimax`, `[r0, r1, r2, r3, t0,
+## t1, t2, t3]`): `x` plus `t0 relu(r0 - x) + t1 relu(x - r1)
+## + t2 relu(r2 - x)^2 + t3 relu(x - r3)^2`.
+fn multimax(x float, w List[float]) float
+    a := (w[0] - x).max(0.0)
+    b := (x - w[1]).max(0.0)
+    e := (w[2] - x).max(0.0)
+    f := (x - w[3]).max(0.0)
+    x + w[4] * a + w[5] * b + w[6] * e * e + w[7] * f * f
+
+@test fn multimax_bends_only_past_its_ranges()
+    w := [-2.0, 3.0, -4.0, 5.0, 0.5, -0.25, 0.1, -0.05]
+    assert_eq(multimax(1.0, w), 1.0)
+    assert_eq(multimax(-3.0, w), -2.5)
+    assert_eq(multimax(4.0, w), 3.75)
+    # Past both: 7 - 0.25 * 4 - 0.05 * 4.
+    assert((multimax(7.0, w) - 5.8).abs() < 1e-12)
+
+@test fn the_head_mix_reads_its_matrix_by_rows()
+    # Two heads of two numbers: head 0 gets half of head 1.
+    assert_eq(ern_mix([1.0, 2.0, 10.0, 20.0], [1.0, 0.5, 0.0, 1.0], 2), [6.0, 12.0, 10.0, 20.0])

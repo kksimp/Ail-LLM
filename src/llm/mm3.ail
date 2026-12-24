@@ -18,6 +18,11 @@
 # Past the top blocks every key head picks its own positions; while they
 # cover every block, the attention is the plain one. A token runs alone
 # (`mm3_step`), or a pass of tokens together (`mm3_steps`).
+#
+# Maxwell V1 (maxwell.ail) has the same attention with the first
+# `attention.indexer.prefix_blocks` blocks always read too, its `top_k` the
+# blocks beside the fixed ones, and every position read by the queries before
+# `attention.indexer.dense_prefix_tokens`.
 
 pub struct Mm3Layer
     q QLin
@@ -31,12 +36,23 @@ pub struct Mm3
     nih int
     idim int
     blk int
+    ## The blocks a query reads, the fixed ones among them.
     top int
     local int
+    ## The first blocks, always read, and the first position whose query
+    ## reads only its picks.
+    pre int = 0
+    dense int = 0
+    ## Maxwell V1's streams (maxwell.ail), `none` for MiniMax-M3.
+    hc G5? = none
 
-## Whether `m` is MiniMax-M3.
+## Whether `m` is MiniMax-M3 or Maxwell V1.
 fn is_mm3(m Model) bool
     m.mm3 != none
+
+## Whether the query at position `pos` leaves some blocks out.
+fn mm3_sparse(m3 Mm3, pos int) bool
+    pos >= m3.dense and pos / m3.blk + 1 > m3.top
 
 ## Feeds token `tok` at position `c.pos` through MiniMax-M3 and returns the
 ## last hidden state (before the final norm).
@@ -91,8 +107,7 @@ fn mm3_att(
     mut ik := rms(matvec(m.d, ix.k, m.bf, h), ix.kn, cfg.eps)
     rope_part(mut ik, 1, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
     hc.v.extend(if f16 then f16_vals(ik, 0, ik.len()) else ik)
-    nblk := (n + m3.blk - 1) / m3.blk
-    if nblk <= m3.top
+    if not mm3_sparse(m3, pos)
         return mm3_out(m, l, q, kv, n)
     mut iq := matvec(m.d, ix.q, m.bf, h)
     iq = [rms(iq[g * m3.idim..(g + 1) * m3.idim], ix.qn, cfg.eps) for g in 0..m3.nih].flatten()
@@ -139,8 +154,8 @@ fn mm3_heads(m Model, l Layer, q List[float], kv List[ref KvBlock], n int) List[
 
 ## The positions (in order) of the `top` best blocks of the `n` positions
 ## for indexer query `iq` over the keys `hc` (a block's score its best
-## position's `iq . key`; the last `local` blocks first; ties to the
-## earlier block).
+## position's `iq . key`; the first `pre` and the last `local` blocks
+## first; ties to the earlier block).
 fn mm3_pick(m3 Mm3, iq List[float], hc ref ConvHist, n int) List[int]
     d := m3.idim
     keys := hc.v
@@ -154,10 +169,11 @@ fn mm3_pick(m3 Mm3, iq List[float], hc ref ConvHist, n int) List[int]
                 s += iq[i] * keys[t * d + i]
             if t == b * m3.blk or s > best
                 best = s
-        bs.push(best)
-    # The last `local` blocks rank first (llama.cpp adds 1e30 to them).
+        # A score that is no number (broken weights) ranks last.
+        bs.push(if best.is_nan() then -1.0e300 else best)
+    # The fixed blocks rank first (llama.cpp adds 1e30 to them).
     last := (n - 1) / m3.blk
-    bf := [if b > last - m3.local then bs[b] + 1e30 else bs[b] for b in 0..nblk]
+    bf := [if b < m3.pre or b > last - m3.local then bs[b] + 1e30 else bs[b] for b in 0..nblk]
     picked := top_of(bf, m3.top)
     mut out := List[int]()
     for b in picked
@@ -188,13 +204,18 @@ fn gload_mm3(d bytes, g Gguf, arch str, n_layers int, lead int) Mm3 ! Fail
     blk := meta_int(g, "{arch}.attention.indexer.block_size")?
     if blk <= 0
         return Fail(msg: "{arch}.attention.indexer.block_size: {blk}")
+    local := if v := g.meta.get("{arch}.attention.indexer.local_blocks") then v.i else 0
+    pre := if v := g.meta.get("{arch}.attention.indexer.prefix_blocks") then v.i else 0
+    top := meta_int(g, "{arch}.attention.indexer.top_k")?
     Mm3(
         layers: ls,
         nih: nih,
         idim: meta_int(g, "{arch}.attention.indexer.key_length")?,
         blk: blk,
-        top: meta_int(g, "{arch}.attention.indexer.top_k")?,
-        local: if v := g.meta.get("{arch}.attention.indexer.local_blocks") then v.i else 0,
+        # Maxwell counts the picked blocks alone.
+        top: if pre > 0 then top + pre + local else top,
+        local: local,
+        pre: pre,
     )
 
 ## Feeds `toks` at `c.pos..` through MiniMax-M3 together and returns each
@@ -213,55 +234,7 @@ fn mm3_steps(m Model, m3 Mm3, mut c Cache, toks List[int]) List[List[float]]
     for li in 0..cfg.n_layers
         l := m.layers[li]
         hs := [rms(xs[ti], l.ln1, cfg.eps) par for ti in 0..xs.len()]
-        mut qkv := layer_qkv_k(m, l, hs, mut no)
-        vs := qkv.pop() else []
-        ks0 := qkv.pop() else []
-        qs0 := qkv.pop() else []
-        qks := [glim_qk(m, l, qs0[t], ks0[t], p0 + t, cs[t], sn[t]) par for t in 0..nt]
-        for t in 0..nt
-            kv_add1(mut c.kv[li], qks[t].1, vs[t], m)
-        kv := c.kv[li]
-        mut pre := List[List[float]]()
-        if ix := m3.layers[li]
-            hc := c.conv[li]
-            iks := matvecs_k(m.d, [ix.k], m.bf, hs)[0]
-            for t in 0..nt
-                lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
-                mut ik := rms(iks[t], ix.kn, cfg.eps)
-                rope_part(mut ik, 1, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
-                hc.v.extend(if c.f16 then f16_vals(ik, 0, ik.len()) else ik)
-            # The indexer's queries only where a token's blocks outnumber
-            # `top` (as `mm3_att` makes them).
-            sparse := [((p0 + t + 1) + m3.blk - 1) / m3.blk > m3.top for t in 0..nt]
-            mut si := List[int]()
-            for t in 0..nt
-                if sparse[t]
-                    si.push(t)
-            iqs := if si.is_empty() then List[List[float]]() else matvecs_k(
-                m.d,
-                [ix.q],
-                m.bf,
-                [hs[t] for t in si],
-            )[0]
-            mut at := 0
-            for t in 0..nt
-                n := p0 + t + 1
-                if not sparse[t]
-                    pre.push(mm3_heads(m, l, qks[t].0, kv, n))
-                    continue
-                lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
-                mut iq := [
-                    rms(iqs[at][g * m3.idim..(g + 1) * m3.idim], ix.qn, cfg.eps)
-                    for g in 0..m3.nih
-                ].flatten()
-                at += 1
-                rope_part(mut iq, m3.nih, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
-                sels := [mm3_pick(m3, iq[g * m3.idim..(g + 1) * m3.idim], hc, n) for g in 0..m3.nih]
-                q := qks[t].0
-                pre.push([mm3_group(m, l, q, kv, sels[g], g) par for g in 0..cfg.n_kv].flatten())
-        else
-            pre = [mm3_heads(m, l, qks[t].0, kv, p0 + t + 1) for t in 0..nt]
-        os := matvecs_k(m.d, [l.o], m.bf, pre)[0]
+        os := mm3_att_k(m, m3, l, li, hs, mut c, p0, cs, sn, mut no)
         x1s := [glim_add(xs[t], os[t], cfg.dim) par for t in 0..nt]
         h2s := [rms(x1s[ti], l.ln2, cfg.eps) par for ti in 0..x1s.len()]
         mut fs := List[List[float]]()
@@ -274,3 +247,69 @@ fn mm3_steps(m Model, m3 Mm3, mut c Cache, toks List[int]) List[List[float]]
         xs = [glim_add(x1s[t], fs[t], cfg.dim) par for t in 0..nt]
     c.pos += nt
     xs
+
+## The attention of layer `li` for a pass's normed inputs `hs` from position
+## `p0`, `cs` and `sn` each token's angles: `mm3_att` for all the tokens.
+fn mm3_att_k(
+    m Model,
+    m3 Mm3,
+    l Layer,
+    li int,
+    hs List[List[float]],
+    mut c Cache,
+    p0 int,
+    cs List[List[float]],
+    sn List[List[float]],
+    mut no List[int],
+) List[List[float]]
+    cfg := m.cfg
+    nt := hs.len()
+    mut qkv := layer_qkv_k(m, l, hs, mut no)
+    vs := qkv.pop() else []
+    ks0 := qkv.pop() else []
+    qs0 := qkv.pop() else []
+    qks := [glim_qk(m, l, qs0[t], ks0[t], p0 + t, cs[t], sn[t]) par for t in 0..nt]
+    for t in 0..nt
+        kv_add1(mut c.kv[li], qks[t].1, vs[t], m)
+    kv := c.kv[li]
+    mut pre := List[List[float]]()
+    if ix := m3.layers[li]
+        hc := c.conv[li]
+        iks := matvecs_k(m.d, [ix.k], m.bf, hs)[0]
+        for t in 0..nt
+            lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
+            mut ik := rms(iks[t], ix.kn, cfg.eps)
+            rope_part(mut ik, 1, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
+            hc.v.extend(if c.f16 then f16_vals(ik, 0, ik.len()) else ik)
+        # The indexer's queries only where a token leaves some blocks out
+        # (as `mm3_att` makes them).
+        sparse := [mm3_sparse(m3, p0 + t) for t in 0..nt]
+        mut si := List[int]()
+        for t in 0..nt
+            if sparse[t]
+                si.push(t)
+        iqs := if si.is_empty() then List[List[float]]() else matvecs_k(
+            m.d,
+            [ix.q],
+            m.bf,
+            [hs[t] for t in si],
+        )[0]
+        mut at := 0
+        for t in 0..nt
+            n := p0 + t + 1
+            if not sparse[t]
+                pre.push(mm3_heads(m, l, qks[t].0, kv, n))
+                continue
+            lc, ls := layer_rot(m, l, p0 + t, cs[t], sn[t])
+            mut iq := [
+                rms(iqs[at][g * m3.idim..(g + 1) * m3.idim], ix.qn, cfg.eps)
+                for g in 0..m3.nih
+            ].flatten()
+            at += 1
+            rope_part(mut iq, m3.nih, m3.idim, cfg.n_rot.min(m3.idim), lc, ls)
+            sels := [mm3_pick(m3, iq[g * m3.idim..(g + 1) * m3.idim], hc, n) for g in 0..m3.nih]
+            q := qks[t].0
+            pre.push([mm3_group(m, l, q, kv, sels[g], g) par for g in 0..cfg.n_kv].flatten())
+    else
+        pre = [mm3_heads(m, l, qks[t].0, kv, p0 + t + 1) for t in 0..nt]
+    matvecs_k(m.d, [l.o], m.bf, pre)[0]

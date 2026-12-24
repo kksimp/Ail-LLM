@@ -296,6 +296,9 @@ fn moe_probs(mo Moe, lg List[float]) List[float]
     if mo.gating == GATE_SOFTMAX
         return softmax_of(lg)
     if mo.gating == GATE_SIGMOID
+        if lg.len() > mo.n
+            # Several routers, one after the other: an expert's sum (ERNIE 5.5).
+            return [[sigmoid(lg[e + r * mo.n]) for r in 0..lg.len() / mo.n].fold(0.0, |s, x| s + x) for e in 0..mo.n]
         return [sigmoid(a) for a in lg]
     if mo.gating == GATE_SQRT_SOFTPLUS
         return [softplus(a).sqrt() for a in lg]
@@ -484,6 +487,7 @@ pub fn moe_fwd(m Model, mo Moe, x List[float], x0 List[float]) List[float]
     ids, w := moe_pick(mo, lg)
     if m.pf_probe
         pf_pick(ids)
+    moe_ask(m, mo, ids)
     moe_run(m, mo, lg, ids, w, x)
 
 ## The experts `ids` with weights `w` (and the shared expert) for input `x`;
@@ -851,6 +855,11 @@ fn moe_tokens_in(
             ta.push(a)
             tb.push(b)
             a = b
+    # Every expert of the pass asked for in the tasks' order, beside them.
+    asks := moe_asks(m, mo, [e for e in 0..mo.n if toks[e].len() > 0])
+    asker := TaskGroup[int]()
+    if asks.len() > 0
+        asker.add(spawn ask_all(m.d, asks))
     # In the 8-bit mode each token's input is packed once for every expert's
     # gate and up (`pk`), not once a pick.
     pk := if packed then [
@@ -892,9 +901,10 @@ fn moe_long() int
     ((env.get("AIL_LLM_MOE_LONG") else "").to_int() else MOE_LONG).max(16).min(MOE_SLOT)
 
 ## Whether `mo`'s experts, packed once a token (`packed_ok`), are all on kernels that take more than 16 tokens a call:
-## the I-quants' (type.bytes.73, type.bytes.74), and Q6_K's at one scale a super-block (type.bytes.80).
+## the I-quants' (type.bytes.73, type.bytes.74), Q6_K's at one scale a super-block (type.bytes.80), and
+## IQ3_S as Q4_K (`QLin.q4o`, type.bytes.104).
 fn long_ok(mo Moe) bool
-    [mo.gate, mo.up, mo.down].all(|q| iq_lanes_ok(q) or q6sb(q))
+    [mo.gate, mo.up, mo.down].all(|q| iq_lanes_ok(q) or q6sb(q) or (q.q4o and q.act8))
 
 ## `moe_sum` for token `j` of `moe_tokens`: its picks' outputs from the
 ## tasks' `ys` (`at`), the shared expert's `sh[j]` where there is one.
@@ -1275,6 +1285,8 @@ MOE_PASS := 128
 ## 1,027 and 958 MiB in Q4_K_M, 857 and 774 in IQ3_XS, 944 and 867 in IQ4_XS,
 ## 617 and 517 in IQ2_XXS, the prompt no slower beyond the noise.
 fn moe_pass(m Model) int
+    if m.moe_long_pass > 0
+        return m.moe_long_pass
     if not m.act8
         return MOE_PASS
     mut n := MOE_PASS
@@ -1435,11 +1447,12 @@ MOE_NORM_ARCHS := [
     "kimi-linear",
     "maion-coder",
     "rnd1",
+    "olala",
 ]
 
 fn moe_norm(g Gguf, arch str) bool
     # An MLX directory's own (`norm_topk_prob`), as mlx-lm reads it.
-    if g.mlx_xo.len() > 0
+    if g.mlx_xo.len() > 0 or g.meta.contains("mlx.fp_experts")
         return if v := g.meta.get("{arch}.expert_weights_norm") then v.i != 0 else false
     if MOE_NORM_ARCHS.contains(arch)
         return true
@@ -1456,7 +1469,7 @@ fn moe_act_of(arch str) int
         return MOE_RELU
     if arch == "grok" or arch == "gemma4"
         return MOE_GELU
-    if arch == "nemotron_h_moe"
+    if arch == "nemotron_h_moe" or arch == "olala"
         return MOE_RELU_SQR
     if arch == "nemochonk"
         return MOE_RELU_SAT
@@ -1489,21 +1502,27 @@ fn meta_layer_int(d bytes, g Gguf, key str, i int) int ! Fail
     v := g.meta.get(key) else return Fail(msg: "the GGUF metadata has no {key}")
     if v.ty == 9
         xs := gguf_ints(d, v)?
+        if i >= xs.len()
+            return Fail(msg: "{key}: {xs.len()} values, none for layer {i}")
         return xs[i]
     v.i
 
 ## The experts' output scales of layer prefix `p` (`Moe.exp_scale`): one a
 ## expert, or one for all of them.
 fn gexp_scale(d bytes, g Gguf, p str, n int) List[float] ! Fail
-    sc := gvec_opt(d, g, "{p}.ffn_down_exps.scale")?
+    mut sc := gvec_opt(d, g, "{p}.ffn_down_exps.scale")?
+    if sc.is_empty()
+        # ERNIE 5.5's.
+        sc = gvec_opt(d, g, "{p}.exp_scale.weight")?
     if sc.len() == 1
         return [sc[0] for _e in 0..n]
     if not sc.is_empty() and sc.len() != n
         return Fail(msg: "{p}.ffn_down_exps.scale: {sc.len()} scales for {n} experts")
     sc
 
-## The router of layer prefix `p`.
-fn grouter(d bytes, g Gguf, p str, n int) Router ! Fail
+## The router of layer prefix `p` for `n0` experts; `nr` routers stacked.
+fn grouter(d bytes, g Gguf, p str, n0 int, nr int) Router ! Fail
+    n := n0 * nr
     name := "{p}.ffn_gate_inp"
     t := need(g.tensors, "{name}.weight")?
     if t.shape.len() != 2 or t.shape[0] != n
@@ -1584,7 +1603,7 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
         used: used,
         ffn: ffn,
         dim: dim,
-        router: grouter(d, g, p, n)?,
+        router: grouter(d, g, p, n, if arch == "ernie5_5" then 2 else 1)?,
         gate: gate,
         up: up,
         down: down,
@@ -1630,7 +1649,7 @@ fn gmoe(d bytes, g Gguf, arch str, p str, i int, wd int) Moe ! Fail
         ch: ch,
         ch_dt: ch_dt,
         ch_n: ch_n,
-        ch_ffn: if ch.len() == 3 then ch[0].rows / ch_n else 0,
+        ch_ffn: if ch.len() == 3 then ch[0].rows / ch_n.max(1) else 0,
         ch_group: if v := g.meta.get("{arch}.experts_per_group") then v.i else 1,
         ch_scale: meta_float(g, "{arch}.expert_group_scale", 1.0),
         xo: g.mlx_xo.get(p) else [],

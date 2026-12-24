@@ -1,5 +1,6 @@
 use std.env
 use std.gpu
+use std.gpu.kquant
 use std.gpu.token as gtk
 use std.time
 
@@ -71,7 +72,8 @@ fn std_cfg(m Model, planes int, maxn int) gtk.TokenCfg
         ffn: c.ffn,
         layers: c.n_layers,
         vocab: m.head.rows,
-        group: if std_kq(m) then 64 else c.group,
+        group: if not std_kq(m) then c.group elif c.dim % 64 == 0
+            and c.ffn % 64 == 0 then 64 else 32,
         maxn: maxn,
         planes: planes,
         sfmt: if not std_kq(m) and m.bf[0x3f80] == 1.0 then 1 else 0,
@@ -95,7 +97,7 @@ fn std_cfg_plan(m Model, p StdPlan, planes int, maxn int) gtk.TokenCfg
         nh: c.n_heads,
         nkv: c.n_kv,
         hd: c.hd,
-        ffn: c.ffn,
+        ffn: std_ffn(m),
         layers: c.n_layers,
         vocab: m.head.rows,
         group: 64,
@@ -131,25 +133,80 @@ fn std_part(m Model, q QLin) gtk.QPart
         bias: q.bias,
     )
 
-## Whether every matrix of `m` is a GGUF Q4_K or Q6_K one: the K-quant
-## products of std.gpu.53 (the float modes only), the blocks as the file
-## holds them.
+## std.gpu.token's number of the GGUF format `fmt` (std.gpu.53), 0 for one it
+## has no products for (the I-quants, the ternary ones).
+fn std_fmt(fmt int) int
+    # By FMT_MLX, Q4_0, Q8_0, Q6_K, Q4_K, Q5_K, Q3_K, Q2_K, F16, F32, BF16,
+    # Q4_1, Q5_1, MXFP4 and Q5_0 (gq.ail).
+    codes := [0, 40, 8, 6, 4, 5, 3, 2, 16, 32, 17, 41, 51, 48, 50]
+    if fmt < codes.len() then codes[fmt] else 0
+
+@test fn std_fmt_names_the_formats()
+    assert_eq(
+        [
+            FMT_Q4_K,
+            FMT_Q6_K,
+            FMT_Q8_0,
+            FMT_Q5_K,
+            FMT_Q3_K,
+            FMT_Q2_K,
+            FMT_F16,
+            FMT_BF16,
+            FMT_F32,
+        ].map(|f| std_fmt(f)),
+        [4, 6, 8, 5, 3, 2, 16, 17, 32],
+    )
+    assert_eq(
+        [FMT_Q4_0, FMT_Q4_1, FMT_Q5_0, FMT_Q5_1, FMT_MXFP4].map(|f| std_fmt(f)),
+        [40, 41, 50, 51, 48],
+    )
+    assert_eq([FMT_MLX, FMT_IQ4_XS, FMT_IQ1_M].map(|f| std_fmt(f)), [0, 0, 0])
+
+## The matrices of layer `l`: with experts, theirs and the shared expert's in
+## place of the MLP's.
+fn std_mats(l Layer) List[QLin]
+    mut qs := [l.q, l.k, l.v, l.o]
+    if has_moe(l)
+        if mo := l.moe
+            qs.extend(mo.router.q)
+            qs.extend([mo.gate, mo.up, mo.down])
+            qs.extend(mo.sh)
+        return qs
+    qs.extend([l.gate, l.up, l.down])
+    qs
+
+## Whether every matrix of `m` is in a GGUF format std.gpu.token multiplies.
 fn std_kq(m Model) bool
-    if m.head.fmt != FMT_Q4_K and m.head.fmt != FMT_Q6_K
+    if std_fmt(m.head.fmt) == 0
         return false
     for l in m.layers
-        for q in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
-            if q.fmt != FMT_Q4_K and q.fmt != FMT_Q6_K
+        for q in std_mats(l)
+            if std_fmt(q.fmt) == 0
                 return false
     true
 
-## Matrix `q` of a GGUF file as a `KPart` (std.gpu.53): `rows * cols / 256`
-## super-blocks of 144 (Q4_K) or 210 (Q6_K) bytes, and the output bias.
+## Why a GGUF file's matrices keep it off std.gpu.token, or "" (also for MLX
+## weights, whose own checks follow).
+fn std_fmt_why(m Model) str
+    mut qs := [m.head]
+    for l in m.layers
+        qs.extend(std_mats(l))
+    for q in qs
+        if q.rows > 0 and q.fmt != FMT_MLX and std_fmt(q.fmt) == 0
+            return "a matrix in {fmt_name(q.fmt)}, which std.gpu.token has no product for"
+    ""
+
+## The bytes of a row of the GGUF matrix `q`.
+fn std_rb(q QLin) int
+    kquant.row_bytes(std_fmt(q.fmt), q.cols)
+
+## Matrix `q` of a GGUF file as a `KPart` (std.gpu.53): its rows
+## of whole blocks as they are, and the output bias.
 fn std_kpart(m Model, q QLin) gtk.KPart
     gtk.KPart(
-        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        fmt: std_fmt(q.fmt),
         rows: q.rows,
-        w: m.d[q.woff..q.woff + q.rows * (q.cols / 256) * kblock_bytes(q.fmt)],
+        w: m.d[q.woff..q.woff + q.rows * std_rb(q)],
         bias: q.bias,
     )
 
@@ -167,10 +224,10 @@ fn hf_row(r int, hd int) int
 ## rotation then turns the pairs the CPU's turns after `unperm`. A K-quant row
 ## is whole super-blocks, so the rows move as they are, value for value.
 fn std_kpart_hf(m Model, q QLin) gtk.KPart
-    rb := (q.cols / 256) * kblock_bytes(q.fmt)
+    rb := std_rb(q)
     src := [hf_row(r, m.cfg.hd) for r in 0..q.rows]
     gtk.KPart(
-        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        fmt: std_fmt(q.fmt),
         rows: q.rows,
         w: join_pairs([m.d[q.woff + s * rb..q.woff + (s + 1) * rb] for s in src]),
         bias: if q.bias.is_empty() then q.bias else [q.bias[s] for s in src],
@@ -261,9 +318,9 @@ fn std_span(q QLin) gtk.QSpan
 ## `std_kpart` as a range of the mapped model file (std.gpu.54).
 fn std_kspan(q QLin) gtk.KSpan
     gtk.KSpan(
-        fmt: if q.fmt == FMT_Q4_K then 4 else 6,
+        fmt: std_fmt(q.fmt),
         rows: q.rows,
-        w: gtk.Span(off: q.woff, len: q.rows * (q.cols / 256) * kblock_bytes(q.fmt)),
+        w: gtk.Span(off: q.woff, len: q.rows * std_rb(q)),
         bias: q.bias,
     )
 
@@ -298,16 +355,15 @@ fn std_fits(m Model, v TokVar) str
                 return "only 4-bit MLX weights of the model's group run in std.gpu.token"
     ""
 
-## `std_fits` for a GGUF file of Q4_K and Q6_K matrices (std.gpu.53): whole
-## super-blocks of 256 columns, the heads as std.gpu.46 takes them.
+## `std_fits` for a GGUF file (std.gpu.53): the heads as std.gpu.46 takes them.
 fn std_fits_kq(m Model) str
     c := m.cfg
-    if c.hd % 4 != 0 or (c.n_heads * c.hd) % 256 != 0
-        return "a head must be a multiple of 4 wide and the heads whole K-quant blocks"
+    if c.hd % 4 != 0
+        return "a head must be a multiple of 4 wide"
     if c.n_heads % c.n_kv != 0
         return "the query heads must share the KV heads evenly"
-    if c.dim % 256 != 0 or c.ffn % 256 != 0
-        return "a K-quant row is whole blocks of 256 columns (std.gpu.53)"
+    if c.dim % 32 != 0 or std_ffn(m) % 32 != 0
+        return "the model's and the MLP's width must be multiples of 32"
     std_dense_why(m)
 
 ## Whether `m`'s rotation frequencies are `theta`'s alone, as std.gpu.token
@@ -356,8 +412,9 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
             ls.push(gtk.TokenLayer(
                 qkv: std_qkv(dev, m, l, parts)?,
                 o: std_mat(dev, m, c.n_heads * c.hd, [l.o], parts)?,
-                gu: std_mat(dev, m, c.dim, if l.gated then [l.gate, l.up] else [l.up], parts)?,
-                down: std_mat(dev, m, c.ffn, [l.down], parts)?,
+                gu: std_ff(dev, m, l, false, parts)?,
+                down: std_ff(dev, m, l, true, parts)?,
+                moe: std_moe(dev, m, l, parts)?,
                 ln1: f32buf(dev, std_norm_ws(m, l.ln1))?,
                 ln2: f32buf(dev, std_norm_ws(m, l.ln2))?,
                 pre1: std_pre1(c, l),
@@ -1193,7 +1250,7 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
     kq := std_kq(m)
     mut why := std_fits(m, v)
     if why == "" and kq and planes > 0
-        why = "Q4_K and Q6_K matrices run in the float modes (`stdf`, `stdh`; std.gpu.53)"
+        why = "a GGUF file's matrices run in the float modes (`stdf`, `stdh`; std.gpu.53)"
     if why == "" and not kq and planes == -1 and m.cfg.group != 64
         why = "group size {m.cfg.group}: half-precision activations take a group of 64 (std.gpu.52)"
     if why != ""
@@ -1232,7 +1289,7 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
             "none (AIL_LLM_GPU_CHECK=0)"
         else
             "the logits of {span} within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits"
-        return "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, the file's Q4_K and Q6_K blocks as they are (std.gpu.53), a device cache of {ctx} positions, uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, {fd}; {kpr}; not the exact path's numbers"
+        return "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, the file's blocks as they are (std.gpu.53), a device cache of {ctx} positions, uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, {fd}; {kpr}; not the exact path's numbers"
     _ := set_bf16_fold(mut m, false, false)
     sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
     check := if off and planes > 0

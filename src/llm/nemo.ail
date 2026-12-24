@@ -51,6 +51,9 @@ pub struct Nemo
     head_read List[float]
     ## The lowest log decay a token (`ssm.decay_min`), 0 for none.
     decay_min float
+    ## Whether the keys', values' and rates' products go head by head
+    ## (`by_update`, mistral5.ail), not update by update.
+    by_head bool = false
 
 ## Whether `m` is NemoChonk.
 fn is_nemo(m Model) bool
@@ -152,8 +155,11 @@ fn nemo_rec(m Model, nk Nemo, li int, hs List[List[float]], st ref GdnState) Lis
     ps := nemo_prods(m, [l.q, l.k, l.v, rec[0], rec[1], rec[2]], hs)
     mut ins := List[List[float]]()
     for t in 0..hs.len()
-        gdn_hpush(st, ps[0][t].concat(ps[1][t]).concat(ps[2][t]))
-        st.gb.extend(nemo_gb(g, nk.decay_min, ps[5][t], ps[4][t]))
+        ks := if nk.by_head then by_update(ps[1][t], g.nv, g.hh) else ps[1][t]
+        vs := if nk.by_head then by_update(ps[2][t], g.nv, g.hh) else ps[2][t]
+        be := if nk.by_head then by_update(ps[4][t], g.nv, g.hh) else ps[4][t]
+        gdn_hpush(st, ps[0][t].concat(ks).concat(vs))
+        st.gb.extend(nemo_gb(g, nk.decay_min, ps[5][t], be))
         o := nemo_advance(g, st, gdn_hend(st) - 1)
         mut y := List[float]()
         for h in 0..g.nv
@@ -285,10 +291,13 @@ fn gnemo_gdn(d bytes, g Gguf, arch str, p str, l Layer) Gdn ! Fail
     if nh < 1 or hk < 1 or dc < 1 or inner % nh != 0
         return Fail(msg: "{p}: {nh} heads of {inner} values are not supported")
     gd := Gdn(
-        w: gvec(d, g, "{p}.ssm_conv1d.weight")?,
+        w: gnemo_taps(d, g, arch, p, nh)?,
         dc: dc,
         dt: gvec(d, g, "{p}.ssm_dt.bias")?,
-        a: gvec(d, g, "{p}.ssm_a.weight")?,
+        a: if g.tensors.contains("{p}.ssm_a_log.weight") then [
+            -x.exp()
+            for x in gvec(d, g, "{p}.ssm_a_log.weight")?
+        ] else gvec(d, g, "{p}.ssm_a.weight")?,
         norm: gvec(d, g, "{p}.ssm_norm.weight")?,
         nk: nh,
         nv: nh,
@@ -307,27 +316,80 @@ fn gnemo_gdn(d bytes, g Gguf, arch str, p str, l Layer) Gdn ! Fail
     out.wt = gdn_taps(gd.w, dc)
     out
 
+## The convolution's taps of prefix `p` in this order: the `nh` queries', every
+## update's keys', every update's values'.
+fn gnemo_taps(d bytes, g Gguf, arch str, p str, nh int) List[float] ! Fail
+    mut q := List[float]()
+    mut k := List[float]()
+    mut v := List[float]()
+    if g.tensors.contains("{p}.ssm_conv1d_q.weight")
+        q = gvec(d, g, "{p}.ssm_conv1d_q.weight")?
+        k = gvec(d, g, "{p}.ssm_conv1d_k.weight")?
+        v = gvec(d, g, "{p}.ssm_conv1d_v.weight")?
+    else
+        w := gvec(d, g, "{p}.ssm_conv1d.weight")?
+        if not g.meta.contains("{arch}.updates_by_head")
+            return w
+        dc := meta_int(g, "{arch}.ssm.conv_kernel")?
+        nq := nh * meta_int(g, "{arch}.ssm.state_size")? * dc
+        nv := NEMO_HH * meta_int(g, "{arch}.ssm.inner_size")? * dc
+        if w.len() != (1 + NEMO_HH) * nq + nv
+            return Fail(msg: "{p}.ssm_conv1d: {w.len()} taps for {nh} heads")
+        q = w[..nq]
+        k = w[nq..(1 + NEMO_HH) * nq]
+        v = w[(1 + NEMO_HH) * nq..]
+    if g.meta.contains("{arch}.updates_by_head")
+        if k.len() % (nh * NEMO_HH) != 0 or v.len() % (nh * NEMO_HH) != 0
+            return Fail(msg: "{p}: {k.len()} and {v.len()} taps for {nh} heads")
+        k = by_update(k, nh, NEMO_HH)
+        v = by_update(v, nh, NEMO_HH)
+    q.concat(k).concat(v)
+
+## The streams' weights `name`: the file's, or twice (`k` 2) the sigmoid of its
+## logits (mistral5.ail).
+fn gnemo_weights(d bytes, g Gguf, arch str, name str, k float) List[float] ! Fail
+    w := gvec(d, g, name)?
+    if not g.meta.contains("{arch}.stream_logits.max_forget")
+        return w
+    [k * sigmoid(x) for x in w]
+
 ## The streams' weights of sublayer `k` (`attn`, `ffn`) of prefix `p`.
-fn gnemo_hc(d bytes, g Gguf, p str, k str) NemoHc ! Fail
+fn gnemo_hc(d bytes, g Gguf, arch str, p str, k str) NemoHc ! Fail
     hc := NemoHc(
-        read: gvec(d, g, "{p}.hc_{k}_read.weight")?,
-        write: gvec(d, g, "{p}.hc_{k}_write.weight")?,
-        mix: gvec(d, g, "{p}.hc_{k}_mix.weight")?,
+        read: gnemo_weights(d, g, arch, "{p}.hc_{k}_read.weight", 1.0)?,
+        write: gnemo_weights(d, g, arch, "{p}.hc_{k}_write.weight", 2.0)?,
+        mix: if g.tensors.contains("{p}.hc_{k}_keep.weight") then nemo_keep(
+            gvec(d, g, "{p}.hc_{k}_keep.weight")?,
+            meta_float(g, "{arch}.stream_logits.max_forget", 0.0),
+        ) else gvec(d, g, "{p}.hc_{k}_mix.weight")?,
     )
     if hc.read.len() != 3 or hc.write.len() != 3 or hc.mix.len() != 9
         return Fail(msg: "{p}.hc_{k}: not the weights of three streams")
     hc
 
+## The streams' mix where each keeps `1 - forget sigmoid(-x)` of itself.
+fn nemo_keep(x List[float], forget float) List[float]
+    # Too long for any streams: `gnemo_hc` names it.
+    if x.len() > MAX_STREAMS
+        return x
+    n := x.len()
+    [if i / n == i % n then 1.0 - forget * sigmoid(-x[i / n]) else 0.0 for i in 0..n * n]
+
 ## NemoChonk's own tensors of a GGUF file.
 fn gload_nemo(d bytes, g Gguf, arch str, layers List[Layer]) Nemo ! Fail
     if meta_int(g, "{arch}.hyper_connection.count")? != 3
         return Fail(msg: "{arch}: only three residual streams are supported")
+    if v := g.meta.get("{arch}.update_count")
+        if v.i != NEMO_HH
+            return Fail(msg: "{arch}: {v.i} updates a token, expected {NEMO_HH}")
+    if meta_float(g, "{arch}.mlp_clamp", NEMO_CLAMP) != NEMO_CLAMP
+        return Fail(msg: "{arch}: only MLPs limited at {NEMO_CLAMP} are supported")
     mut ls := List[NemoLayer]()
     for i in 0..layers.len()
         p := "blk.{i}"
         l := layers[i]
         mut nl := NemoLayer(
-            att: gnemo_hc(d, g, p, "attn")?,
+            att: gnemo_hc(d, g, arch, p, "attn")?,
             mlp: NemoHc(read: [], write: [], mix: []),
             moe_read: [],
             pre_norm: [],
@@ -335,9 +397,9 @@ fn gload_nemo(d bytes, g Gguf, arch str, layers List[Layer]) Nemo ! Fail
             rec: [],
         )
         if not l.ln2.is_empty()
-            nl.mlp = gnemo_hc(d, g, p, "ffn")?
+            nl.mlp = gnemo_hc(d, g, arch, p, "ffn")?
         if has_moe(l)
-            nl.moe_read = gvec(d, g, "{p}.hc_moe_read.weight")?
+            nl.moe_read = gnemo_weights(d, g, arch, "{p}.hc_moe_read.weight", 1.0)?
             nl.pre_norm = gvec(d, g, "{p}.ffn_pre_exp_norm.weight")?
             nl.routed_norm = gvec(d, g, "{p}.ffn_routed_norm.weight")?
         if gd := l.gdn
@@ -353,8 +415,9 @@ fn gload_nemo(d bytes, g Gguf, arch str, layers List[Layer]) Nemo ! Fail
         ls.push(nl)
     Nemo(
         layers: ls,
-        head_read: gvec(d, g, "hc_head_read.weight")?,
+        head_read: gnemo_weights(d, g, arch, "hc_head_read.weight", 1.0)?,
         decay_min: meta_float(g, "{arch}.ssm.decay_min", 0.0),
+        by_head: g.meta.contains("{arch}.updates_by_head"),
     )
 
 # ---- Tests ----

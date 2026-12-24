@@ -1,0 +1,368 @@
+# TQ2_H, the form in memory of ternary and 2-bit matrices that have a scale
+# for each 128 weights: PTQ1_0 (Ternary Bonsai and others) and PQ2_0. AIL's
+# `rows_tq2_0` takes one scale for 256, and Q4_0, which they became before,
+# is 72 bytes for 128 weights. Here a block is 34: 32 bytes of codes, then
+# the scale, a half. Byte `j` has the codes of weights `j`, `32 + j`, `64 + j`
+# and `96 + j` from its low bits up, and a weight is its code less 1, times
+# the scale.
+#
+# Products are on `std.lane`. Each 128 inputs share a scale: with `--act 8`
+# they are 8-bit numbers, in the exact mode 16-bit ones, which are multiplied
+# as two bytes. A block's sum is exact, and a token's numbers are the same
+# alone and with others.
+
+FMT_TQ2_H := 37
+
+TQ2H_BLOCK := 34
+
+## The largest input in the exact mode: its two signed bytes hold up to
+## 127 * 256 + 127.
+TQ2H_MAX := 32639
+
+## The tokens of one pass.
+TQ2H_TOKENS := 16
+
+## The `cols` weights at byte `at` of `d`, pushed to `w`.
+fn tq2h_row(mut w List[float], d bytes, at int, cols int)
+    for b in 0..cols / 128
+        q := at + b * TQ2H_BLOCK
+        s := d.f16_le(q + 32)
+        for l in 0..4
+            for j in 0..32
+                w.push((((d.u8(q + j) >> (2 * l)) & 3) - 1).to_float() * s)
+
+## Tokens' inputs in the exact mode: for each token and 128 inputs the
+## numbers' low bytes, then their high ones; the scales; and the numbers'
+## sums, all token after token.
+struct T2hX
+    b bytes
+    s List[float]
+    sum List[int]
+    n int
+
+fn tq2h_pack(xs List[List[float]], m QLin) T2hX
+    groups := m.cols / 128
+    mut b := List[u8]()
+    mut s := List[float]()
+    mut sum := List[int]()
+    b.reserve(xs.len() * m.cols * 2)
+    for x0 in xs
+        x := llama_in(x0, m)
+        for g in 0..groups
+            mut big := 0.0
+            mut bad := 0.0
+            for j in 128 * g..128 * g + 128
+                big = big.max(x[j].abs())
+                bad += x[j] * 0.0
+            if bad != 0.0
+                # Broken weights: no numbers in, none out.
+                for _ in 0..256
+                    b.push(0.to_u8())
+                s.push(bad)
+                sum.push(0)
+                continue
+            k := if big > 0.0 then TQ2H_MAX.to_float() / big else 0.0
+            mut t := 0
+            mut hi := List[u8]()
+            hi.reserve(128)
+            for j in 128 * g..128 * g + 128
+                v := (x[j] * k).round().to_int()
+                t += v
+                b.push((v & 255).to_u8())
+                # The low byte is signed too: it takes one from the high one
+                # where its top bit is set.
+                hi.push((((v + 128) >> 8) & 255).to_u8())
+            b.extend(hi)
+            s.push(big / TQ2H_MAX.to_float())
+            sum.push(t)
+    T2hX(b: bytes.from_list(b), s: s, sum: sum, n: xs.len())
+
+## Rows `r0` to `r1 - 1` of `m` against each token of `p`, row by row
+## (`(r - r0) * n + t`), with no bias.
+fn tq2h_rows(d bytes, m QLin, p T2hX, r0 int, r1 int) List[float]
+    n := p.n
+    blocks := m.cols / 128
+    three := lane.U8x32.splat(3)
+    one := lane.I16x16.splat(1)
+    x := p.b
+    sc := p.s
+    sums := p.sum
+    mut ys := [0.0 for _ in 0..(r1 - r0) * n]
+    for r in r0..r1
+        at := m.woff + r * blocks * TQ2H_BLOCK
+        o := (r - r0) * n
+        for b in 0..blocks
+            q := at + b * TQ2H_BLOCK
+            v := lane.U8x32.load(d, q)
+            c0 := v.bit_and(three)
+            c1 := v.shr(2).bit_and(three)
+            c2 := v.shr(4).bit_and(three)
+            c3 := v.shr(6)
+            s := d.f16_le(q + 32)
+            for t in 0..n
+                i := t * blocks + b
+                a := i * 256
+                # A 16-bit lane is at most 8 * 3 * 128.
+                u := c0
+                    .madd_u8i8(lane.I8x32.load(x, a))
+                    .wrapping_add(c1.madd_u8i8(lane.I8x32.load(x, a + 32)))
+                    .wrapping_add(c2.madd_u8i8(lane.I8x32.load(x, a + 64)))
+                    .wrapping_add(c3.madd_u8i8(lane.I8x32.load(x, a + 96)))
+                h := c0
+                    .madd_u8i8(lane.I8x32.load(x, a + 128))
+                    .wrapping_add(c1.madd_u8i8(lane.I8x32.load(x, a + 160)))
+                    .wrapping_add(c2.madd_u8i8(lane.I8x32.load(x, a + 192)))
+                    .wrapping_add(c3.madd_u8i8(lane.I8x32.load(x, a + 224)))
+                k := u.madd_i16(one).sum() + h.madd_i16(one).sum() * 256
+                ys[o + t] += (k - sums[i]).to_float() * (s * sc[i])
+    ys
+
+## Tokens' inputs for `--act 8`: for each token and 128 inputs, 192 bytes: the
+## numbers, the sums of the eight that meet in each 16-bit lane, and in every
+## lane the 128's scale over the token's largest, `top`, in 1 / 32767.
+struct T2hB
+    b bytes
+    top List[float]
+    n int
+
+T2HB := 192
+
+fn tq2h_pack8(xs List[List[float]], m QLin) T2hB
+    groups := m.cols / 128
+    mut b := List[u8]()
+    mut top := List[float]()
+    b.reserve(xs.len() * groups * T2HB)
+    for x0 in xs
+        x := llama_in(x0, m)
+        mut bigs := List[float]()
+        mut most := 0.0
+        mut bad := 0.0
+        for g in 0..groups
+            mut big := 0.0
+            for j in 128 * g..128 * g + 128
+                big = big.max(x[j].abs())
+                bad += x[j] * 0.0
+            bigs.push(big)
+            most = most.max(big)
+        if bad != 0.0
+            for _ in 0..groups * T2HB
+                b.push(0.to_u8())
+            top.push(bad)
+            continue
+        for g in 0..groups
+            k := if bigs[g] > 0.0 then 127.0 / bigs[g] else 0.0
+            mut sum := [0 for _ in 0..16]
+            for j in 0..128
+                v := (x[128 * g + j] * k).round().to_int()
+                sum[(j & 31) / 2] += v
+                b.push((v & 255).to_u8())
+            for v in sum
+                b.push((v & 255).to_u8())
+                b.push(((v >> 8) & 255).to_u8())
+            c := if most > 0.0 then (bigs[g] / most * 32767.0).round().to_int() else 0
+            for _ in 0..16
+                b.push((c & 255).to_u8())
+                b.push((c >> 8).to_u8())
+        top.push(most / 127.0 / 32767.0)
+    T2hB(b: bytes.from_list(b), top: top, n: xs.len())
+
+## The blocks whose sums one 32-bit lane holds: 16 * 32752 * 2 * 8 * 2 * 127
+## is under 2^31.
+T2HB_RUN := 16
+
+## The scales of the row of blocks at `at`, each over 2^-29 times 2 to the
+## power that the last item is, at most 32752.
+fn tq2h_scales(mut a List[int], d bytes, at int, blocks int)
+    mut top := 1
+    for b in 0..blocks
+        top = top.max((d.u16_le(at + b * TQ2H_BLOCK + 32) >> 10) & 31)
+    for b in 0..blocks
+        h := d.u16_le(at + b * TQ2H_BLOCK + 32)
+        e := (h >> 10) & 31
+        f := if e > 0 then (h & 1023) | 1024 else h & 1023
+        v := (((f << 5) >> (top - e.max(1))) + 1) >> 1
+        a[b] = if h > 32767 then -v else v
+    a[blocks] = top
+
+## `tq2h_rows` for `--act 8`. A block's scale and its inputs' are multiplied
+## as 16-bit numbers, so that a row stays in lanes to its end.
+fn tq2h_rows8(d bytes, m QLin, p T2hB, r0 int, r1 int) List[float]
+    n := p.n
+    blocks := m.cols / 128
+    three := lane.U8x32.splat(3)
+    x := p.b
+    mut ys := [0.0 for _ in 0..(r1 - r0) * n]
+    mut sc := [0 for _ in 0..blocks + 1]
+    for r in r0..r1
+        at := m.woff + r * blocks * TQ2H_BLOCK
+        tq2h_scales(mut sc, d, at, blocks)
+        unit := 2.0.pow((sc[blocks] - 29).to_float()) * 32768.0
+        for t in 0..n
+            mut k := 0
+            mut b0 := 0
+            while b0 < blocks
+                b1 := blocks.min(b0 + T2HB_RUN)
+                mut s := lane.I32x8.splat(0)
+                for b in b0..b1
+                    v := lane.U8x32.load(d, at + b * TQ2H_BLOCK)
+                    a := (t * blocks + b) * T2HB
+                    u := v
+                        .bit_and(three)
+                        .madd_u8i8(lane.I8x32.load(x, a))
+                        .wrapping_add(v.shr16(2).bit_and(three).madd_u8i8(lane.I8x32.load(x, a + 32)))
+                        .wrapping_add(v.shr16(4).bit_and(three).madd_u8i8(lane.I8x32.load(x, a + 64)))
+                        .wrapping_add(v.shr16(6).bit_and(three).madd_u8i8(lane.I8x32.load(x, a + 96)))
+                        .wrapping_sub(lane.I8x32.load(x, a + 128).as_i16x16())
+                    w := lane.I8x32.load(x, a + 160).as_i16x16().mulhrs(lane.I16x16.splat(sc[b]))
+                    s = s.wrapping_add(u.madd_i16(w))
+                k += s.sum()
+                b0 = b1
+            ys[(r - r0) * n + t] = k.to_float() * (unit * p.top[t])
+    ys
+
+## `m` times each of `xs`, its rows in parallel parts; each row plus its bias.
+fn tq2h_matvecs(d bytes, m QLin, xs List[List[float]]) List[List[float]]
+    mut out := List[List[float]]()
+    step := if xs.len() > 4 then 16 else 64
+    n := (m.rows + step - 1) / step
+    mut a := 0
+    while a < xs.len()
+        e := xs.len().min(a + TQ2H_TOKENS)
+        if m.act8
+            p := tq2h_pack8(xs[a..e], m)
+            parts := [tq2h_rows8(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+            out.extend(tr_apart(parts, m, e - a, 0))
+        else
+            p := tq2h_pack(xs[a..e], m)
+            parts := [tq2h_rows(d, m, p, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+            out.extend(tr_apart(parts, m, e - a, 0))
+        a = e
+    out
+
+## Rows `r0` to `r1 - 1` of `m` times each of `xs`, on this thread.
+fn tq2h_seq(d bytes, m QLin, xs List[List[float]], r0 int, r1 int) List[List[float]]
+    mut out := List[List[float]]()
+    mut a := 0
+    while a < xs.len()
+        e := xs.len().min(a + TQ2H_TOKENS)
+        ys := if m.act8 then tq2h_rows8(
+            d,
+            m,
+            tq2h_pack8(xs[a..e], m),
+            r0,
+            r1,
+        ) else tq2h_rows(d, m, tq2h_pack(xs[a..e], m), r0, r1)
+        out.extend(tr_apart([ys], m, e - a, r0))
+        a = e
+    out
+
+## Blocks `b0` to `b1 - 1` of the PTQ1_0 or PQ2_0 matrix `t` as TQ2_H.
+fn tq2h_part(d bytes, t TensorInfo, b0 int, b1 int) List[u8]
+    mut out := [0.to_u8() for _ in 0..(b1 - b0) * TQ2H_BLOCK]
+    if t.dtype == "PQ2_0"
+        # The half first, then four codes a byte in the weights' order.
+        for b in b0..b1
+            q := t.off + 34 * b
+            o := (b - b0) * TQ2H_BLOCK
+            for j in 0..32
+                mut c := 0
+                for l in 0..4
+                    w := 32 * l + j
+                    c = c | (((d.u8(q + 2 + w / 4) >> (2 * (w % 4))) & 3) << (2 * l))
+                out[o + j] = c.to_u8()
+            out[o + 32] = d.u8(q).to_u8()
+            out[o + 33] = d.u8(q + 1).to_u8()
+        return out
+    tail := [tq2h_tail(b, 0) for b in 0..256]
+    tail2 := [tq2h_tail(b, 2) for b in 0..256]
+    p1 := lane.I16x16.splat(3)
+    p2 := lane.I16x16.splat(9)
+    p3 := lane.I16x16.splat(27)
+    p4 := lane.I16x16.splat(81)
+    for b in b0..b1
+        q := t.off + 28 * b
+        o := (b - b0) * TQ2H_BLOCK
+        x := lane.U8x32.bcast16(d, q).widen(0)
+        # Weights 80 to 119 are the digits of 8 bytes; two of them side by
+        # side in one vector, then the last 8 weights.
+        y := lane.I16x16.from_words(d.i64_le(q + 16), 0, 0, 0).as_u8x32().widen(0)
+        y0 := ptq1_code(y, lane.I16x16.splat(1))
+        y1 := ptq1_code(y, p1)
+        y2 := ptq1_code(y, p2)
+        y3 := ptq1_code(y, p3)
+        y4 := ptq1_code(y, p4)
+        e := tail[d.u8(q + 24)] | (tail[d.u8(q + 25)] << 16)
+        g := tail2[d.u8(q + 24)] | (tail2[d.u8(q + 25)] << 16)
+        l0 := ptq1_code(x, lane.I16x16.splat(1)).narrow_u8(ptq1_code(x, p1))
+        l1 := ptq1_code(x, p2).narrow_u8(ptq1_code(x, p3))
+        l2 := ptq1_code(x, p4).narrow_u8(tq2h_pair(y0, y1))
+        l3 := tq2h_pair(y2, y3).narrow_u8(tq2h_pair(y4, lane.I16x16.from_words(e, g, 0, 0)))
+        l0.bit_or(l1.shl(2)).bit_or(l2.shl(4)).bit_or(l3.shl(6)).as_i16x16().store_u8(mut out, o)
+        out[o + 32] = d.u8(q + 26).to_u8()
+        out[o + 33] = d.u8(q + 27).to_u8()
+    out
+
+## The first eight of `a`, then the first eight of `b`.
+fn tq2h_pair(a lane.I16x16, b lane.I16x16) lane.I16x16
+    a.as_u8x32().pick128(b.as_u8x32(), 0, 2).as_i16x16()
+
+## The codes of digits `n` and `n + 1` of byte `b`, 16 bits each, in places 0
+## and 2 of a word: those of the last two bytes take turns.
+fn tq2h_tail(b int, n int) int
+    (tq1_digit(b, POW3[n]) + 1) | ((tq1_digit(b, POW3[n + 1]) + 1) << 32)
+
+fn tq2h_test_matrix(dtype str, blocks int) bytes
+    if dtype == "PTQ1_0"
+        return ptq1_test_blocks(FMT_PTQ1_0, blocks)
+    mut b := List[u8]()
+    for k in 0..blocks
+        b.push_f16_le((k + 1).to_float() / 8.0)
+        for j in 0..32
+            b.push(((j * 57 + k * 91 + j * j * 5) & 255).to_u8())
+    bytes.from_list(b)
+
+@test fn tq2h_is_the_same_matrix()
+    for dtype in ["PTQ1_0", "PQ2_0"]
+        d := tq2h_test_matrix(dtype, 12)
+        t := TensorInfo(dtype: dtype, shape: [3, 512], off: 0, nbytes: d.len())
+        n := bytes.from_list(tq2h_part(d, t, 0, 5).concat(tq2h_part(d, t, 5, 12)))
+        q4 := bytes.from_list(
+            if dtype == "PTQ1_0" then ptq1_as_q4_0(d, t) else bits_q4_0(d, t, 0, 12),
+        )
+        for r in 0..3
+            mut w := List[float]()
+            tq2h_row(mut w, n, r * 4 * TQ2H_BLOCK, 512)
+            assert_eq(w, dequant_row(q4, test_glin(0, 3, 512, FMT_Q4_0, 0, 0), f16_table(), r))
+
+@test fn tq2h_products_match_the_rows()
+    for dtype in ["PTQ1_0", "PQ2_0"]
+        raw := tq2h_test_matrix(dtype, 12)
+        t := TensorInfo(dtype: dtype, shape: [3, 512], off: 0, nbytes: raw.len())
+        d := bytes.from_list(tq2h_part(raw, t, 0, 12))
+        for act8 in [false, true]
+            mut m := test_glin(0, 3, 512, FMT_TQ2_H, 0, 0)
+            m.act8 = act8
+            m.bias = [0.5, -0.25, 0.0]
+            xs := [[((j * 37 + n * 11) % 101 - 50).to_float() / 7.0 for j in 0..512] for n in 0..19]
+            ys := dq_matvecs(d, m, xs)
+            for n in 0..19
+                assert_eq(dq_matvec(d, m, xs[n]), ys[n])
+                assert_eq(dq_rows(d, m, xs[n], 0, 3), ys[n])
+                for r in 0..3
+                    w := dq_row(d, m, r)
+                    mut size := 0.0
+                    for j in 0..512
+                        size += (w[j] * xs[n][j]).abs()
+                    tol := if act8 then 5e-3 else 2e-5
+                    assert((ys[n][r] - xs[n].dot(w) - m.bias[r]).abs() <= tol * size)
+
+@needs(fs)
+@test fn ternary_files_are_kept_small_where_it_pays() !
+    raw := tq2h_test_matrix("PQ2_0", 4)
+    d, g := nv_test_file("PQ2_0", [1, 512], raw.to_list(), [1.0])
+    assert(ptq_small(g, false).tensors["w.weight"].small)
+    assert(not ptq_small(g, true).tensors["w.weight"].small)
+    assert_eq(small_room(4000), 3000)
+    _w, wg, _m := widen_gguf(d, g, "", false)
+    assert_eq(wg.tensors["w.weight"].dtype, "TQ2_H")
+    assert_eq(wg.tensors["w.weight"].nbytes, 4 * TQ2H_BLOCK)

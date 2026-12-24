@@ -49,11 +49,16 @@ pub struct Prefix
 ## for a gigabyte, so the digest is kept in the cache directory under the
 ## file's size, modification time and sample hash.
 pub fn model_id(dir str, m Model) bytes
+    id := file_id(dir, m)
+    # Files written before longrope.ail hold long texts with the short factors.
+    if m.long != none then hash.sha256_bytes(bytes.from_list(id.to_list().concat("longrope".to_bytes().to_list()))) else id
+
+fn file_id(dir str, m Model) bytes
     path := weights_path(dir)
-    meta := fs.metadata(path) else return hash.sha256_bytes(m.d)
+    meta := fs.metadata(first_file(path)) else return hash.sha256_bytes(m.d)
     # The file itself, not `m.d`: a model may run from a converted copy
     # (`serve` of a Gemma 3 file maps one), whose bytes differ.
-    d := fs.map(path) else return hash.sha256_bytes(m.d)
+    d := map_model(path) else return hash.sha256_bytes(m.d)
     h := (sample_hash(d) & 0xFFFFFFFFFFFF).to_hex()
     name := "id-{meta.size}-{meta.modified_ms}-{h}.bin"
     for cd in cache_dirs()
@@ -75,29 +80,30 @@ fn layer_bytes(bs List[ref KvBlock], w int) bytes
     if not bs.is_empty() and bs[0].vi.len() > 0
         return i8_layer_bytes(bs, w)
     mut out := List[u8]()
-    # A block in `attend_f16_t`'s layout (`KvBlock.t`) holds its values in `kh` and its keys in `vh`: the file is the
-    # same either way, keys then values position by position, so either layout loads it.
+    # A block in `attend_f16_t`'s layout (`KV_LAY_T`) holds its values in `kh` and its keys in `vh`: the file is the
+    # same in every layout, keys then values position by position, so any layout loads it.
     for b in bs
         for x in b.k
             out.push_f64_le(x)
-        if b.t
-            push_by_position(mut out, b.vh, b.kh.len() / (2 * w), w)
+        if b.lay == KV_LAY_T
+            push_by_position(mut out, b.vh, 0, b.kh.len() / (2 * w), w)
         else
-            out.push_bytes(b.kh)
+            out.push_bytes(keys_by_pos(b, w))
     for b in bs
         for x in b.v
             out.push_f64_le(x)
-        if b.t
+        if b.lay == KV_LAY_T
             out.push_bytes(b.kh)
         else
-            push_by_position(mut out, b.vh, b.kh.len() / (2 * w), w)
+            push_by_position(mut out, b.vh, b.vo, f16_count(b, w), w)
     bytes.from_list(out)
 
-## The first `n` positions of a block's half-precision numbers held by feature (`vh`'s layout), position by position.
-fn push_by_position(mut out List[u8], vh bytes, n int, w int)
+## The first `n` positions of a block's half-precision numbers held by feature (`vh`'s layout) from `vo`, position by position.
+fn push_by_position(mut out List[u8], vh bytes, vo int, n int, w int)
     for t in 0..n
         for j in 0..w
-            out.push_bytes(vh[j * VH_ROW + 2 * t..j * VH_ROW + 2 * t + 2])
+            o := vo + j * VH_ROW + 2 * t
+            out.push_bytes(vh[o..o + 2])
 
 ## One layer of an 8-bit cache as it is stored: per block its positions,
 ## `kh`, `ki`, `ks` and `vs` with their lengths, then its values position after
@@ -175,15 +181,24 @@ fn i8_layer_at(d bytes, at int, end int, w int) List[ref KvBlock] ! Fail
     bs
 
 ## The half-precision block of positions `p..e` of a layer whose keys start
-## at `ks` and values at `vs` in `d`, in `attend_f16_t`'s layout when `lt`
-## (`KvBlock.t`: the values where the keys go, the keys where the values go).
-fn f16_block_at(d bytes, ks int, vs int, p int, e int, w int, lt bool) ref KvBlock
-    if lt
-        b := f16_block_at(d, vs, ks, p, e, w, false)
-        b.t = true
+## at `ks` and values at `vs` in `d`, in layout `lay` (`KvBlock.lay`; in
+## `KV_LAY_T` the values where the keys go, the keys where the values go).
+fn f16_block_at(d bytes, ks int, vs int, p int, e int, w int, lay int) ref KvBlock
+    if lay == KV_LAY_T
+        b := f16_block_at(d, vs, ks, p, e, w, 0)
+        b.lay = lay
         return b
     mut kh := List[u8]()
-    kh.push_bytes(d[ks + 2 * p * w..ks + 2 * e * w])
+    if lay > 0
+        kh.reserve(2 * KV_BLOCK * w)
+        for h in 0..w / lay
+            for t in p..e
+                o := ks + 2 * (t * w + h * lay)
+                kh.push_bytes(d[o..o + 2 * lay])
+            for _z in 0..(KV_BLOCK - (e - p)) * lay
+                kh.push_u16_le(0)
+    else
+        kh.push_bytes(d[ks + 2 * p * w..ks + 2 * e * w])
     mut vh := List[u8]()
     for j in 0..w
         for t in p..p + KV_BLOCK
@@ -191,7 +206,7 @@ fn f16_block_at(d bytes, ks int, vs int, p int, e int, w int, lt bool) ref KvBlo
                 vh.push_bytes(d[vs + 2 * (t * w + j)..vs + 2 * (t * w + j) + 2])
             else
                 vh.push_u16_le(0)
-    f16_block(bytes.from_list(kh), bytes.from_list(vh))
+    f16_block_lay(bytes.from_list(kh), bytes.from_list(vh), lay, e - p)
 
 ## Writes cache `c`, which holds `ids`, to `path` for the model with `id`
 ## (`model_id`). The file appears under its name only when complete.
@@ -264,7 +279,7 @@ pub fn load_prefix(path str, id bytes, m Model) Prefix ! Fail
     if ((flags & 256) != 0) != m.q6_fast
         how := if (flags & 256) != 0 then "with" else "without"
         return Fail(msg: "{path} was made {how} --q6 fast")
-    if ((flags & 512) != 0) != q6sb_model(m)
+    if ((flags & 512) != 0) != q6sb_model(m) and not ((flags & 512) != 0 and q6sb_same(m))
         how := if (flags & 512) != 0 then "with" else "without"
         return Fail(msg: "{path} was made {how} Q6_K at one activation scale a super-block (AIL_LLM_Q6SB)")
     if ((flags & 1024) != 0) != q8f_model(m)
@@ -300,7 +315,7 @@ pub fn load_prefix(path str, id bytes, m Model) Prefix ! Fail
         while p < n
             e := (p + KV_BLOCK).min(n)
             if f16
-                c.kv[li].push(f16_block_at(d, ks, vs, p, e, w, kv_t_on(m)))
+                c.kv[li].push(f16_block_at(d, ks, vs, p, e, w, kv_lay_on(m, m.cfg.n_kv, m.cfg.hd)))
             else
                 c.kv[li].push(ref KvBlock(
                     k: [d.f64_le(ks + 8 * i) for i in p * w..e * w],
@@ -314,6 +329,7 @@ pub fn load_prefix(path str, id bytes, m Model) Prefix ! Fail
                 ))
             p = e
     c.pos = n
+    lr_loaded(m, mut c, ids)
     Prefix(ids: ids, cache: c)
 
 ## `load_prefix` of an 8-bit file (`d`, `n` positions of `w` numbers) whose
@@ -349,6 +365,7 @@ fn load_i8(path str, d bytes, n int, w int, var int, m Model, v2 bool) Prefix ! 
     if at != d.len()
         return Fail(msg: "{path} is cut short or damaged")
     c.pos = n
+    lr_loaded(m, mut c, ids)
     Prefix(ids: ids, cache: c)
 
 ## `load_prefix` of a format-2 file of `f16` or f64 keys and values: each
@@ -363,6 +380,8 @@ fn load_v2(path str, d bytes, n int, w int, f16 bool, m Model) Prefix ! Fail
     mut at := KV_HEAD + 4 * n
     for li in 0..c.kv.len()
         lw := layer_w(c, li)
+        # A layer of another width (Gemma 4) has heads of its own size: any layout serves it.
+        lay := kv_lay_on(m, if lw == w then m.cfg.n_kv else 0, m.cfg.hd)
         if at + 16 > d.len()
             return Fail(msg: "{path} is cut short or damaged")
         ln := d.i64_le(at + 8)
@@ -376,7 +395,7 @@ fn load_v2(path str, d bytes, n int, w int, f16 bool, m Model) Prefix ! Fail
         while ln > 0 and p < n
             e := (p + KV_BLOCK).min(n)
             if f16
-                c.kv[li].push(f16_block_at(d, ks, vs, p, e, lw, kv_t_on(m)))
+                c.kv[li].push(f16_block_at(d, ks, vs, p, e, lw, lay))
             else
                 c.kv[li].push(ref KvBlock(
                     k: [d.f64_le(ks + 8 * i) for i in p * lw..e * lw],
@@ -395,6 +414,7 @@ fn load_v2(path str, d bytes, n int, w int, f16 bool, m Model) Prefix ! Fail
     if at != d.len()
         return Fail(msg: "{path} is cut short or damaged")
     c.pos = n
+    lr_loaded(m, mut c, ids)
     Prefix(ids: ids, cache: c)
 
 ## Reads the recurrent state at `d[at..]` (its hash, length and data) into

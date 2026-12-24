@@ -1,0 +1,312 @@
+# SenseNova Loop (`sensenova_loop`): Qwen 3.5's layers, some of them run more
+# than once, with residual streams around those layers
+# (modeling_sensenova_loop.py; tools/ref/snloop_ref.py is the f64 reference).
+#
+# - The file's `loop.start` to `loop.end` layers run `loop.count` times over,
+#   each run with a cache of its own and the weights shared. `block_count`
+#   counts the runs, and the layers after the loop are named by run: the file
+#   holds `blk.0` to `blk.{loop.end - 1}`, then `blk.{end + (count - 1) (end -
+#   start)}` on (`snloop_src`).
+# - Entering layer `hyper_connection.start`, the state becomes
+#   `hyper_connection.count` equal streams; leaving layer
+#   `hyper_connection.end - 1`, it is their mean. Between, each half of a layer
+#   has a router (`hc_attn_fn`, `hc_ffn_fn`): the streams side by side, RMS-normed
+#   together (eps 1e-6, no weight), give S logits `a`, S logits `b` and S x S
+#   logits `c`. The half reads `sum_s sigmoid(a_s) x_s` times `pre_scale`, and
+#   stream d after it is `sum_s M_ds x_s + 2 sigmoid(b_d) y`, with M the
+#   Sinkhorn form of `c` (`sinkhorn_iterations` rounds, rows then columns, in
+#   logs), or the identity where `fixed_identity` (then the router has no `c`).
+#
+# The layers load and run as Qwen 3.5's (`qwen35`): the passes of model.ail
+# take the plain layers as they are and hand each run of layers with streams to
+# `snloop_multi`.
+
+## The architecture's name in its files.
+SNLOOP := "sensenova_loop"
+
+## The streams of a SenseNova Loop model.
+pub struct SnLoop
+    ## Each layer's routers with their biases (attention's, the MLP's); none
+    ## outside the streams.
+    att List[QLin?]
+    ffn List[QLin?]
+    ## Whether a layer is the first, or the last, of a run with streams.
+    first List[bool]
+    last List[bool]
+    hc int
+    iters int
+    fixed bool
+    pre float
+
+fn is_snloop(m Model) bool
+    m.snl != none
+
+## The file's layer that run `i` of the layers uses, by the settings `loop.*`
+## of `arch` (`i` itself without them).
+fn snloop_src(g Gguf, arch str, i int) int
+    s, e, n := snloop_span(g, arch)
+    if n > 1 and i >= e and i < s + n * (e - s)
+        return s + (i - s) % (e - s)
+    i
+
+## The first layer of the loop, the one after its last, and its runs (1
+## without a loop).
+fn snloop_span(g Gguf, arch str)(int, int, int)
+    n := if v := g.meta.get("{arch}.loop.count") then v.i else 1
+    s := if v := g.meta.get("{arch}.loop.start") then v.i else 0
+    e := if v := g.meta.get("{arch}.loop.end") then v.i else 0
+    if e <= s or n < 1 then (0, 0, 1) else (s, e, n)
+
+fn gload_snloop(d bytes, g Gguf, arch str, n_layers int, dim int) SnLoop ! Fail
+    s, e, n := snloop_span(g, arch)
+    if s < 0 or s + n * (e - s) > n_layers
+        return Fail(msg: "{arch}: layers {s} to {e} run {n} times do not fit in {n_layers}")
+    hk := "{arch}.hyper_connection"
+    hs := if v := g.meta.get("{hk}.start") then v.i else 0
+    he := if v := g.meta.get("{hk}.end") then v.i else 0
+    # The streams stay on one side of each end of the loop, as the model's
+    # own check has it: a run of layers then holds whole stream blocks.
+    if hs < he and not (he <= s or (hs >= s and he <= e) or hs >= e) and n > 1
+        return Fail(msg: "{hk}: streams over layers {hs} to {he} cross an end of the loop of {s} to {e}")
+    mut out := SnLoop(
+        att: [none for _i in 0..n_layers],
+        ffn: [none for _i in 0..n_layers],
+        first: [false for _i in 0..n_layers],
+        last: [false for _i in 0..n_layers],
+        hc: if v := g.meta.get("{hk}.count") then v.i else 1,
+        iters: if v := g.meta.get("{hk}.sinkhorn_iterations") then v.i else 0,
+        fixed: if v := g.meta.get("{hk}.fixed_identity") then v.i != 0 else false,
+        pre: meta_float(g, "{hk}.pre_scale", 1.0),
+    )
+    if out.hc < 2 or he <= hs
+        return out
+    # Layers after the loop are numbered in the file by run; `start` and `end`
+    # count the model's own layers.
+    skip := (n - 1) * (e - s)
+    for i in 0..n_layers
+        f := snloop_src(g, arch, i)
+        own := if n > 1 and f >= s + n * (e - s) then f - skip else f
+        if own < hs or own >= he
+            continue
+        out.att[i] = snloop_router(d, g, "blk.{f}.hc_attn_fn", dim, out)?
+        out.ffn[i] = snloop_router(d, g, "blk.{f}.hc_ffn_fn", dim, out)?
+        out.first[i] = own == hs
+        out.last[i] = own == he - 1
+    out
+
+fn snloop_router(d bytes, g Gguf, name str, dim int, sl SnLoop) QLin ! Fail
+    w := glin(d, g, name)?
+    rows := 2 * sl.hc + (if sl.fixed then 0 else sl.hc * sl.hc)
+    if w.rows != rows or w.cols != sl.hc * dim
+        return Fail(msg: "{name}: {w.rows} x {w.cols}, expected {rows} x {sl.hc * dim}")
+    w
+
+## The layers from `li`, the first of a run with streams, to the run's last,
+## for the tokens `xs` (`layer_fwd_multi`'s arguments): the state after them.
+fn snloop_multi(
+    m Model,
+    sl SnLoop,
+    xs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    at List[int],
+    cs List[List[float]],
+    sn List[List[float]],
+    mut ns List[int],
+) List[List[float]]
+    nt := xs.len()
+    dim := m.cfg.dim
+    # Each token's streams side by side.
+    mut ss := [snloop_enter(xs[t], sl.hc) par for t in 0..nt]
+    mut i := li
+    while true
+        l := m.layers[i]
+        ra := sl.att[i] else unreachable("{SNLOOP}: layer {i} without its router")
+        rf := sl.ffn[i] else unreachable("{SNLOOP}: layer {i} without its router")
+        ga := snloop_route(m, sl, ra, ss, mut ns)
+        ha := [snloop_read(m, sl, ss[t], ga[t], l.ln1, l.ln1b) par for t in 0..nt]
+        ya := snloop_mixer(m, l, ha, mut caches, i, owner, at, cs, sn, mut ns)
+        ss = [snloop_merge(sl, ss[t], ga[t], ya[t], dim) par for t in 0..nt]
+        gf := snloop_route(m, sl, rf, ss, mut ns)
+        hf := [snloop_read(m, sl, ss[t], gf[t], l.ln2, l.ln2b) par for t in 0..nt]
+        yf := mlp_tokens(m, l, hf, hf, mut ns)
+        ss = [snloop_merge(sl, ss[t], gf[t], yf[t], dim) par for t in 0..nt]
+        if sl.last[i]
+            break
+        i += 1
+    [snloop_leave(ss[t], sl.hc, dim) par for t in 0..nt]
+
+fn snloop_enter(x List[float], hc int) List[float]
+    mut out := List[float]()
+    out.reserve(hc * x.len())
+    for _s in 0..hc
+        out.extend(x)
+    out
+
+fn snloop_leave(ss List[float], hc int, dim int) List[float]
+    mut out := ss[..dim]
+    for s in 1..hc
+        for i in 0..dim
+            out[i] += ss[s * dim + i]
+    nf := hc.to_float()
+    for i in 0..dim
+        out[i] = out[i] / nf
+    out
+
+## Router `r`'s weights for each token's streams `ss`: S to read by (times
+## `pre_scale`), S to write by, and the S x S mix, row by destination.
+fn snloop_route(m Model, sl SnLoop, r QLin, ss List[List[float]], mut ns List[int]) List[List[float]]
+    flat := [snloop_norm(x) par for x in ss]
+    ps := matvecs_k_ns(m.d, [r], m.bf, flat, mut ns)[0]
+    [snloop_gates(sl, p) for p in ps]
+
+## `x` over the root of its mean square (plus 1e-6).
+fn snloop_norm(x List[float]) List[float]
+    mut sum := 0.0
+    for v in x
+        sum += v * v
+    k := 1.0 / (sum / x.len().to_float() + 1e-6).sqrt()
+    [v * k for v in x]
+
+fn snloop_gates(sl SnLoop, p List[float]) List[float]
+    hc := sl.hc
+    mut out := List[float]()
+    for s in 0..hc
+        out.push(sl.pre / (1.0 + (-p[s]).exp()))
+    for s in hc..2 * hc
+        out.push(2.0 / (1.0 + (-p[s]).exp()))
+    if sl.fixed
+        for j in 0..hc * hc
+            out.push(if j % (hc + 1) == 0 then 1.0 else 0.0)
+        return out
+    out.extend(snloop_sinkhorn(p[2 * hc..2 * hc + hc * hc], hc, sl.iters))
+    out
+
+## The matrix of logs `c` (`hc` rows) after `iters` rounds that bring each
+## row's, then each column's, exponentials to a sum of one.
+fn snloop_sinkhorn(c List[float], hc int, iters int) List[float]
+    mut v := c
+    for _r in 0..iters
+        for a in 0..hc
+            snloop_unit(mut v, a * hc, 1, hc)
+        for a in 0..hc
+            snloop_unit(mut v, a, hc, hc)
+    [x.exp() for x in v]
+
+## The `n` logs of `v` from `b` on, `step` apart, less the log of the sum of
+## their exponentials.
+fn snloop_unit(mut v List[float], b int, step int, n int)
+    mut top := v[b]
+    for j in 1..n
+        top = top.max(v[b + j * step])
+    mut sum := 0.0
+    for j in 0..n
+        sum += (v[b + j * step] - top).exp()
+    lse := top + sum.ln()
+    for j in 0..n
+        v[b + j * step] -= lse
+
+## What a half of a layer reads of the streams `ss` by the gates `g`, through
+## its norm (`w`, `b`).
+fn snloop_read(m Model, sl SnLoop, ss List[float], g List[float], w List[float], b List[float]) List[float]
+    dim := m.cfg.dim
+    mut x := [ss[i] * g[0] for i in 0..dim]
+    for s in 1..sl.hc
+        k := g[s]
+        for i in 0..dim
+            x[i] += ss[s * dim + i] * k
+    pre_norm(m, x, w, b)
+
+## The streams `ss` after a half's output `y`.
+fn snloop_merge(sl SnLoop, ss List[float], g List[float], y List[float], dim int) List[float]
+    hc := sl.hc
+    mut out := List[float]()
+    out.reserve(hc * dim)
+    for d in 0..hc
+        k := g[hc + d]
+        mut x := [y[i] * k for i in 0..dim]
+        for s in 0..hc
+            w := g[2 * hc + d * hc + s]
+            for i in 0..dim
+                x[i] += ss[s * dim + i] * w
+        out.extend(x)
+    out
+
+## The gated delta net or the gated attention of layer `l` for the normed
+## inputs `hs`, without the residual.
+fn snloop_mixer(
+    m Model,
+    l Layer,
+    hs List[List[float]],
+    mut caches List[Cache],
+    li int,
+    owner List[int],
+    at List[int],
+    cs List[List[float]],
+    sn List[List[float]],
+    mut ns List[int],
+) List[List[float]]
+    cfg := m.cfg
+    nt := hs.len()
+    one := owner.all(|o| o == owner[0])
+    if g := l.gdn
+        mut p := matvecs_k_ns(m.d, [l.q, l.k, l.v], m.bf, hs, mut ns)
+        pa := if al := g.alpha then matvecs_k_ns(m.d, [al], m.bf, hs, mut ns)[0] else List[List[float]]()
+        mut ys := List[List[float]]()
+        if one and nt > 1
+            p2 := p.pop() else []
+            p1 := p.pop() else []
+            mut p0 := p.pop() else []
+            ys = gdn_run(g, mut p0, p1, p2, pa, caches[owner[0]].gdn[li], cfg.eps)
+        else
+            for j in 0..nt
+                pj := [p[0][j], p[1][j], if pa.is_empty() then p[2][j] else p[2][j].concat(pa[j])]
+                ys.push(gdn_token(g, pj, caches[owner[j]].gdn[li], cfg.eps))
+        return matvecs_k_ns(m.d, [l.o], m.bf, fold_gdn_outs(m, l, ys), mut ns)[0]
+    mut qkv := layer_qkv_k(m, l, hs, mut ns)
+    vs := qkv.pop() else []
+    ks0 := qkv.pop() else []
+    qf := qkv.pop() else []
+    gs := [qgate_half(qf[j], cfg.n_heads, cfg.hd, 1) par for j in 0..nt]
+    qs := [q_token(m, l, qgate_half(qf[j], cfg.n_heads, cfg.hd, 0), at[j], cs[j], sn[j]) par for j in 0..nt]
+    ks := [k_token(m, l, ks0[j], at[j], cs[j], sn[j]) par for j in 0..nt]
+    mut atts := List[List[float]]()
+    mut j0 := 0
+    while j0 < nt
+        # One stream's tokens, which come one after the other.
+        mut j1 := j0 + 1
+        while j1 < nt and owner[j1] == owner[j0]
+            j1 += 1
+        s := owner[j0]
+        glue_kv_add(mut caches[s].kv[li], ks[j0..j1], vs[j0..j1], m)
+        atts.extend(heads_k(m, l, qs, caches[s].kv[li], [j for j in j0..j1], at[j0] - j0, false))
+        j0 = j1
+    os := [sub_norm(m, apply_qgate(atts[j], gs[j]), l.sub1) par for j in 0..nt]
+    matvecs_k_ns(m.d, [l.o], m.bf, os, mut ns)[0]
+
+# ---- Tests ----
+
+## A file of 6 layers whose 1 to 3 run twice: 8 runs, the last three layers
+## named by run.
+@test fn the_looped_layers_come_back_and_the_rest_keep_their_names()
+    mut meta := Map[str, GVal]()
+    for kv in [("loop.start", 1), ("loop.end", 3), ("loop.count", 2)]
+        meta["a.{kv.0}"] = GVal(ty: 4, i: kv.1, f: 0.0, s: "", ety: 0, n: 0, off: 0)
+    g := Gguf(version: 3, meta: meta, tensors: Map[str, TensorInfo](), names: [])
+    assert_eq([snloop_src(g, "a", i) for i in 0..8], [0, 1, 2, 1, 2, 5, 6, 7])
+    assert_eq([snloop_src(g, "b", i) for i in 0..4], [0, 1, 2, 3])
+
+## Rows and columns of a mix sum to one, and equal logits mix evenly.
+@test fn sinkhorn_sums_to_one()
+    v := snloop_sinkhorn([2.0, -1.0, 0.5, 0.25], 2, 40)
+    for a in 0..2
+        assert((v[2 * a] + v[2 * a + 1] - 1.0).abs() < 1e-9)
+        assert((v[a] + v[2 + a] - 1.0).abs() < 1e-9)
+    for x in snloop_sinkhorn([0.0, 0.0, 0.0, 0.0], 2, 1)
+        assert((x - 0.5).abs() < 1e-12)
+
+## Streams that enter equal and leave unmixed are the state itself.
+@test fn streams_leave_as_their_mean()
+    x := [1.0, -2.0, 4.0]
+    assert_eq(snloop_leave(snloop_enter(x, 4), 4, 3), x)

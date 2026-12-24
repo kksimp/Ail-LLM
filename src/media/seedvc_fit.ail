@@ -33,6 +33,46 @@ struct FitClip
     # The clip's part of its conversions to other voices (none without the tone-color converter).
     src OvSrc?
 
+## The speech encoder of a run: on the GPU with `--gpu` (`g` holds it, up for the whole run), else on the CPU with its
+## packed weights held. A window that fails on the device is done on the CPU, and so is every one after it.
+struct FitEnc
+    g List[WhGpu]
+    dev List[SvDev]
+    ms int
+
+## The content features of `w16` (16 kHz, at most 30 s): `sv_content`'s, or the device's (f32 sums in its order, with
+## half-precision weights where its products read those).
+fn fit_content(mut e FitEnc, mut m SvModels, w16 List[float]) List[float]
+    t0 := time.mono_ns()
+    if not e.g.is_empty()
+        mel := wh_log_mel(w16, m.content.n_mels)
+        keep := (w16.len() / 320 + 1).min(WH_N_FRAMES / 2)
+        if y := wh_gpu_first(e.g[0], mel[0..WH_N_FRAMES * m.content.n_mels], keep)
+            if (env.get("SV_GPU_CHECK") else "") == "1"
+                wh_gpu_report(y, sv_content(m.content, w16))
+            e.ms += (time.mono_ns() - t0) / 1000000
+            return y
+        else err
+            io.eprint("seedvc train: {err.msg}; the speech encoder runs on the CPU from here")
+            e.g[0].close()
+            e.g = List[WhGpu]()
+    if m.content.ly.is_empty()
+        m.content.hold()
+    y := sv_content(m.content, w16)
+    e.ms += (time.mono_ns() - t0) / 1000000
+    y
+
+## The encoder of a run: on the system's GPU when `on_gpu` and there is one that can (said on stderr when not).
+fn fit_enc(m SvModels, on_gpu bool) FitEnc
+    if on_gpu and (env.get("SV_GPU_FAIL") else "") != "content"
+        if dev := sv_try_gpu()
+            if g := sv_content_gpu(dev, m.content)
+                return FitEnc(g: [g], dev: [SvDev(dev: dev)], ms: 0)
+            else err
+                io.eprint("seedvc train: {err.msg}; the speech encoder runs on the CPU")
+            return FitEnc(g: List[WhGpu](), dev: [SvDev(dev: dev)], ms: 0)
+    FitEnc(g: List[WhGpu](), dev: List[SvDev](), ms: 0)
+
 ## A small seeded generator (xorshift64*): uniform numbers in [0, 1).
 struct FitRng
     s u64
@@ -59,13 +99,13 @@ fn fit_wavs(dir str) List[str]
     out.sorted()
 
 ## Reads and analyses one clip; none when it is shorter than 1 s or longer than 30 s.
-fn fit_clip(m SvModels, ov SvOv?, file str) FitClip? ! Fail
+fn fit_clip(mut m SvModels, mut enc FitEnc, ov SvOv?, file str) FitClip? ! Fail
     wave := sv_load(file)?
     if wave.len() < SV_SR or wave.len() > SV_SR * 30
         return none
     w16 := sv_resample(wave, SV_SR, 16000)
     mel := sv_voc_mel(wave)
-    s := sv_content(m.content, w16)
+    s := fit_content(mut enc, mut m, w16)
     pm := sv_pitch_mel(w16)
     f0 := sv_decode_f0(m.pitch.salience(pm, pm.len() / 128), pm.len() / 128, 0.03)
     fb := sv_fbank(w16, 80)
@@ -84,7 +124,7 @@ fn fit_clip(m SvModels, ov SvOv?, file str) FitClip? ! Fail
 ## The "other voice" content of a clip (the reference's `S_alt`): the clip at 22.05 kHz through the tone-color
 ## converter from its own speaker vector to a random one of the table (posterior noise from `seed`), back to 44.1 kHz,
 ## then 16 kHz, then the content encoder. Without a converter in the weights, the clip's own content.
-fn fit_alt(m SvModels, ov SvOv?, c FitClip, mut rng FitRng, seed int) List[float]
+fn fit_alt(mut m SvModels, mut enc FitEnc, ov SvOv?, c FitClip, mut rng FitRng, seed int) List[float]
     o := ov else return c.s_ori
     src := c.src else return c.s_ori
     t0 := time.mono_ns()
@@ -93,19 +133,19 @@ fn fit_alt(m SvModels, ov SvOv?, c FitClip, mut rng FitRng, seed int) List[float
     t1 := time.mono_ns()
     w16 := sv_resample(sv_resample(conv, 22050, SV_SR), SV_SR, 16000)
     t2 := time.mono_ns()
-    y := sv_content(m.content, w16)
+    y := fit_content(mut enc, mut m, w16)
     if (env.get("SV_PROF") else "") == "1"
         io.eprint("other voice: tone {(t1 - t0) / 1000000} ms, resampling {(t2 - t1) / 1000000}, speech encoder {(time.mono_ns() - t2) / 1000000}")
     y
 
 ## One step of the trainer on clip `c`: `train_one_step` with `rng`'s other voice, prompt length, time and dropout, and
 ## the noise of `seed`; gives the loss.
-fn fit_step(mut tr SvTrainer, m SvModels, ov SvOv?, c FitClip, mut rng FitRng, seed int) float
+fn fit_step(mut tr SvTrainer, mut m SvModels, mut enc FitEnc, ov SvOv?, c FitClip, mut rng FitRng, seed int) float
     nt := c.nf
     hid := m.dit.hid
     prof := (env.get("SV_PROF") else "") == "1"
     t0 := time.mono_ns()
-    alt := fit_alt(m, ov, c, mut rng, seed + 500000)
+    alt := fit_alt(mut m, mut enc, ov, c, mut rng, seed + 500000)
     t0a := time.mono_ns()
     alt_cond := m.dit.regulate(alt, alt.len() / hid, nt, c.f0)
     ori_cond := m.dit.regulate(c.s_ori, c.ns, nt, c.f0)
@@ -136,7 +176,7 @@ fn fit_step(mut tr SvTrainer, m SvModels, ov SvOv?, c FitClip, mut rng FitRng, s
         io.eprint("step: other voice {(t0a - t0) / 1000000} ms, conditions {(t1 - t0a) / 1000000}, inputs {(t2 - t1) / 1000000}, forward {(t3 - t2) / 1000000}, backward {(t4 - t3) / 1000000}, update {(time.mono_ns() - t4) / 1000000}")
     loss
 
-pub fn sv_train_cmd(weights str, jobfile str) ! Fail
+pub fn sv_train_cmd(weights str, jobfile str, gpu_flag bool) ! Fail
     text := fs.read_text(jobfile) else return Fail(msg: "cannot read {jobfile}")
     j := parse_json(text) else return Fail(msg: "{jobfile} is not JSON")
     data := j.str("data") else return Fail(msg: "{jobfile}: no data")
@@ -147,19 +187,24 @@ pub fn sv_train_cmd(weights str, jobfile str) ! Fail
     fs.make_dir(out) else return Fail(msg: "cannot make {out}")
     t0 := time.mono_ns()
     mut m := sv_models_fit(weights)?
-    m.content.hold()
+    on_gpu := gpu_flag or (j.bool("gpu") else false)
+    mut enc := fit_enc(m, on_gpu)
     ov := if m.wt.has("ov.dec.conv_pre.weight") and m.wt.has("ov.se_db") then sv_ov(m.wt) else none
     mut clips := List[FitClip]()
     for f in fit_wavs(data)
-        if c := fit_clip(m, ov, f)?
+        if c := fit_clip(mut m, mut enc, ov, f)?
             clips.push(c)
         else
             print("Audio {f} is too short or too long, skipping")
+            io.flush()
     if clips.is_empty()
         return Fail(msg: "{data}: no .wav clips of 1 to 30 s")
     print("\{\"event\": \"clips\", \"count\": {clips.len()}, \"ms\": {time.since_ms(t0)}}")
+    io.flush()
     m.pitch = sv_pitch_none(m.wt)
     mut tr := sv_trainer(m.wt, keep)
+    if not enc.dev.is_empty() and (env.get("SV_GPU_FAIL") else "") != "dit"
+        tr.on_gpu(enc.dev[0].dev)
     mut rng := FitRng(s: (seed * 2 + 1).to_u64() * 2654435761.to_u64() + 88172645463325252.to_u64())
     mut ema := 0.0
     mut it := 0
@@ -173,17 +218,21 @@ pub fn sv_train_cmd(weights str, jobfile str) ! Fail
             order[k] = order[r]
             order[r] = sw
         for ci in order
-            loss := fit_step(mut tr, m, ov, clips[ci], mut rng, seed * 1000003 + it)
+            loss := fit_step(mut tr, mut m, mut enc, ov, clips[ci], mut rng, seed * 1000003 + it)
             ema = if it > 0 then ema * 0.99 + loss * 0.01 else loss
             if it % 10 == 0
                 print("epoch {epoch}, step {it}, loss: {ema}")
+                io.flush()
             it += 1
             if it >= steps
                 break
         epoch += 1
     model := path.join(out, "ft_model.ail.safetensors")
     fit_write(weights, m.wt, tr, model)?
-    print("\{\"event\": \"trained\", \"model\": \"{model}\", \"alt\": {ov != none}, \"ms\": {time.since_ms(t0)}}")
+    on_dev := not enc.g.is_empty() or tr.gpu_on()
+    if not enc.g.is_empty()
+        enc.g[0].close()
+    print("\{\"event\": \"trained\", \"model\": \"{model}\", \"alt\": {ov != none}, \"gpu\": {on_dev}, \"ms\": {time.since_ms(t0)}}")
 
 ## WEIGHTS with the trainer's tensors in place of their originals and without the training's own tensors (`ov.`, the
 ## tone-color converter), written beside `out` then renamed onto it: the header lists the rest in their order with

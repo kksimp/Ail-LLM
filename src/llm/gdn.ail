@@ -53,6 +53,8 @@ pub struct Kda
     ## the convolution times `exp(softplus(-b) - softplus(-(b + d)))` of its
     ## rate's logit `b` and this `d`; `none` for none.
     rda QLin? = none
+    ## Whether `rda`'s product is `b + d` already (Raon-1 nano's files).
+    rsum bool = false
     ## Raon-1's decay without a lower bound: `-softplus(-(f + dt) * a)`, not
     ## Kimi Linear's `softplus(f + dt) * a`.
     spa bool = false
@@ -182,6 +184,8 @@ pub struct GdnState
     ## At most this many copies (`gdn_kept`) when not 0: a one-shot run's
     ## (`gdn_one_shot`), which never cuts back further than its last pass.
     ckmax int = 0
+    ## Positions of history dropped at once (`gdn_beside`).
+    dropn int = 256
     ## Beside `ck`, a copy in singles: `ck32[i]` holds copy `i` and `ck[i]`
     ## is empty where the state was in singles when it was copied (`s32`), so a
     ## copy takes half the bytes; else `ck32[i]` is empty. As long as `ck`, or
@@ -325,6 +329,7 @@ fn gdn_copy(st ref GdnState) ref GdnState
         s32: st.s32,
         cks: st.cks,
         ckmax: st.ckmax,
+        dropn: st.dropn,
         ck32: st.ck32,
         hist32: st.hist32,
         h32: st.h32,
@@ -704,14 +709,14 @@ fn gdn_inputs(st ref GdnState, qkv List[List[float]], t0 int, r0 int, r1 int) Li
             out.extend(qkv[r - t0])
     out
 
-## Drops the histories before position `p` once at least `GDN_DROP`
+## Drops the histories before position `p` once at least `GdnState.dropn`
 ## positions would go: a cut before them feeds again from a copy
 ## (`gdn_reach`). Each position is `conv` numbers (Qwen3.5 0.8B: about 0.9 MB
 ## a token over its layers).
 ## Positions past the history are `qkv`'s from `t0` (`gdn_kept`): a drop
 ## past its end empties it, and they join it from `p` on.
 fn gdn_drop(st ref GdnState, p int, qkv List[List[float]], t0 int)
-    if p - st.h0 >= (if st.ckmax > 0 then GDN_DROP_ONE else GDN_DROP)
+    if p - st.h0 >= (if st.ckmax > 0 then GDN_DROP_ONE else st.dropn)
         gdn_drop_to(st, p, qkv, t0)
 
 ## `gdn_drop` of however few positions.
@@ -772,8 +777,19 @@ pub fn gdn_bytes(c Cache) int
         n += gdn_hlen(st) * st.w * (if st.h32 then 4 else 8)
     n
 
-## Positions of history `gdn_drop` drops at once.
+## Positions of history `gdn_drop` drops at once: a request alone can be cut
+## back that far with no token fed again (an edit in the middle of a text).
 GDN_DROP := 256
+
+## `GDN_DROP` while several requests are live (`gdn_beside`): each holds up
+## to that many positions more (Qwen3.5 0.8B: 0.45 MB each in singles).
+GDN_DROP_LIVE := 64
+
+## Sets how much history the states of `c` keep, whether or not other requests
+## are live. Only how far back a cut replays changes, never the numbers.
+pub fn gdn_beside(c Cache, others bool)
+    for li in 0..c.gdn.len()
+        c.gdn[li].dropn = if others then GDN_DROP_LIVE else GDN_DROP
 
 ## `GDN_DROP` of a one-shot run's states (`gdn_one_shot`).
 GDN_DROP_ONE := 32
@@ -1362,6 +1378,7 @@ fn gdn_gb(g Gdn, ba List[float]) List[float]
         # Kimi K3's sign (`Kda.neg`); times 1.0 the same bits.
         sg := if kd := g.kda then (if kd.neg then -1.0 else 1.0) else 1.0
         spa := if kd := g.kda then kd.spa else false
+        rsum := if kd := g.kda then kd.rsum else false
         gs = if lb != 0.0 then [
             lb / (1.0 + (-(ba[c] + g.dt[c]) * g.a[c / g.hk] * sg).exp())
             for c in 0..ng
@@ -1373,7 +1390,8 @@ fn gdn_gb(g Gdn, ba List[float]) List[float]
             # The values' scales after the rates (`Kda.rda`).
             for h in 0..g.nv
                 b := ba[ng + h]
-                bs.push((softplus1(-b) - softplus1(-(b + ba[ng + g.nv + h]))).exp())
+                w := if rsum then ba[ng + g.nv + h] else b + ba[ng + g.nv + h]
+                bs.push((softplus1(-b) - softplus1(-w)).exp())
     for h in 0..(if kda then 0 else g.nv)
         gi := h / r
         j := h % r
@@ -2163,7 +2181,7 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
     if g := l.gdn
         cfg := m.cfg
         h := pre_norm(m, x, l.ln1, l.ln1b)
-        mut p0 := matvecs(m.d, if g.fused then [l.q, l.v] else [l.q, l.k, l.v], m.bf, h)
+        mut p0 := matvecs_s(m.scr, m.d, if g.fused then [l.q, l.v] else [l.q, l.k, l.v], m.bf, h)
         if g.fused
             qkv, z := gdn_unfuse(g, p0[0])
             p0 = [qkv, z, p0[1]]
@@ -2172,7 +2190,7 @@ fn rec_layer_fwd(m Model, l Layer, x List[float], mut c Cache, li int) List[floa
         p := if kd := g.kda then kda_p(m, kd, p0, h) else p0
         mut y := gdn_token(g, p, c.gdn[li], cfg.eps)
         fold_gdn_out(m, g, mut y)
-        x2 := res_post(m, x, matvec(m.d, l.o, m.bf, y), l.post1)
+        x2 := res_post(m, x, matvec_s(m.scr, m.d, l.o, m.bf, y), l.post1)
         h2 := pre_norm(m, x2, l.ln2, l.ln2b)
         return res_post(m, x2, mlp_one(m, l, h2, x), l.post2)
     x
@@ -2302,6 +2320,8 @@ fn ggdn(d bytes, g Gguf, arch str, p str) Gdn ! Fail
     nv := meta_int(g, "{arch}.ssm.time_step_rank")?
     inner := meta_int(g, "{arch}.ssm.inner_size")?
     dc := meta_int(g, "{arch}.ssm.conv_kernel")?
+    if nv < 1 or nk < 1 or hk < 1 or dc < 1
+        return Fail(msg: "{p}: {nv} value heads, {nk} key heads of {hk} and {dc} taps")
     hv := inner / nv
     if hv != hk or nv % nk != 0
         return Fail(msg: "{p}: {nv} value heads of {hv} on {nk} key heads of {hk} are not supported")
@@ -2344,13 +2364,16 @@ fn kda_bound(g Gguf, arch str) float
 fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
     hk := meta_int(g, "{arch}.kda.head_dim")?
     dc := meta_int(g, "{arch}.ssm.conv_kernel")?
-    mut w := gvec(d, g, "{p}.ssm_conv1d_q.weight")?
-    w.extend(gvec(d, g, "{p}.ssm_conv1d_k.weight")?)
-    w.extend(gvec(d, g, "{p}.ssm_conv1d_v.weight")?)
+    # Raon-1 nano's files keep the three in one, and so its small matrices.
+    nano := arch == "raon1nano"
+    mut w := gvec(d, g, if nano then "{p}.ssm_conv1d.weight" else "{p}.ssm_conv1d_q.weight")?
+    if not nano
+        w.extend(gvec(d, g, "{p}.ssm_conv1d_k.weight")?)
+        w.extend(gvec(d, g, "{p}.ssm_conv1d_v.weight")?)
     if w.len() != 3 * nh * hk * dc
         return Fail(msg: "{p}: {w.len()} convolution taps, expected 3 times {nh} heads of {hk} of {dc}")
     dt := gvec(d, g, "{p}.ssm_dt.bias")?
-    a := gvec(d, g, "{p}.ssm_a")?
+    a := if nano then [1.0 for _h in 0..nh] else gvec(d, g, "{p}.ssm_a")?
     if dt.len() != nh * hk or a.len() != nh
         return Fail(msg: "{p}: ssm_dt.bias of {dt.len()} and ssm_a of {a.len()} for {nh} heads of {hk}")
     Gdn(
@@ -2364,7 +2387,7 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
         nv: nh,
         hk: hk,
         hv: hk,
-        kda: Kda(
+        kda: if nano then rn_kda(d, g, arch, p, nh, nh * hk)? else Kda(
             fa: glin(d, g, "{p}.ssm_f_a")?,
             fb: if g.tensors.contains("{p}.ssm_f_b.weight") then glin(d, g, "{p}.ssm_f_b")? else none,
             # Kimi K3's one full-rank gate `ssm_g`.
@@ -2376,8 +2399,9 @@ fn gkda(d bytes, g Gguf, arch str, p str, nh int) Gdn ! Fail
             rda: if g.tensors.contains("{p}.ssm_rda.weight") then glin(d, g, "{p}.ssm_rda")? else none,
             spa: arch == "raon1",
         ),
-        # llama.cpp's GLM-5.3-Flash and Raon-1 graphs norm them with 1e-6.
-        l2: if arch == "glm5-next" or arch == "raon1" then 0.000001 else 0.0,
+        # llama.cpp's GLM-5.3-Flash and Raon-1 graphs norm them with 1e-6;
+        # Raon-1 nano's code divides by the length, 1e-6 or more.
+        l2: if nano then 1e-12 elif arch == "glm5-next" or arch == "raon1" then 0.000001 else 0.0,
     )
 
 ## A layer that is only the gated delta net `g`, for the tests.
@@ -2688,3 +2712,44 @@ fn gdn_test_layer(g Gdn) Layer
         _y1 := gdn_token(base, [qkv, z, [b[0], a[0], b[1], a[1]]], s1, 0.000001)
         _y2 := gdn_token(kda, [qkv, z, [a[0], a[0], a[1], a[1], b[0], b[1]]], s2, 0.000001)
         assert(same_bits(s2.s.flatten(), s1.s.flatten()))
+
+@test fn gdn_history_is_shorter_beside_other_requests()
+    g := Gdn(
+        w: [0.1 * (i % 7).to_float() - 0.3 for i in 0..8 * 4],
+        dc: 4,
+        dt: [0.2, -0.1],
+        a: [-0.5, -1.5],
+        norm: [1.0, 0.5],
+        nk: 1,
+        nv: 2,
+        hk: 2,
+        hv: 2,
+    )
+    inp := |t int| [
+        [((t * 13 + i * 5) % 11).to_float() / 5.0 - 1.0 for i in 0..8],
+        [((t * 7 + i) % 5).to_float() / 3.0 - 0.5 for i in 0..4],
+        [((t * 3 + i * 2) % 9).to_float() / 4.0 - 1.0 for i in 0..4],
+    ]
+    mut c := Cache(
+        kv: [],
+        w: 0,
+        pos: 0,
+        f16: false,
+        i8: false,
+        act8: false,
+        act16: false,
+        gdn: [ref new_gdn_state(gdn_test_layer(g))],
+    )
+    gdn_beside(c, true)
+    mut want := List[List[float]]()
+    for t in 0..300
+        want.push(gdn_token(g, inp(t), c.gdn[0], 0.000001))
+        c.pos += 1
+    assert(gdn_hlen(c.gdn[0]) < 160)
+    # A cut before the history goes to a copy, and on from there to the same numbers.
+    for cut in [290, 200, 100, 33]
+        truncate(mut c, cut)
+        assert(c.pos <= cut)
+        for t in c.pos..300
+            assert_eq(gdn_token(g, inp(t), c.gdn[0], 0.000001), want[t])
+            c.pos += 1

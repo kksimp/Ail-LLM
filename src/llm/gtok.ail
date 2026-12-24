@@ -57,12 +57,24 @@ fn ctx_of(n int, who str, trained int) int ! Fail
 ## `TOK_CTX` when neither is given.
 pub fn tok_ctx(m Model) int ! Fail
     if m.gpu_ctx != 0
-        return ctx_of(m.gpu_ctx, "--gpu-ctx", m.cfg.ctx)?
+        return temp_ctx(m, ctx_of(m.gpu_ctx, "--gpu-ctx", m.cfg.ctx)?)?
     e := env.get("AIL_LLM_GPU_CTX") else ""
     if e == ""
-        return TOK_CTX
+        return temp_ctx(m, if r := m.long then TOK_CTX.min(r.orig) else TOK_CTX)?
     n := e.to_int() else return Fail(msg: "AIL_LLM_GPU_CTX={e} is not a number of positions")
-    ctx_of(n, "AIL_LLM_GPU_CTX", m.cfg.ctx)?
+    temp_ctx(m, ctx_of(n, "AIL_LLM_GPU_CTX", m.cfg.ctx)?)?
+
+## `n`, or why the device cannot hold that many positions: it does not apply
+## Mistral 3's temperature, which starts at `Config.temp_floor`, or
+## LongRoPE's long factors (longrope.ail).
+fn temp_ctx(m Model, n int) int ! Fail
+    if r := m.long
+        if n > r.orig
+            return Fail(msg: "{n} positions on the device: this model rotates a text of more than {r.orig} tokens by other factors, which only the CPU does")
+    cfg := m.cfg
+    if cfg.temp_scale != 0.0 and n > cfg.temp_floor
+        return Fail(msg: "{n} positions on the device: this model scales its attention from position {cfg.temp_floor} on, which only the CPU does")
+    n
 
 ## The most prompt tokens a block (`Prefill32`), and the device memory the
 ## block's integer sums and its attention scratch may take; the block is
@@ -1402,6 +1414,9 @@ struct TokState
     ## The ids of a saved prefix and of the prompt it came from, until the next prompt is read.
     before List[int] = []
     saves List[Q35Save] = []
+    ## `--prefix-dir`: the directory ("": none) and the starts it has (gq35_dir.ail).
+    dir str = ""
+    files List[Q35File] = []
 
 ## `--gpu-token f32`: the form, the device (`none`: the CPU reference runs in
 ## its place, `AIL_LLM_TOKEN_CPU=1`) and what its cache holds.
@@ -1800,8 +1815,10 @@ pub fn use_gpu_token(mut m Model, name str) str
     if name == "q35"
         return use_q35_token(mut m, ctx)
     if planes := std_planes(name)
-        if std_kq(m) and not has_dq(m)
+        if std_kq(m)
             return use_std_token(mut m, name, planes, ctx)
+        if why := nonempty(std_fmt_why(m))
+            return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if why := nonempty(arch_device_note(m))
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU's exact path"
     if planes := std_planes(name)
@@ -1876,7 +1893,7 @@ pub fn tok_feed(m Model, dt DTok, ids List[int], want int)(List[float], int) ! F
 ## What to read back for sampling options `s`: the argmax alone for greedy
 ## decoding with no penalty (and no logits file), else every logit.
 pub fn tok_want(s SampleOpts, logits_file bool) int
-    if s.temp <= 0.0 and s.repeat_penalty == 1.0 and s.presence == 0.0 and not logits_file
+    if picks_only(s) and not logits_file
         return 1
     2
 
@@ -1900,7 +1917,7 @@ pub fn tok_generate_after(
     on_text fn(bytes) bool,
 ) Generation
     t0 := time.mono_ns()
-    want := tok_want(o.sample, false)
+    want := tok_want(o.sample, o.grammar != none)
     mut sampler := new_sampler_after(o.sample, prompt)
     mut seen := Set[int]()
     if o.sample.repeat_penalty != 1.0
@@ -1951,6 +1968,8 @@ pub fn tok_generate_after(
     # no list of the vocabulary's size is built or scanned a token.
     step_want := if want == 1 and (is_std or dt.q35 != none) then 3 else want
     mut have := -1
+    # The state of `o.grammar` after the output so far.
+    mut at := 0
     while out.len() < o.max_tokens
         known := ready.len() > 0
         mut nxt := have
@@ -1958,9 +1977,12 @@ pub fn tok_generate_after(
             nxt = ready[0]
             ready = ready[1..]
         elif have < 0
-            nxt = sampler.pick(ls, seen)
+            nxt = if g := o.grammar
+                sampler.pick_of(ls, seen, |id| g.takes(tk, at, id, o.eos))
+            else
+                sampler.pick(ls, seen)
         have = -1
-        if o.eos.contains(nxt)
+        if nxt < 0 or o.eos.contains(nxt)
             finish = Finish.Eos
             break
         out.push(nxt)
@@ -1981,6 +2003,11 @@ pub fn tok_generate_after(
                 finish = Finish.Cancelled
                 break
             shown = safe
+        if g := o.grammar
+            at = g.after_token(tk, at, nxt)
+            if g.is_over(at)
+                finish = Finish.Eos
+                break
         if out.len() == o.max_tokens
             break
         pos := prompt.len() + out.len() - 1
@@ -2520,6 +2547,7 @@ fn test_model32s(dim int, layers int, nh int, nkv int, ffn int, vocab int, bf16 
         kv_f16: true,
         act8: false,
         costs: ref new_pass_costs(),
+        kept: ref Kept(bytes: 0),
         taps: ref no_taps(),
         scr: new_scratch(),
         ghead: none,
