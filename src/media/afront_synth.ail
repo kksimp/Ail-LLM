@@ -256,12 +256,23 @@ fn afront_rs_one(x List[f32], table List[List[f32]], i int, inv_ratio f32) f32
 ## Scales planar stereo so the `1 - peak_clip / 1e6` quantile of the absolute
 ## values is 1, clipping the rest (`audio_normalize`).
 pub fn afront_normalize(mut l List[f32], mut r List[f32], peak_clip int)
+    gain := afront_gain(l, r, peak_clip) else return
+    for i in 0..l.len()
+        l[i] = afront_clamp1(l[i] * gain)
+    for i in 0..r.len()
+        r[i] = afront_clamp1(r[i] * gain)
+
+## The quantile's place among `n` absolute values in rising order.
+pub fn afront_peak_at(n int, peak_clip int) int
+    pc := peak_clip.max(0).min(999)
+    ((n - 1).to_float() * (1.0 - pc.to_float() / 1000000.0)).to_int()
+
+## The factor `afront_normalize` scales by; none where it leaves the audio alone.
+pub fn afront_gain(l List[f32], r List[f32], peak_clip int) f32?
     n := l.len() + r.len()
     if n == 0
-        return
-    pc := peak_clip.max(0).min(999)
-    pct := 1.0 - pc.to_float() / 1000000.0
-    idx := ((n - 1).to_float() * pct).to_int()
+        return none
+    idx := afront_peak_at(n, peak_clip)
     mut abs := List[f32]()
     abs.reserve(n)
     for v in l
@@ -271,14 +282,10 @@ pub fn afront_normalize(mut l List[f32], mut r List[f32], peak_clip int)
     abs.sort()
     rf := abs[idx]
     if rf < (1e-6).to_f32()
-        return
-    gain := (1.0).to_f32() / rf
-    for i in 0..l.len()
-        l[i] = afront_clamp1(l[i] * gain)
-    for i in 0..r.len()
-        r[i] = afront_clamp1(r[i] * gain)
+        return none
+    (1.0).to_f32() / rf
 
-fn afront_clamp1(x f32) f32
+pub fn afront_clamp1(x f32) f32
     if x > (1.0).to_f32()
         return (1.0).to_f32()
     if x < (-1.0).to_f32()
@@ -331,6 +338,11 @@ pub struct AfrontOpts
     pub act8 bool = false
     pub gpu bool = false
     pub dump str = ""
+    ## `--parts`: the track's audio is also written window by window as it is decoded (ace_parts.ail), to
+    ## `{parts}.part{k}.wav`; empty for none. `bits` and `peak_clip` are the output's.
+    pub parts str = ""
+    pub bits int = 16
+    pub peak_clip int = 10
 
 fn afront_f32(x float) float
     x.to_f32().to_float()
@@ -636,20 +648,26 @@ pub fn afront_render(
         io.eprint("[VAE] Tiled decode: {(t + stride - 1) / stride} tiles (chunk={o.chunk}, overlap={ov}, stride={stride})")
     t_vd := time.mono_ns()
     lat := [v.to_f32() for v in x]
-    mut l := List[f32]()
-    mut rch := List[f32]()
-    if o.gpu
-        # `--device MTL0`: the decoder on the GPU too (`ace vae decode --gpu`).
-        gl, gr, load_ms, _dec_ms := avae_decode_on(vae_path, true, lat, t, o.chunk, o.overlap)?
-        io.eprint("[Store] Load VAE-Dec: {load_ms} ms (GPU)")
-        l = gl
-        rch = gr
-    else
-        dec := vae_load(vae_path)?
-        io.eprint("[Store] Load VAE-Dec: {time.since_ms(t_vd)} ms")
-        cl, cr := vae_decode_tiled(dec, lat, t, o.chunk, o.overlap)
-        l = cl
-        rch = cr
+    # The samples a repaint or lego region keeps from the source.
+    splice := (repaint or lego_region) and not padded.is_empty()
+    ka := if splice then t0r * 1920 else 0
+    kb := if splice then t1r * 1920 else 0
+    # With `--parts` a task writes each window as the decode hands it on.
+    ch := Channel[AvaePart](64)
+    writers := TaskGroup[int]()
+    if o.parts != ""
+        keep := if splice then padded else List[f32]()
+        writers.add(spawn afront_write_parts(ch, o.parts, o.bits, o.peak_clip, 2 * t * 1920, keep, ka, kb, t_all))
+    sink := if o.parts != "" then AvaeSink(out: ch, first: AFRONT_FIRST_PART) else none
+    # The writer is waited for whether the decode succeeded or not.
+    got := afront_decode(vae_path, o, lat, t, sink, t_vd) else err
+        ch.close()
+        _ := writers.wait_all() else List[int]()
+        return err
+    ch.close()
+    _ := writers.wait_all() else List[int]()
+    mut l := got.0
+    mut rch := got.1
     io.eprint("[VAE-Decode Batch0] Decode: {time.since_ms(t_vd)} ms")
     afront_mem("VAE done")
     if (repaint or lego_region) and not padded.is_empty()
@@ -676,6 +694,16 @@ fn afront_mem(mark str)
     io.eprint("[Mem] {mark}: {mb} MB, {live} MB live")
     if how == "wait"
         time.sleep_ms(5000)
+
+## The VAE's decode on the CPU or, with `--device MTL0`, the GPU (`ace vae decode --gpu`).
+fn afront_decode(vae_path str, o AfrontOpts, lat List[f32], t int, sink AvaeSink?, t_vd int)(List[f32], List[f32]) ! Fail
+    if o.gpu
+        l, r, load_ms, _dec_ms := avae_decode_on(vae_path, true, lat, t, o.chunk, o.overlap, sink: sink)?
+        io.eprint("[Store] Load VAE-Dec: {load_ms} ms (GPU)")
+        return (l, r)
+    dec := vae_load(vae_path)?
+    io.eprint("[Store] Load VAE-Dec: {time.since_ms(t_vd)} ms")
+    vae_decode_tiled(dec, lat, t, o.chunk, o.overlap, sink: sink)
 
 ## What the front end hands on: the conditions, the source latents after the
 ## FSQ round trip (where `fsq` is given), and the silence latents.
@@ -779,12 +807,13 @@ fn afront_rows(e List[float], n int, w int) List[List[float]]
 ## [--dump DIR] [--act 8|f32]`: acestep.cpp's ace-synth; each request's tracks as
 ## `REQ{i}.wav` beside it.
 pub fn afront_synth_run(args List[str]) ! Fail
-    usage := "ace-synth takes --models DIR --request REQ.json... [--src-audio WAV] [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device CPU|MTL0] [--dump DIR] [--act 8|f32]"
+    usage := "ace-synth takes --models DIR --request REQ.json... [--src-audio WAV] [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device CPU|MTL0] [--dump DIR] [--act 8|f32] [--parts]"
     mut reqs := List[str]()
     mut models := ""
     mut src_path := ""
     mut ref_path := ""
     mut o := AfrontOpts()
+    mut with_parts := false
     mut i := 1
     while i < args.len()
         a := args[i]
@@ -792,6 +821,10 @@ pub fn afront_synth_run(args List[str]) ! Fail
             while i + 1 < args.len() and not args[i + 1].starts_with("-")
                 reqs.push(args[i + 1])
                 i += 1
+            i += 1
+            continue
+        if a == "--parts"
+            with_parts = true
             i += 1
             continue
         if a == "--exact"
@@ -857,7 +890,10 @@ pub fn afront_synth_run(args List[str]) ! Fail
         base := if reqs[k].ends_with(".json") then reqs[k].slice(0, reqs[k].len() - 5) else reqs[k]
         seed0 := if rq.seed >= 0 then rq.seed else random.int(0, 4294967295)
         bits := if rq.format == "wav24" then 24 elif rq.format == "wav32" then 32 else 16
+        o.bits = bits
+        o.peak_clip = rq.peak_clip
         for b in 0..rq.batch
+            o.parts = if with_parts then "{base}{b}" else ""
             got := afront_render(reg, rq, seed0 + b, src, reference, o) else err
                 if not o.gpu or not err.msg.to_lower().contains("gpu")
                     return err
@@ -867,6 +903,10 @@ pub fn afront_synth_run(args List[str]) ! Fail
                 afront_render(reg, rq, seed0 + b, src, reference, o)?
             mut l := got.0
             mut r := got.1
+            if with_parts
+                # What a player that holds the parts scales each by: this over the part's own gain.
+                g := if bits != 32 then afront_gain(l, r, rq.peak_clip) else none
+                io.eprint("[Parts] final gain {(g else (1.0).to_f32()).to_float():.6}")
             if bits != 32
                 afront_normalize(mut l, mut r, rq.peak_clip)
             out := "{base}{b}.wav"
