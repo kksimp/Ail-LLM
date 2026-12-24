@@ -68,7 +68,7 @@ template <class T> static std::vector<T> rnd(size_t n, float s) {
 static std::vector<half> packed(const std::vector<half> &w, int rows, int cols) {
     int len = (rows + 31) / 32 * 32 * cols;
     std::vector<half> p(len, half(NAN));
-    for (int i = 0; i < len + 3; i++) pk_pack(w.data(), p.data(), rows, cols, 0, 0, len, i);
+    for (int i = 0; i < len + 3; i++) pk_pack(w.data(), p.data(), rows, cols, 0, 0, len, 0, i);
     return p;
 }
 
