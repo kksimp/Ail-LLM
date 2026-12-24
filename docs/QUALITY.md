@@ -4,8 +4,8 @@ What a quantized file loses against its full-precision model, and what each CPU 
 the same files. Each cell is the mean KL divergence from the full-precision model's predictions (lower is better, 0 is
 the same model) and how often the likeliest token is the same one, in percent (higher is better).
 
-In short: on GGUF files `--act 8` loses what llama.cpp loses, to within a few percent on every file here, and the default
-mode a little less than both. `--q6 fast` gives `--act 8`'s numbers. Two places lose more than they need to: the 8-bit
+In short: on GGUF files `--act 8` loses what llama.cpp loses, at most 3% more on every file here, and the default
+mode less than both: a third of it on some Q8_0 files. `--q6 fast` gives `--act 8`'s numbers. Two places lose more than they need to: the 8-bit
 cache on files of 5 bits and up, and `--act 8` on 8-bit MLX files (last section).
 
 ## GGUF files
@@ -39,9 +39,9 @@ The default mode is slower to score, so it was run on the first 4 chunks, and th
 
 | file | llama.cpp | exact (the default) | `--act 8` |
 |---|---|---|---|
-| Q8_0 | 0.0010 / 97.9 | - | 0.0009 / 98.5 |
-| Q6_K | 0.0065 / 95.2 | - | 0.0067 / 95.3 |
-| Q5_K_M | 0.0116 / 94.6 | - | 0.0120 / 94.9 |
+| Q8_0 | 0.0010 / 97.9 | 0.0003 / 98.9 | 0.0009 / 98.5 |
+| Q6_K | 0.0065 / 95.2 | 0.0032 / 96.6 | 0.0067 / 95.3 |
+| Q5_K_M | 0.0116 / 94.6 | 0.0084 / 95.7 | 0.0120 / 94.9 |
 | Q4_K_M | 0.0336 / 89.9 | 0.0309 / 90.8 | 0.0332 / 91.4 |
 | IQ4_XS | 0.0334 / 91.5 | 0.0298 / 92.4 | 0.0327 / 92.0 |
 | Q4_0 | 0.0652 / 86.1 | 0.0638 / 86.5 | 0.0655 / 86.6 |
@@ -53,10 +53,10 @@ The default mode is slower to score, so it was run on the first 4 chunks, and th
 | Llama 3.2 1B Q4_K_M | 0.0382 / 90.5 | 0.0359 / 90.0 | 0.0376 / 90.3 |
 | Gemma 3 1B Q8_0 | 0.0045 / 98.1 | 0.0021 / 98.5 | 0.0038 / 98.2 |
 | Gemma 3 1B Q4_K_M | 0.0752 / 88.5 | 0.0742 / 88.7 | 0.0753 / 88.5 |
-| LFM2 1.2B Q8_0 | 0.0015 / 97.3 | - | 0.0015 / 97.1 |
-| LFM2 1.2B Q4_K_M | 0.0835 / 82.6 | - | 0.0841 / 82.6 |
-| Granite 4.0 H 350M Q8_0 | 0.0059 / 95.8 | - | 0.0058 / 95.8 |
-| Granite 4.0 H 350M Q4_K_M | 0.1909 / 77.4 | - | 0.1917 / 76.6 |
+| LFM2 1.2B Q8_0 | 0.0015 / 97.3 | 0.0006 / 98.1 | 0.0015 / 97.1 |
+| LFM2 1.2B Q4_K_M | 0.0835 / 82.6 | 0.0788 / 83.0 | 0.0841 / 82.6 |
+| Granite 4.0 H 350M Q8_0 | 0.0059 / 95.8 | 0.0017 / 97.6 | 0.0058 / 95.8 |
+| Granite 4.0 H 350M Q4_K_M | 0.1909 / 77.4 | 0.1665 / 78.3 | 0.1917 / 76.6 |
 
 ## MLX files
 
@@ -65,22 +65,22 @@ Qwen2.5 1.5B again, groups of 64, converted from the full-precision weights by m
 | file | `--act 8` | `--act 8 --kv i8` |
 |---|---|---|
 | MLX 8-bit | 0.0037 / 96.2 | 0.0067 / 95.6 |
-| MLX 6-bit | - | 0.0109 / 93.9 |
-| MLX 5-bit | - | 0.0249 / 90.9 |
+| MLX 6-bit | 0.0070 / 95.3 | 0.0109 / 93.9 |
+| MLX 5-bit | 0.0223 / 91.6 | 0.0249 / 90.9 |
 | MLX 4-bit | 0.0861 / 84.7 | 0.0865 / 84.4 |
-| MLX 3-bit | - | 0.4622 / 64.7 |
-| MLX 2-bit | - | 5.0562 / 11.4 |
+| MLX 3-bit | 0.4462 / 65.4 | 0.4622 / 64.7 |
+| MLX 2-bit | 5.0242 / 12.1 | 5.0562 / 11.4 |
 
 On the first 4 chunks:
 
 | file | exact (the default) | `--act 8` |
 |---|---|---|
 | MLX 8-bit | 0.0005 / 98.5 | 0.0036 / 95.8 |
-| MLX 6-bit | 0.0050 / 95.4 | - |
-| MLX 5-bit | 0.0186 / 92.8 | - |
+| MLX 6-bit | 0.0050 / 95.4 | 0.0068 / 95.6 |
+| MLX 5-bit | 0.0186 / 92.8 | 0.0213 / 92.5 |
 | MLX 4-bit | 0.0815 / 87.2 | 0.0828 / 87.2 |
-| MLX 3-bit | 0.4203 / 68.9 | - |
-| MLX 2-bit | 4.9854 / 14.5 | - |
+| MLX 3-bit | 0.4203 / 68.9 | 0.4232 / 69.0 |
+| MLX 2-bit | 4.9854 / 14.5 | 4.9820 / 14.2 |
 
 Until this page was measured, `--act 8` lost more on the widths that ail-llm widens as it loads: 5.36 at 2 bits, 0.457 at 3,
 0.0285 at 5 and 0.0113 at 6. The mode gives back what its rounding takes at the middle of a 4-bit weight's range, and those
