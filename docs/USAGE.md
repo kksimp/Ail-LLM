@@ -2821,6 +2821,12 @@ the silence context at that step, `cover_noise_strength` starts the schedule par
 `repainting_start`/`end` keep the source outside the region (latents and samples).
 Models are picked from `--models` by each file's `general.architecture`, as acestep.cpp does.
 
+A run of several tracks (several requests, or a request's `synth_batch_size` seeds) does the text side of every request
+first, then every track's DiT steps, then every track's audio, so the DiT is loaded once and a request's text side is
+made once for all its seeds. The source and the reference audio are encoded once a run, and only once where both are the
+same audio, as when a piece of a song is made again in its own sound. Each file has the bytes of a run of its own.
+The files are written once every track's latents are made.
+
 | option | what it does |
 |---|---|
 | `--request R.json...` | one or more requests |
@@ -2831,6 +2837,7 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--parts` | each window of audio written as the VAE decodes it, so it can be played before the song is finished (below) |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
+| `--predict-steps` | part of a long schedule's steps predicted instead of run: see the music DiT's option below. Off by default; it changes the song slightly |
 
 With `--parts`, `NAME0.part0.wav`, `NAME0.part1.wav`... are written beside the request while the
 VAE decodes, and each has a line on standard error once the file is whole:
@@ -2841,7 +2848,8 @@ VAE decodes, and each has a line on standard error once the file is whole:
 ```
 
 `start` and `samples` are in frames at 48 kHz; the parts follow each other with no overlap and cover
-the song. The first part is about 5 s of audio. `NAME0.wav` is the same bytes as without `--parts`. Its
+the song. The first part is about 5 s of audio. With several tracks in a run the parts come after the DiT has made
+every track's latents. `NAME0.wav` is the same bytes as without `--parts`. Its
 level is set from the whole song, which the early parts can't know: each part has the gain of the audio
 decoded so far, never above 1 and never above the part before. A part times `final gain / gain` has the
 finished file's level (within one 16-bit step, where nothing clips). Lines and files come once a
@@ -2922,7 +2930,35 @@ so the two compare file by file.
 | `--noise-only` | write that noise and stop |
 | `--cover-steps N` | cover mode's switch: from step N on, the context `context_switch.bin` (and the encoder states `enc_switch.bin` where the dump has it) in place of the cover ones, the null pass unchanged (`AditSwitch`) |
 | `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them): 30 s turbo result within 40.9 dB of the f32 forward (8-bit and acestep.cpp: 15.8 dB), about 4x slower |
-| `--gpu` | the layers' Q8_0 products on the GPU (`src/media/ace_dit_gpu.ail`: std.gpu's batched float product, matrices mapped from the file, f32 activations); norms, attention and the sampler stay on the CPU. Needs an AIL with Q8_0 in `quant.gemm_k_pipeline` |
+| `--gpu` | a step's passes on the GPU from the latents to the velocity (`src/media/ace_dit_gfull.ail`: matrices mapped from the file, f32 activations); the timestep embeddings (made once a song), the guidance and the sampler stay on the CPU. Where those kernels don't build, the layers' Q8_0 products alone (`ace_dit_gpu.ail`). `AIL_ACE_GPU_SPLIT=1` prints each step's time before, in and after the GPU's work. `AIL_ACE_GPU_COOP="mm attn"` takes the products and the attention on an NVIDIA card's tensor cores, which no GPU has run yet |
+| `--predict-steps` | of a schedule of 20 steps or more, run the model for the first third of the steps, then for fewer and fewer (25 of 50), and take the others' velocities from the last two runs (`src/media/ace_dit_predict.ail`); see below |
+
+**Predicted steps.** With guidance 7 and 50 steps, 25 runs of the model in place of 50. Between runs the velocity follows
+the line through the last two; the part guidance multiplies follows its own line less far. After each run the steps
+predicted before it are taken again with velocities between the two runs, which costs no run. How far the final latents
+are from the same song with every step run, computed with a PyTorch forward of the same weights (bf16 products; 30 s
+songs, some from three different starting noises):
+
+| song | predicted steps |
+|---|---|
+| pop | 31.0, 28.3, 29.3 dB |
+| rap | 32.1, 27.3, 30.9 dB |
+| ambient piano | 33.6, 35.3, 32.7 dB |
+| jazz trio, string quartet | 32.6, 34.1 dB |
+| house, reggae | 31.3, 33.9 dB |
+| country, metal | 25.9, 22.8 dB |
+| punk rock, 60 s | 32.4 dB |
+| country, 3 min | 30.4 dB |
+| covers: folk from pop, metal from rap (with a switch halfway) | 32.2, 28.3 dB |
+| repaints: 10 s of pop, 10 s of ambient piano | 22.2, 21.2 dB |
+
+A list of 22 runs that left out more of the early steps averaged 25.9 dB on the 20 shorter songs, 16.5 on the worst. A list
+that follows each song's own prediction errors did about as well as this one for the same number of runs (29.0 dB, 22.1 on the worst; this one 29.9 and 21.2).
+
+For scale: changing the starting noise by one part in a thousand moves the rap song to 26.7 dB and the ambient one to
+37.6; single precision in place of bf16 products moves the pop song to 15.2. Fewer steps in place of predicted ones make
+another song: 25 steps are 4.8 dB from 50. So does predicting from the start: every second null-condition pass left out
+from the first step on gives 4.7 dB.
 
 A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
 key heads, every other layer a window of 128 frames either side), cross-attention to the

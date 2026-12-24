@@ -8,7 +8,10 @@ use std.time
 # `src/pipeline-synth.cpp`, `src/pipeline-synth-ops.cpp`, `src/audio-io.h`,
 # `src/audio-resample.h`, `src/wav.h`) with the same command line, request
 # JSON, progress lines and output files, so the music engine can call either.
-# One model is in memory at a time, as acestep.cpp's STRICT store: the VAE
+# One model is in memory at a time, as acestep.cpp's STRICT store, and a run of
+# several tracks (requests, or seeds of one) loads the DiT once: every request's
+# text side first (`afront_plan`), then every track's latents
+# (`afront_latents`), then their audio (`afront_audio`). The models are the VAE
 # encoder (source and timbre audio), the FSQ tokenizer and detokenizer (a
 # cover), the text and condition encoders (ace_front.ail), the DiT
 # (ace_dit.ail), then the VAE decoder (acevae.ail).
@@ -337,6 +340,8 @@ pub struct AfrontOpts
     ## The encoders' inputs rounded to 8 bits, as acestep.cpp's CPU build does.
     pub act8 bool = false
     pub gpu bool = false
+    ## Part of the DiT's steps predicted from earlier ones (ace_dit_predict.ail).
+    pub predict bool = false
     pub dump str = ""
     ## `--parts`: the track's audio is also written window by window as it is decoded (ace_parts.ail), to
     ## `{parts}.part{k}.wav`; empty for none. `bits` and `peak_clip` are the output's.
@@ -347,18 +352,48 @@ pub struct AfrontOpts
 fn afront_f32(x float) float
     x.to_f32().to_float()
 
-## One track: the latents the DiT makes and the audio the VAE decodes from
-## them, as ace-synth does for one request and seed.
-pub fn afront_render(
+## A request once its text side is done: what the DiT and the VAE decoder make its tracks from.
+struct AfrontPlan
+    rq AfrontReq
+    dit_path str
+    vae_path str
+    cond AceCond
+    ctx List[List[float]]
+    ## Where the source counts for part of the steps: the silence context and the step it starts at (else -1).
+    ctx_sil List[List[float]]
+    cover_steps int
+    sched List[float]
+    guidance float
+    ## Latent frames; the source's latents (`t_cover` of them; none without a source).
+    t int
+    t_cover int
+    clean List[float]
+    use_src bool
+    ## A repaint or lego region: its latent frames, and the source audio (padded for an outpaint) outside it.
+    region bool
+    t0r int
+    t1r int
+    padded List[f32]
+
+## The latents of the audio a run was given, encoded once for all its requests: the source's (as given, without an
+## outpaint's silence) and the timbre reference's.
+struct AfrontHeard
+    src List[f32]
+    src_n int
+    timbre List[List[float]]
+
+## The text side of one request: its conditions, context and schedule, as ace-synth makes them. `heard` keeps the
+## latents of `src` and `reference` for the next request; the `last` request reads the DiT's file ahead.
+fn afront_plan(
     models AfrontModels,
     rq AfrontReq,
-    seed int,
     src List[f32],
     reference List[f32],
+    mut heard AfrontHeard,
+    last bool,
     o AfrontOpts,
-)(List[f32], List[f32]) ! Fail
+) AfrontPlan ! Fail
     r := rq.base
-    t_all := time.mono_ns()
     if rq.adapter != ""
         return Fail(msg: "[Ace-Synth] FATAL: adapters are not supported by ail-llm ace-synth yet")
     if rq.solver != "euler"
@@ -417,29 +452,41 @@ pub fn afront_render(
         padded = [(0.0).to_f32() for _ in 0..2 * lps]
         padded.extend(src)
         padded.extend([(0.0).to_f32() for _ in 0..2 * rps])
-        enc_src = padded
+        if lps > 0 or rps > 0
+            enc_src = padded
         if lpad > 0.0 or rpad > 0.0
             io.eprint("[Outpaint] audio pad left={lpad:.1}s right={rpad:.1}s total={(padded.len() / 2).to_float() / 48000.0:.1}s")
     # The VAE encoder: the source and the timbre reference.
     mut cover := List[f32]()
     mut t_cover := 0
-    mut timbre := List[List[float]]()
-    if not enc_src.is_empty() or not reference.is_empty()
+    whole := not takes_src or enc_src.len() == src.len()
+    if takes_src and whole and heard.src_n > 0
+        cover = heard.src
+        t_cover = heard.src_n
+    need_src := takes_src and t_cover == 0 and not enc_src.is_empty()
+    need_ref := not reference.is_empty() and heard.timbre.is_empty()
+    if need_src or need_ref
         t0 := time.mono_ns()
         enc := avae_enc_open(vae_path, o.gpu)?
         io.eprint("[Store] Load VAE-Enc: {time.since_ms(t0)} ms")
-        if not enc_src.is_empty()
+        if need_src
             t1 := time.mono_ns()
             lat, nt := avae_enc_tiled(enc, enc_src, enc_src.len() / 2, o.chunk, o.overlap)?
             cover = lat
             t_cover = nt
+            if whole
+                heard.src = lat
+                heard.src_n = nt
             io.eprint("[Encode-Src] Encoded: T_cover={nt} ({nt.to_float() * 1920.0 / 48000.0:.2}s), {time.since_ms(t1)} ms")
-        if not reference.is_empty()
+        if need_ref
             t1 := time.mono_ns()
-            lat, nt := avae_enc_tiled(enc, reference, reference.len() / 2, o.chunk, o.overlap)?
-            timbre = [[lat[64 * i + c].to_float() for c in 0..64] for i in 0..nt]
-            io.eprint("[Encode-Timbre] ref_audio: {nt} frames ({nt.to_float() / 25.0:.1}s), {time.since_ms(t1)} ms")
+            # An app that repaints a piece of a song often gives that piece as the reference too.
+            same := heard.src_n > 0 and reference == src
+            lat, nt := if same then (heard.src, heard.src_n) else avae_enc_tiled(enc, reference, reference.len() / 2, o.chunk, o.overlap)?
+            heard.timbre = [[lat[64 * i + c].to_float() for c in 0..64] for i in 0..nt]
+            io.eprint("[Encode-Timbre] ref_audio: {nt} frames ({nt.to_float() / 25.0:.1}s), {time.since_ms(t1)} ms{if same then " (the source's)" else ""}")
         avae_enc_close(enc)
+    timbre := heard.timbre
     # A check against acestep.cpp: `AFRONT_SRC_LATENTS` (a `debug.h` dump of
     # frames whose first 64 numbers are the source latents, such as its
     # `context.bin` or `fsq_latents_in.bin`) replaces the VAE encoder's.
@@ -481,7 +528,7 @@ pub fn afront_render(
         t = (duration.to_f32() * (25.0).to_f32()).to_float().to_int()
     t = (t + 1) / 2 * 2
     io.eprint("[Resolve-T] T={t}, S={t / 2}")
-    io.eprint("[Resolve-T] seed={seed}, steps={steps}, guidance={guidance:.1}, shift={shift:.1}, duration={duration:.1}s")
+    io.eprint("[Resolve-T] seed={rq.seed}, steps={steps}, guidance={guidance:.1}, shift={shift:.1}, duration={duration:.1}s")
     if t > 15000
         return Fail(msg: "[Resolve-T] ERROR: T={t} exceeds silence_latent max 15000")
     mut sched := adit_schedule(steps, shift)
@@ -503,6 +550,7 @@ pub fn afront_render(
     warm := o.gpu and adit_warm_on()
     fr := afront_front_ahead(
         warm,
+        last,
         o.gpu,
         te_path,
         dit_path,
@@ -548,11 +596,42 @@ pub fn afront_render(
         ctx_sil = [sil[64 * k..64 * k + 64].concat([1.0 for _ in 0..64]) for k in 0..t]
         cover_steps = (steps.to_f32() * r.audio_cover_strength.to_f32()).to_float().to_int()
         io.eprint("[Context-Silence] audio_cover_strength={r.audio_cover_strength:.2} -> switch at step {cover_steps}/{steps}")
+    AfrontPlan(
+        rq: rq,
+        dit_path: dit_path,
+        vae_path: vae_path,
+        cond: cond,
+        ctx: ctx,
+        ctx_sil: ctx_sil,
+        cover_steps: cover_steps,
+        sched: sched,
+        guidance: guidance,
+        t: t,
+        t_cover: t_cover,
+        clean: clean,
+        use_src: use_src,
+        region: repaint or lego_region,
+        t0r: t0r,
+        t1r: t1r,
+        padded: padded,
+    )
+
+## The latents of the track of `p` with `seed`, by the DiT `m`, and its place `k` in the run.
+fn afront_latents(p AfrontPlan, m AditModel, seed int, k0 int, o AfrontOpts) List[float] ! Fail
+    rq := p.rq
+    r := rq.base
+    t := p.t
+    clean := p.clean
+    have_cover := p.t_cover > 0
+    mut sched := p.sched
+    mut steps := sched.len()
+    mut cover_steps := p.cover_steps
+    cond := p.cond
     # The noise (`ops_init_noise`), blended with the clean source latents for
     # `cover_noise_strength`.
     mut noise := adit_philox_noise(seed, t * 64)
-    io.eprint("[Init-Noise Batch0] Philox noise seed={seed}, [{t}, 64] solver={rq.solver}")
-    if use_src and have_cover and rq.cover_noise > 0.0
+    io.eprint("[Init-Noise Batch{k0}] Philox noise seed={seed}, [{t}, 64] solver={rq.solver}")
+    if p.use_src and have_cover and rq.cover_noise > 0.0
         eff := afront_f32(1.0 - afront_f32(rq.cover_noise))
         mut start := 0
         mut best := afront_f32((sched[0] - eff).abs())
@@ -563,7 +642,7 @@ pub fn afront_render(
                 start = i
         nt := sched[start]
         for k in 0..t
-            ks := if k < t_cover then k else t_cover - 1
+            ks := k.min(p.t_cover - 1)
             for c in 0..64
                 i := k * 64 + c
                 noise[i] = afront_f32(afront_f32(nt * noise[i]) + afront_f32(afront_f32(1.0 - nt) * clean[ks * 64 + c]))
@@ -572,15 +651,97 @@ pub fn afront_render(
         if cover_steps >= 0
             cover_steps = (steps.to_f32() * r.audio_cover_strength.to_f32()).to_float().to_int()
         io.eprint("[Init-Noise] cover_noise_strength={rq.cover_noise:.2} -> noise_level={eff:.4}, nearest_t={nt:.4}, remaining_steps={steps}")
-    io.eprint("[Init-Noise] Starting: T={t}, S={t / 2}, enc_S={cond.enc_s}, steps={steps}, batch=1{if use_src then " (cover)" else ""}")
+    io.eprint("[Init-Noise] Starting: T={t}, S={t / 2}, enc_S={cond.enc_s}, steps={steps}, batch=1{if p.use_src then " (cover)" else ""}")
     if o.dump != ""
         afront_mkdir(o.dump)?
         ace_dump("{o.dump}/noise.bin", noise, t, 64)?
-        ace_dump("{o.dump}/context.bin", ctx.flatten(), t, 128)?
+        ace_dump("{o.dump}/context.bin", p.ctx.flatten(), t, 128)?
         ace_dump("{o.dump}/enc_hidden.bin", cond.enc, cond.enc_s, 2048)?
-    # The DiT.
+    t_dit := time.mono_ns()
+    nf := p.ctx.len()
+    noise_f := [noise[k * m.out_ch..(k + 1) * m.out_ch] for k in 0..nf]
+    enc := afront_rows(cond.enc, cond.enc_s, m.enc_dim)
+    mut sw := none
+    if cover_steps >= 0 and not p.ctx_sil.is_empty()
+        enc_nc := if cond.enc_s_nc > 0 then afront_rows(
+            cond.enc_nc,
+            cond.enc_s_nc,
+            m.enc_dim,
+        ) else List[List[float]]()
+        sw = AditSwitch(ctx: p.ctx_sil, enc: enc_nc, step: cover_steps)
+    tr := adit_generate(m, noise_f, p.ctx, enc, sched, p.guidance, sw, o.predict, true)
+    afront_mem("DiT done")
+    mut x := tr.xs[tr.xs.len() - 1]
+    io.eprint("[DiT-Generate] Total: {time.since_ms(t_dit)} ms")
+    if rq.latent_rescale != 1.0 or rq.latent_shift != 0.0
+        io.eprint("[DiT-Generate] Latent post: shift={rq.latent_shift:.3} rescale={rq.latent_rescale:.3}")
+        x = [
+            afront_f32(afront_f32(v * afront_f32(rq.latent_rescale)) + afront_f32(rq.latent_shift))
+            for v in x
+        ]
+    if o.dump != ""
+        ace_dump("{o.dump}/dit_output.bin", x, t, 64)?
+    # Repaint and lego regions keep the source's latents outside.
+    if p.region and have_cover
+        for k in 0..p.t_cover.min(t)
+            if k < p.t0r or k >= p.t1r
+                for c in 0..64
+                    x[64 * k + c] = clean[64 * k + c]
+        io.eprint("[Latent-Splice] kept generated frames [{p.t0r}, {p.t1r}) / {t}, source elsewhere")
+    x
+
+## The audio of the latents `x` of a track of `p`: the VAE decoder, and the source outside a region.
+fn afront_audio(p AfrontPlan, x List[float], k0 int, o AfrontOpts, t_all int)(List[f32], List[f32]) ! Fail
+    t := p.t
+    vae_path := p.vae_path
+    padded := p.padded
+    # The VAE decoder.
+    mut ov := o.overlap
+    while o.chunk - 2 * ov <= 0 and ov > 0
+        ov /= 2
+    if t > o.chunk
+        stride := o.chunk - 2 * ov
+        io.eprint("[VAE] Tiled decode: {(t + stride - 1) / stride} tiles (chunk={o.chunk}, overlap={ov}, stride={stride})")
+    t_vd := time.mono_ns()
+    lat := [v.to_f32() for v in x]
+    # The samples a repaint or lego region keeps from the source.
+    splice := p.region and not padded.is_empty()
+    ka := if splice then p.t0r * 1920 else 0
+    kb := if splice then p.t1r * 1920 else 0
+    # With `--parts` a task writes each window as the decode hands it on.
+    ch := Channel[AvaePart](64)
+    writers := TaskGroup[int]()
+    if o.parts != ""
+        keep := if splice then padded else List[f32]()
+        writers.add(spawn afront_write_parts(ch, o.parts, o.bits, o.peak_clip, 2 * t * 1920, keep, ka, kb, t_all))
+    sink := if o.parts != "" then AvaeSink(out: ch, first: AFRONT_FIRST_PART) else none
+    # The writer is waited for whether the decode succeeded or not.
+    got := afront_decode(vae_path, o, lat, t, sink, t_vd) else err
+        ch.close()
+        _ := writers.wait_all() else List[int]()
+        return err
+    ch.close()
+    _ := writers.wait_all() else List[int]()
+    mut l := got.0
+    mut rch := got.1
+    io.eprint("[VAE-Decode Batch{k0}] Decode: {time.since_ms(t_vd)} ms")
+    afront_mem("VAE done")
+    if p.region and not padded.is_empty()
+        ns := padded.len() / 2
+        a := p.t0r * 1920
+        b := p.t1r * 1920
+        clip := l.len().min(ns)
+        for i in 0..clip
+            if i < a or i >= b
+                l[i] = padded[2 * i]
+                rch[i] = padded[2 * i + 1]
+        io.eprint("[WAV-Splice Batch{k0}] hard splice samples [{a}, {b}) / {clip}")
+    (l, rch)
+
+## The DiT at `path`, on the GPU where `o` says so, with its file's bytes.
+fn afront_dit(path str, o AfrontOpts)(AditModel, bytes) ! Fail
     t_dl := time.mono_ns()
-    dd := fs.map(dit_path) else return Fail(msg: "cannot map {dit_path}")
+    dd := fs.map(path) else return Fail(msg: "cannot map {path}")
     dg := llm.read_gguf(dd)?
     # The DiT runs on 8-bit activations (as acestep.cpp); its exact mode is not ready.
     mut m := adit_load(dd, dg, true)?
@@ -599,89 +760,61 @@ pub fn afront_render(
             l.down,
         ]])?
         m = adit_gpu_full(m)
-        if warm
+        if adit_warm_on()
             adit_warm(m)
     io.eprint("[Store] Load DiT: {time.since_ms(t_dl)} ms")
     afront_mem("DiT loaded")
-    t_dit := time.mono_ns()
-    nf := ctx.len()
-    noise_f := [noise[k * m.out_ch..(k + 1) * m.out_ch] for k in 0..nf]
-    enc := afront_rows(cond.enc, cond.enc_s, m.enc_dim)
-    mut sw := none
-    if cover_steps >= 0 and not ctx_sil.is_empty()
-        enc_nc := if cond.enc_s_nc > 0 then afront_rows(
-            cond.enc_nc,
-            cond.enc_s_nc,
-            m.enc_dim,
-        ) else List[List[float]]()
-        sw = AditSwitch(ctx: ctx_sil, enc: enc_nc, step: cover_steps)
-    tr := adit_generate(m, noise_f, ctx, enc, sched, guidance, sw, true)
-    afront_mem("DiT done")
-    # The DiT's device buffers go back before the VAE's weights go up.
-    if g := m.gpu
-        adit_gpu_close(g)
-    mut x := tr.xs[tr.xs.len() - 1]
-    io.eprint("[DiT-Generate] Total: {time.since_ms(t_dit)} ms")
-    fs.drop(dd, 0, dd.len())
-    afront_mem("DiT released")
-    if rq.latent_rescale != 1.0 or rq.latent_shift != 0.0
-        io.eprint("[DiT-Generate] Latent post: shift={rq.latent_shift:.3} rescale={rq.latent_rescale:.3}")
-        x = [
-            afront_f32(afront_f32(v * afront_f32(rq.latent_rescale)) + afront_f32(rq.latent_shift))
-            for v in x
-        ]
-    if o.dump != ""
-        ace_dump("{o.dump}/dit_output.bin", x, t, 64)?
-    # Repaint and lego regions keep the source's latents outside.
-    if (repaint or lego_region) and have_cover
-        for k in 0..t_cover.min(t)
-            if k < t0r or k >= t1r
-                for c in 0..64
-                    x[64 * k + c] = clean[64 * k + c]
-        io.eprint("[Latent-Splice] kept generated frames [{t0r}, {t1r}) / {t}, source elsewhere")
-    # The VAE decoder.
-    mut ov := o.overlap
-    while o.chunk - 2 * ov <= 0 and ov > 0
-        ov /= 2
-    if t > o.chunk
-        stride := o.chunk - 2 * ov
-        io.eprint("[VAE] Tiled decode: {(t + stride - 1) / stride} tiles (chunk={o.chunk}, overlap={ov}, stride={stride})")
-    t_vd := time.mono_ns()
-    lat := [v.to_f32() for v in x]
-    # The samples a repaint or lego region keeps from the source.
-    splice := (repaint or lego_region) and not padded.is_empty()
-    ka := if splice then t0r * 1920 else 0
-    kb := if splice then t1r * 1920 else 0
-    # With `--parts` a task writes each window as the decode hands it on.
-    ch := Channel[AvaePart](64)
-    writers := TaskGroup[int]()
-    if o.parts != ""
-        keep := if splice then padded else List[f32]()
-        writers.add(spawn afront_write_parts(ch, o.parts, o.bits, o.peak_clip, 2 * t * 1920, keep, ka, kb, t_all))
-    sink := if o.parts != "" then AvaeSink(out: ch, first: AFRONT_FIRST_PART) else none
-    # The writer is waited for whether the decode succeeded or not.
-    got := afront_decode(vae_path, o, lat, t, sink, t_vd) else err
-        ch.close()
-        _ := writers.wait_all() else List[int]()
+    (m, dd)
+
+## A track to make: request `p` of the run's plans with `seed`, written to `out`.
+struct AfrontTrack
+    p int
+    seed int
+    out str
+
+## The run's plans and its tracks' latents.
+struct AfrontMade
+    plans List[AfrontPlan]
+    lats List[List[float]]
+
+fn afront_made(
+    reg AfrontModels,
+    parsed List[AfrontReq],
+    tracks List[AfrontTrack],
+    src List[f32],
+    reference List[f32],
+    o AfrontOpts,
+) AfrontMade ! Fail
+    mut heard := AfrontHeard(src: [], src_n: 0, timbre: [])
+    mut plans := List[AfrontPlan]()
+    for k in 0..parsed.len()
+        plans.push(afront_plan(reg, parsed[k], src, reference, mut heard, k == parsed.len() - 1, o)?)
+    lats := afront_all_latents(plans, tracks, o)?
+    AfrontMade(plans: plans, lats: lats)
+
+## Whether to stay on the GPU after `err`: false, with a note, where the GPU or its kernels are what is missing (the run's
+## songs then go on on the CPU); any other failure, or one on the CPU, is passed on.
+fn afront_on_gpu_after(err Fail, o AfrontOpts) bool ! Fail
+    if not o.gpu or not err.msg.to_lower().contains("gpu")
         return err
-    ch.close()
-    _ := writers.wait_all() else List[int]()
-    mut l := got.0
-    mut rch := got.1
-    io.eprint("[VAE-Decode Batch0] Decode: {time.since_ms(t_vd)} ms")
-    afront_mem("VAE done")
-    if (repaint or lego_region) and not padded.is_empty()
-        ns := padded.len() / 2
-        a := t0r * 1920
-        b := t1r * 1920
-        clip := l.len().min(ns)
-        for i in 0..clip
-            if i < a or i >= b
-                l[i] = padded[2 * i]
-                rch[i] = padded[2 * i + 1]
-        io.eprint("[WAV-Splice Batch0] hard splice samples [{a}, {b}) / {clip}")
-    io.eprint("[Ace-Synth] track: {time.since_ms(t_all)} ms")
-    (l, rch)
+    io.eprint("[Ace-Synth] {err.msg}; everything on the CPU")
+    false
+
+## The tracks' latents, the DiT loaded once for the tracks that follow each other with the same one.
+fn afront_all_latents(plans List[AfrontPlan], tracks List[AfrontTrack], o AfrontOpts) List[List[float]] ! Fail
+    mut out := List[List[float]]()
+    while out.len() < tracks.len()
+        path := plans[tracks[out.len()].p].dit_path
+        m, dd := afront_dit(path, o)?
+        while out.len() < tracks.len() and plans[tracks[out.len()].p].dit_path == path
+            k := out.len()
+            out.push(afront_latents(plans[tracks[k].p], m, tracks[k].seed, k, o)?)
+        # The DiT's device buffers go back before the VAE's weights go up.
+        if g := m.gpu
+            adit_gpu_close(g)
+        fs.drop(dd, 0, dd.len())
+        afront_mem("DiT released")
+    out
 
 ## With `AFRONT_MEM` set, the process's memory at `mark` (macOS physical footprint, else resident and swapped
 ## bytes) and the collector's live bytes. `AFRONT_MEM=wait` also sleeps 5 s, for an outside tool to look.
@@ -712,9 +845,10 @@ struct AfrontFront
     cov List[float]
     silence List[float]
 
-## `afront_front`, while with `warm` the files it and the DiT use are read ahead (ace_dit_warm.ail).
+## `afront_front`, while with `warm` the files it and (where `last`) the DiT use are read ahead (ace_dit_warm.ail).
 fn afront_front_ahead(
     warm bool,
+    last bool,
     on_gpu bool,
     te_path str,
     dit_path str,
@@ -729,7 +863,7 @@ fn afront_front_ahead(
     # The group is waited for on a failure too.
     g := TaskGroup[int]()
     if warm
-        g.add(spawn adit_read_ahead(adit_ahead_spans(te_path, dit_path)))
+        g.add(spawn adit_read_ahead(adit_ahead_spans(te_path, dit_path, last)))
     fr := afront_front(
         on_gpu,
         te_path,
@@ -804,10 +938,10 @@ fn afront_rows(e List[float], n int, w int) List[List[float]]
 
 ## `ail-llm ace-synth --models DIR --request REQ.json... [--src-audio WAV]
 ## [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device NAME]
-## [--dump DIR] [--act 8|f32]`: acestep.cpp's ace-synth; each request's tracks as
+## [--dump DIR] [--act 8|f32] [--predict-steps] [--parts]`: acestep.cpp's ace-synth; each request's tracks as
 ## `REQ{i}.wav` beside it.
 pub fn afront_synth_run(args List[str]) ! Fail
-    usage := "ace-synth takes --models DIR --request REQ.json... [--src-audio WAV] [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device CPU|MTL0] [--dump DIR] [--act 8|f32] [--parts]"
+    usage := "ace-synth takes --models DIR --request REQ.json... [--src-audio WAV] [--ref-audio WAV] [--vae-chunk N] [--vae-overlap N] [--device CPU|MTL0] [--dump DIR] [--act 8|f32] [--predict-steps] [--parts]"
     mut reqs := List[str]()
     mut models := ""
     mut src_path := ""
@@ -829,6 +963,10 @@ pub fn afront_synth_run(args List[str]) ! Fail
             continue
         if a == "--exact"
             o.act8 = false
+            i += 1
+            continue
+        if a == "--predict-steps"
+            o.predict = true
             i += 1
             continue
         if a == "--no-fa" or a == "--no-batch-cfg" or a == "--clamp-fp16"
@@ -885,36 +1023,42 @@ pub fn afront_synth_run(args List[str]) ! Fail
     reference := if ref_path == "" then List[f32]() else afront_read_48k(ref_path)?
     if ref_path != ""
         io.eprint("[Ace-Synth] Reference audio: {(reference.len() / 2).to_float() / 48000.0:.2}s @ 48kHz")
+    t_all := time.mono_ns()
+    mut tracks := List[AfrontTrack]()
     for k in 0..parsed.len()
         rq := parsed[k]
         base := if reqs[k].ends_with(".json") then reqs[k].slice(0, reqs[k].len() - 5) else reqs[k]
         seed0 := if rq.seed >= 0 then rq.seed else random.int(0, 4294967295)
+        tracks.extend([AfrontTrack(p: k, seed: seed0 + b, out: "{base}{b}.wav") for b in 0..rq.batch])
+    made := afront_made(reg, parsed, tracks, src, reference, o) else err
+        o.gpu = afront_on_gpu_after(err, o)?
+        afront_made(reg, parsed, tracks, src, reference, o)?
+    plans := made.plans
+    lats := made.lats
+    for k in 0..tracks.len()
+        out := tracks[k].out
+        rq := plans[tracks[k].p].rq
         bits := if rq.format == "wav24" then 24 elif rq.format == "wav32" then 32 else 16
         o.bits = bits
         o.peak_clip = rq.peak_clip
-        for b in 0..rq.batch
-            o.parts = if with_parts then "{base}{b}" else ""
-            got := afront_render(reg, rq, seed0 + b, src, reference, o) else err
-                if not o.gpu or not err.msg.to_lower().contains("gpu")
-                    return err
-                # No GPU, or one without the kernels: this song and the rest on the CPU.
-                io.eprint("[Ace-Synth] {err.msg}; everything on the CPU")
-                o.gpu = false
-                afront_render(reg, rq, seed0 + b, src, reference, o)?
-            mut l := got.0
-            mut r := got.1
-            if with_parts
-                # What a player that holds the parts scales each by: this over the part's own gain.
-                g := if bits != 32 then afront_gain(l, r, rq.peak_clip) else none
-                io.eprint("[Parts] final gain {(g else (1.0).to_f32()).to_float():.6}")
-            if bits != 32
-                afront_normalize(mut l, mut r, rq.peak_clip)
-            out := "{base}{b}.wav"
-            fs.write_bytes(
-                out,
-                afront_wav_bytes(l, r, bits),
-            ) else return Fail(msg: "[Ace-Synth] FATAL: failed to write {out}")
-            io.eprint("[WAV] Wrote {out}: {l.len()} samples")
+        o.parts = if with_parts then out.slice(0, out.len() - 4) else ""
+        got := afront_audio(plans[tracks[k].p], lats[k], k, o, t_all) else err
+            o.gpu = afront_on_gpu_after(err, o)?
+            afront_audio(plans[tracks[k].p], lats[k], k, o, t_all)?
+        mut l := got.0
+        mut r := got.1
+        if with_parts
+            # What a player that holds the parts scales each by: this over the part's own gain.
+            g := if bits != 32 then afront_gain(l, r, rq.peak_clip) else none
+            io.eprint("[Parts] final gain {(g else (1.0).to_f32()).to_float():.6}")
+        if bits != 32
+            afront_normalize(mut l, mut r, rq.peak_clip)
+        fs.write_bytes(
+            out,
+            afront_wav_bytes(l, r, bits),
+        ) else return Fail(msg: "[Ace-Synth] FATAL: failed to write {out}")
+        io.eprint("[WAV] Wrote {out}: {l.len()} samples")
+    io.eprint("[Ace-Synth] track: {time.since_ms(t_all)} ms")
     io.eprint("[Ace-Synth] All done")
 
 @needs(fs) @test fn afront_wav_round_trips()
