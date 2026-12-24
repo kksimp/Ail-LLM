@@ -3,6 +3,7 @@ small valid model that shows it, with a part of the message it has to end in now
 is right too). `python3 tools/fuzz/files.py BIN --kept` runs them."""
 import json
 import math
+import random
 import struct
 
 import gguf_file as gf
@@ -29,6 +30,12 @@ def put(key, value, ty=None):
                 return
         f.meta.append([key, 4 if ty is None else ty, value])
     return go
+
+
+def atx_gate(f):
+    """Makes a FITQ mixture's first `ffn_gate_exps` an ATX one."""
+    t = next(t for t in f.tensors if t[0] == "blk.0.ffn_gate_exps.weight")
+    t[2], t[3] = 116, gf.weights(random.Random(1), 116, t[1])
 
 
 def template(t):
@@ -147,10 +154,14 @@ FILES = [
     ("a router of 32 columns", lambda: gguf(tensor("blk.0.ffn_gate_inp.weight", dims=[32, 4]), "qwen3moe", 2, moe=True), "ffn_gate_inp"),
     # A turned (ATX) file is a good one.
     ("4-bit ATX experts", lambda: gguf(lambda f: None, "qwen3moe", 117, moe=True), ""),
+    ("4-bit VTQ experts", lambda: gguf(lambda f: None, "qwen3moe", 68, moe=True), ""),
+    ("3.5-bit FITQ experts", lambda: gguf(lambda f: None, "qwen3moe", 61, moe=True), ""),
+    ("experts of both kinds of turned types", lambda: gguf(atx_gate, "qwen3moe", 61, moe=True), ""),
     # Weights that are not numbers.
     ("a norm that is not a number", lambda: gguf(tensor("blk.0.attn_norm.weight", data=NAN)), "not a number"),
     ("a matrix that is not a number", lambda: gguf(tensor("blk.0.attn_q.weight", data=NAN)), "scores are not numbers"),
     ("an endless matrix", lambda: gguf(tensor("blk.0.ffn_down.weight", data=INF)), "scores are not numbers"),
+    ("a norm that is not a number before FITQ experts", lambda: gguf(tensor("blk.0.ffn_norm.weight", data=NAN), "qwen3moe", 61, moe=True), "not"),
     ("a block's scale that is not a number", lambda: gguf(scale("blk.0.attn_q.weight", b"\0\x7e"), ty=8), "scores are not numbers"),
     # Vocabularies.
     ("a token type of 33", lambda: gguf(lambda f: next(m for m in f.meta if m[0].endswith("token_type"))[2][1].__setitem__(12, 33)), ""),

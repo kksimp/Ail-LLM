@@ -10,7 +10,9 @@ BLOCK = {0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 8: (34, 32), 12: (144, 
          142: (34, 128), 143: (28, 128), 100: (18, 32), 101: (17, 32), 103: (33, 32),
          114: (1312, 2048), 116: (800, 2048), 117: (1056, 2048), 129: (3104, 8192), 130: (4128, 8192), 131: (3392, 4096), 155: (1312, 4096),
          118: (672, 2048), 122: (2592, 10240), 123: (3872, 10240), 124: (5152, 10240), 125: (3232, 10240), 126: (1824, 8192),
-         128: (2080, 8192), 111: (12416, 32768), 112: (16512, 32768)}
+         128: (2080, 8192), 111: (12416, 32768), 112: (16512, 32768),
+         58: (34, 128), 59: (42, 128), 60: (50, 128), 61: (58, 128), 62: (66, 128), 63: (82, 128),
+         64: (34, 128), 65: (42, 128), 66: (50, 128), 67: (58, 128), 68: (66, 128), 69: (82, 128)}
 
 
 def pack(fmt, x):
@@ -183,6 +185,9 @@ def weights(rng, ty, dims):
             b[at:at + 2 * k] = struct.pack("<e", 0.002) * k
             return bytes(b)
         return b"".join(tile() for _ in range(n // block))
+    if 58 <= ty <= 69:
+        # FITQ and VTQ: the scale, then the codes (vtq.ail).
+        return b"".join(struct.pack("<e", 0.002) + rng.randbytes(per - 2) for _ in range(n // block))
     if ty in (142, 143):
         return b"".join(rng.randbytes(per - 2) + struct.pack("<e", 0.01) for _ in range(n // block))
     if ty >= 100:
@@ -199,10 +204,10 @@ def weights(rng, ty, dims):
 
 def small(arch="qwen2", ty=0, spm=False, moe=False, seed=1, pooling=0):
     """A File of architecture `arch` with random weights of GGUF type `ty`: 2 layers,
-    64 wide (256 for the types of 256 values a block). `pooling`: an embedding model (3: a text's last token)
+    64 wide (256 for the types of 256 values a block, 128 for FITQ and VTQ). `pooling`: an embedding model (3: a text's last token)
     or a reranker (4)."""
     rng = random.Random(seed)
-    dim = 1280 if ty in (122, 123, 124, 125) else 1024 if ty in (111, 112) else 512 if ty in (126, 128, 129, 130) else 256 if ty in (12, 14, 100, 142, 143, *ATX) else 64
+    dim = 1280 if ty in (122, 123, 124, 125) else 1024 if ty in (111, 112) else 512 if ty in (126, 128, 129, 130) else 256 if ty in (12, 14, 100, 142, 143, *ATX) else 128 if 58 <= ty <= 69 else 64
     heads, kv = 4, 2
     hd, ffn = dim // heads, dim * 2
     m = [["general.architecture", STR, arch], ["general.name", STR, "small-embed" if pooling else "small"], ["general.alignment", 4, 32]]

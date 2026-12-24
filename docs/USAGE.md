@@ -472,6 +472,10 @@ Flint's files (`flint`, its own int4 export too, whose codes are stored as bytes
 layers run `num_loops` times over), Spark X2.5's and 2.6's (`spark2_5`), Mellum 2's (`mellum`) and Apertus'
 (`apertus`) are described in `src/llm/mlx_next.ail`. Qwen 3's files may have a YaRN rotation (Bonsai's 1-bit ones do).
 
+GLM 4's files (`glm4`), the text model of GLM 4.1V to 4.6V (`glm4v`, without its pictures), StarCoder 2's
+(`starcoder2`), Command R's and Aya's (`cohere`, but not those with query and key norms), Command R7B's (`cohere2`)
+and EXAONE 3's and 4's (`exaone`, `exaone4`) are described in `src/llm/mlx_older.ail`.
+
 Qwen 3.5 files with Hadamard-folded 2-bit weights (`prism_hadamard_qwen35`: Ternary Bonsai 2 and 2.5) run as the
 folded GGUF files do (`src/llm/mlx_fold.ail`), with one block size and one list of signs for each width.
 
@@ -988,6 +992,12 @@ query never reads the ones between, so the output is the same, in every form of 
 reads again from the first positions on. `--save-cache`, `--prefix-dir` and the GPU forms `--gpu-token`,
 `--gpu-layers` and `--gpu-moe` keep everything (`src/llm/winkv.ail`).
 
+DeepSeek V4 and V4.1 keep a history of their own, which takes `--kv i8` too where the keys and the indexer's keys
+are a multiple of 32 numbers (8 bits and one half-precision scale for each 32). On these the positions behind the
+window leave after each part of a prompt, and of every compressed block only its keys stay, packed in the cache's form
+(`src/llm/dshist.ail`). The output is the same. A request that goes back further than about 256 positions before the
+window reads its text again from the start; `AIL_LLM_WIN_HEAD=-1` keeps everything here too.
+
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
 | prompt | f16 cache | `kf16` | `q8_0` |
@@ -1110,6 +1120,7 @@ few large outlier channels; smaller groups help, and keeping the keys in half pr
 leaves only the values' rounding, which moves the logits about as much as the f16 cache
 itself does. Hence `kf16` was the default until AIL's `q8_0` kernels made the half-memory
 form fast (2026-12-12, tables above); it stays the default for heads that `q8_0` does not fit.
+Its cost over a longer text, beside llama.cpp's own 8-bit cache: [QUALITY.md](QUALITY.md).
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
@@ -1130,6 +1141,7 @@ holds five tokens, and larger blocks are as fast or faster on the float block ke
 What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
 the mode gives it back at the middle weight, 7.5; only each input's rounding error times
 its weight's distance from the middle is left. That cut the drift about 15 times.
+What it costs on each format, beside llama.cpp: [QUALITY.md](QUALITY.md).
 
 It is faster and it is not the reference any more: the logits move by about 0.4, so greedy
 output can leave the default's where two tokens are close. Inside the mode everything
@@ -1306,6 +1318,34 @@ are identical, the first differing position, the largest logit difference after 
 prompt and whether top-1 agrees, then both modes' median prompt and decode speeds.
 Finally, inside the mode, it checks that lookup and a half-wrong `--draft` give the
 tokens of `--no-lookup`.
+
+## Scoring a text (`perplexity`)
+
+```sh
+ail-llm perplexity MODEL_DIR|FILE.gguf TEXT_FILE [-c N] [--chunks N] [--act 8|16|exact] [--q6 fast]
+    [--kv f16|f64|i8] [--stepwise] [--kl-divergence-base FILE [--kl-divergence]]
+```
+
+How well a model predicts a text, counted as llama.cpp's `llama-perplexity` counts it: the text is cut into chunks of
+`-c` tokens (512), each read from an empty cache with its first token replaced by BOS where the model has one, and every
+token of a chunk's second half is scored. `--chunks N` stops after N chunks. One line a chunk gives the running
+perplexity. Lower is better, and numbers compare only between runs over the same text, `-c` and tokenizer.
+
+`--kl-divergence-base FILE` also writes the log-probabilities of every scored position to FILE, and with
+`--kl-divergence` the run is compared with such a file instead: the text comes from the file, and the report gives the mean
+divergence from it, its largest values, and how often both runs' likeliest token is the same. FILE is in llama.cpp's
+format, so either program reads the other's. It holds two bytes a vocabulary entry a scored position: about 77 MB a
+chunk of 512 with 150,000 tokens of vocabulary.
+
+To see what a file and a mode cost, write FILE once from the full-precision model, then compare each:
+
+```sh
+ail-llm perplexity f16.gguf wiki.txt --chunks 8 --kl-divergence-base f16.kl
+ail-llm perplexity q4.gguf --kl-divergence-base f16.kl --kl-divergence --act 8
+```
+
+`--stepwise` reads the text a token at a time, as decoding does; `--q6 fast` always does, since only one-token steps use
+that mode. The numbers of every mode, beside llama.cpp's: [QUALITY.md](QUALITY.md).
 
 ## Task shape knobs (timing only, same bits)
 
@@ -1655,6 +1695,23 @@ over 4 GiB as Q8_0 they run from the file as they are, which needs only the file
 about four times slower; under that they become Q8_0 as above. `AIL_LLM_ATX=file` or `q8_0` chooses
 one for any size. Types 110 and 151 can't be read yet.
 
+VTQ and FITQ files (`src/llm/vtq.ail`), also of a fork of llama.cpp, keep 128 weights of a row with a
+half-precision scale, their columns turned by signs and a Hadamard matrix:
+
+| Bits a weight | 2 | 2.5 | 3 | 3.5 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| FITQ, GGUF type | 58 | 59 | 60 | 61 | 62 | 63 |
+| VTQ, GGUF type | 64 | 65 | 66 | 67 | 68 | 69 |
+| Bytes for 128 weights | 34 | 42 | 50 | 58 | 66 | 82 |
+
+Each product turns its own input, so nothing else in the model changes. The experts run from the file;
+the 2-D matrices are turned back and become Q8_0 as the file loads (rounded to 8 bits) unless they
+would take over 4 GiB, when they run from the file too, several times slower. `AIL_LLM_VTQ=file` or
+`q8_0` chooses for all of them. The layouts were worked out from the files against the models they
+were made from, not from the fork's code. These files also name some things in their own way, which
+`src/llm/vtq_names.ail` reads: Muse Glimmer's, Gemma 4's and Llama's settings, and NVFP4 scales called
+`.weight.scale2`.
+
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
 and minimum nibble is 1, and `d` and `dmin` are the block's own scale, so `d * q - dmin` is
@@ -1759,6 +1816,10 @@ are for comparison within a row only:
 | OLMoE 1B-7B Q4_K_M | 4.2 / 2.2 GB | 4.1 | 5.9 | 2.4 |
 | gpt-oss 20B MXFP4 | 12.1 / 6 GB | 2.4 | 2.8 | 1.0 |
 | Qwen3 30B A3B Q4_K_M | 18.6 / 9.2 GB | 2.7 | 4.9 | 1.3 |
+
+MLX mixtures ask for each picked matrix's weights, scales and biases. OLMoE 1B-7B in MLX 4-bit
+(3.9 GB, the same limit of 2.2 GB, 32 tokens, medians of 3): decode 5.1 tok/s before, 8.0 now, a prompt of 223
+tokens 54 and 65 tok/s.
 
 OLMoE's prompt of 1,339 tokens took 41 and 24 s before, 22 and 17 s now (two pairs), and about
 300 MB more memory of its own.
@@ -3281,11 +3342,14 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
-([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, which every
-width of the network fills. `SV_GPU_MM` changes it: `96` for 96-channel tiles, `pf` to issue loads early (slower on an M2),
-`half` for weights rounded to half precision (59 dB from PyTorch instead of 95, and no faster on an M2; half their memory),
-`conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+upsampling ones included, is one job of a windowed product. On Metal that is `av_pk`
+([pconv_gpu.ail](../src/media/pconv_gpu.ail)) over weights packed once at load. `SV_GPU_SLICE=6000000` runs each of
+the six stages in windows of its rows whose layers take about that many bytes: the same samples, 1-20% slower on an M2, with a
+sixth less memory. `SV_GPU_MM` changes the product: `packed` and
+a tile in 8 x 8 fragments (`packed 4x4`; 3 of rows by 6 of channels otherwise) or `half` for weights rounded to half precision
+(59 dB from PyTorch instead of 95; half their memory), `mm` for the music VAE encoder's kernel
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, `96` for that with
+96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
 64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
 device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
@@ -3295,14 +3359,13 @@ gives the vocoder pieces of 384 frames (`SV_GPU_PIECE`, 100 MB of layers) in pla
 worked out twice, and the seams are fewer (in PyTorch, 96-frame pieces are 51 dB from the clip vocoded whole, 288 are 58
 and 432 are 64).
 
-| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_mm` | `std.gpu.conv` before |
-|---|---|---|
-| the clip whole | 2.25 s | 4.14 s |
-| in 96-frame pieces | 2.91 s | 5.34 s |
-| inside `convert --gpu`, 30 steps | 2.55 s | 5.35 s |
-| peak of that conversion | 1,398 MB | 1,388 MB |
+| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_pk` | `av_mm` | `std.gpu.conv` |
+|---|---|---|---|
+| the clip whole | 1.27 s | 2.24 s | 4.14 s |
+| in 96-frame pieces | 1.59 s | 2.89 s | 5.34 s |
+| peak of the process | 889 MB | 821 MB | about 800 MB |
 
-(Medians of 3; 94.7 dB from PyTorch. Inside a conversion the pieces are of 384 frames now, 96 before.)
+(Medians of 3; 94.6 dB from PyTorch. Inside `convert --gpu` it took 2.55 s with `av_mm`; `av_pk` has not been timed there.)
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
@@ -3551,20 +3614,33 @@ On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/
 decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
 64 s), 106 dB from the CPU path.
 
-On Metal the product is `av_mm` (`src/media/acevae_gpu_simd.ail`) instead: the same jobs in 8 x 8 SIMD-group fragments,
-32 keys by 128 heads a tile (64 by 16 for the last conv). The weights stay the file's own BF16 numbers, half the device memory
+On Metal the product is `av_pk` (`src/media/pconv_gpu.ail`): 8 x 8 SIMD-group fragments, 32 keys by 32 heads a
+SIMD group, over weights packed once at load, with no threadgroup memory. A conv writes the snake of its sums, so each is
+computed once (`src/media/acevae_gpu_pk.ail`). And a block runs in windows of its rows whose layers take about 8 MB each
+(`AIL_VAE_GPU_SLICE` sets the bytes, 0 for whole layers) and stay in the GPU's cache; only a block's output is ever whole. A
+window makes 39 rows a side more than it keeps, the reach of the block's convs, so the audio is the same to the bit.
+The encoder does the same: a window starts at the conv that makes a block's rows and ends at the snake its downsampler reads,
+and of the last conv's 128 heads only the 64 of the mean are computed.
+`tools/media/pconv_gpu_sim.sh` checks the kernels as C++ against double precision on any host.
+
+With `AIL_VAE_GPU_MM` set to a tile the product is `av_mm`
+(`src/media/acevae_gpu_simd.ail`): the same jobs over whole layers, 32 keys by 128 heads a tile (64 by 16 for the last conv).
+With either the weights stay the file's own BF16 numbers, half the device memory
 (162 instead of 322 MB), and the weight norm's scale is a factor beside them: of a head's sum, or for a transposed conv
 of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile (`64x64`, `64x128`, `32x64`; with `pf` a
 step's loads are issued early, 15-32% slower there) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
 against double precision on any host.
 
-| Apple M2, 10 GPU cores | `std.gpu.conv` | `av_mm` | CPU |
+| Apple M2, 10 GPU cores | `av_pk` | `av_mm` | `std.gpu.conv` |
 |---|---|---|---|
-| decode 30 s | 5.23 s, 1,371 MB | 3.52 s, 1,210 MB | |
-| decode 180 s | 31.6 s, 1,451 MB | 21.4 s, 1,280 MB | |
-| encode 30 s | 5.38 s, 1,119 MB | 3.66 s, 975 MB | 28.3 s, 1,146 MB |
+| decode 30 s | 1.72 s, 655 MB | 3.66 s, 1,212 MB | 5.23 s, 1,371 MB |
+| decode 180 s | 10.5 s, 778 MB | 22.1 s, 1,285 MB | 31.6 s, 1,451 MB |
+| encode 30 s | 1.75 s, 790 MB | 3.76 s, 965 MB | 5.38 s, 1,119 MB |
+| encode 180 s | 10.4 s, 910 MB | 22.6 s, 1,071 MB | not timed |
 
-(The middle run of 3; decode 180 s 2, the CPU 1. Weights loaded before; peak is the whole process.) `av_mm`'s audio is 112 dB from
+The CPU encodes 30 s in 28.3 s.
+(The middle run of 3, 180 s the mean of 2; the last column on another day. Weights loaded before; peak is the whole process.)
+`av_pk`'s audio is 118 dB and its latents 98 dB from `av_mm`'s, whose audio is 112 dB from
 `std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
@@ -3810,6 +3886,7 @@ src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completio
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
+src/media/pconv_gpu.ail Metal's convolutions over packed weights, and the windows of a stage (`tools/media/pconv_gpu_sim.sh` checks them)
 src/media/packed_gpu.ail Metal's products over packed half-precision weights (`tools/media/packed_gpu_sim.sh` checks them)
 src/media/seedvc_pitch_gpu.ail its pitch tracker's convolutions there
 src/media/seedvc_reg_gpu.ail its length regulator there
@@ -3847,6 +3924,7 @@ docs/GATE.md           the checker gate: use, what it does, measured against a r
 tools/gate/            the gate's 20 tasks, run.sh and summary.py
 tools/guide/           checker-guided decoding measured: 10 AIL-writing prompts, plain against guided (run.sh, measure.py)
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
+docs/QUALITY.md        what each format and mode costs in quality, beside llama.cpp, and how to repeat it
 docs/USAGE.md          this file
 docs/BENCHMARKS.md     the measured tables: machine, models, commands
 docs/REFERENCE.md      every timed run: machine, commit, AIL commit, prompt, current against reference

@@ -1,0 +1,419 @@
+# Windowed products over packed weights, for Metal: the convolutions of the music VAE and of the voice converter's vocoder,
+# in the way of packed_gpu.ail. A conv's weights are rearranged once, at load, into the order the SIMD groups read them, and
+# a threadgroup is one SIMD group that makes `8 m` keys by `8 n` heads from 8 x 8 fragments, keys and weights straight from
+# the device: no threadgroup memory and no barriers.
+#
+# A job writes its sums, or the snake of its sums (`x + sin(a x)^2 / b`, a pair of numbers a channel), or both to two
+# buffers. So a network whose activations are plain snakes computes each once, where a kernel that applies it to what it
+# reads does so once for every tile of heads.
+#
+# `tools/media/pconv_gpu_sim.sh` runs both kernels as C++ against a double-precision reference.
+use std.gpu
+
+## The kernels for a tile of `m` by `n` fragments: packing for strips of `8 n` heads, the product, and the product with a
+## scale an input channel (absent unless asked for).
+pub struct PconvTile
+    pack gpu.Pipeline
+    mul gpu.Pipeline
+    scaled gpu.Pipeline?
+    m int
+    n int
+
+pub struct Pconv
+    dev gpu.Device
+    ## For more than 48 heads, for 9 to 48, and for up to 8.
+    wide PconvTile
+    slim PconvTile
+    thin PconvTile
+    ## Strips of heads that go over all keys before the next ones; 0 is all of them.
+    pan int
+
+## Keys `0..n` against `heads` heads of `taps` taps of `ch` channels (a multiple of 8). Key `t` reads channel `c` of tap `j`
+## at number `xbase + t * step + j * rj + c`; head `h` of key `t` goes to row `t * om + oa + h / pw`, if in `0..orows`,
+## channel `h % pw` of rows `ostride` apart.
+pub struct PconvShape
+    pub n int
+    pub heads int
+    pub taps int
+    pub ch int
+    pub step int
+    pub xbase int
+    pub rj int
+    pub ostride int
+    pub om int = 1
+    pub oa int = 0
+    pub orows int
+    pub pw int
+    ## `PC_BIAS` and so on, added.
+    pub flags int
+
+## Add what `res` has; add the bias; scale a head by `sc`; write the sums to `out`; write their snake to `act`; scale an input
+## channel by `sc`.
+pub PC_RES := 2
+pub PC_BIAS := 4
+pub PC_HEADS := 8
+pub PC_KEYS := 16
+pub PC_OUT := 64
+pub PC_ACT := 128
+
+## The buffers of a job, each with the byte its first number is at (a multiple of 256); one a job does not use can be any.
+pub struct PconvBufs
+    pub w gpu.Buffer
+    pub x gpu.Buffer
+    pub bias gpu.Buffer
+    pub sa gpu.Buffer
+    pub sib gpu.Buffer
+    pub sc gpu.Buffer
+    pub res gpu.Buffer
+    pub out gpu.Buffer
+    pub act gpu.Buffer
+    pub res_at int = 0
+    pub out_at int = 0
+    pub act_at int = 0
+
+fn pconv_tile(dev gpu.Device, wt int, m int, n int, keys bool, plain bool) PconvTile ! gpu.GpuError
+    head := "#define PK_W {wt}\n#define PK_M {m}\n#define PK_N {n}\n#define PK_PLAIN {if plain then 1 else 0}\n#define PK_KS "
+    PconvTile(
+        pack: dev.pipeline("{head}0\n{PCONV_MSL}", "av_pack")?,
+        mul: dev.pipeline("{head}0\n{PCONV_MSL}", "av_pk")?,
+        scaled: if keys then dev.pipeline("{head}1\n{PCONV_MSL}", "av_pk")? else none,
+        m: m,
+        n: n,
+    )
+
+## Whether a device runs the product: Metal, and with `plain` in `knob` any that takes std.gpu's MSL (slow, for checks).
+pub fn pconv_ok(dev gpu.Device, knob str) bool
+    if knob.contains("plain") then dev.msl() else dev.msl_simd() and not dev.spirv()
+
+## The kernels for weights of type `wt`: 0 BF16, 1 singles, 2 half precision; `keys` with those for a scale an input channel.
+## `knob` can name the wide tile in fragments (`4x4`), and with `pan` and a digit how many strips of heads a pass over the keys
+## takes (0: all). Unnamed, both are the fastest of whole networks on an M2: singles take twice the cache of the other weights.
+pub fn pconv_open(dev gpu.Device, wt int, keys bool, knob str) Pconv ! gpu.GpuError
+    mut m := if wt == 1 then 3 else 4
+    mut n := if wt == 1 then 6 else 4
+    for t in [(4, 4), (4, 3), (3, 6), (2, 8), (6, 3)]
+        if knob.contains("{t.0}x{t.1}")
+            m = t.0
+            n = t.1
+    mut pan := if wt == 1 then 2 else 4
+    for q in [0, 1, 2, 4, 8]
+        if knob.contains("pan{q}")
+            pan = q
+    plain := knob.contains("plain")
+    Pconv(
+        dev: dev,
+        wide: pconv_tile(dev, wt, m, n, keys, plain)?,
+        slim: pconv_tile(dev, wt, 4, 3, keys, plain)?,
+        thin: pconv_tile(dev, wt, 8, 1, false, plain)?,
+        pan: pan,
+    )
+
+fn Pconv.tile(self, heads int) PconvTile
+    if heads > 48 then self.wide elif heads > 8 then self.slim else self.thin
+
+## The numbers `heads` rows of `kk` take packed.
+pub fn Pconv.len(self, heads int, kk int) int
+    s := 8 * self.tile(heads).n
+    (heads + s - 1) / s * s * kk
+
+## Packs `heads` rows of `kk` numbers, `wst` apart, into `out` (`len` numbers).
+pub fn Pconv.pack_job(self, w gpu.Buffer, out gpu.Buffer, heads int, kk int, wst int) gpu.Job
+    gpu.Job(p: self.tile(heads).pack, bufs: [w, out], consts: [heads, kk, wst], n: self.len(heads, kk))
+
+pub fn Pconv.job(self, b PconvBufs, s PconvShape) gpu.Job
+    assert(s.ch % 8 == 0, "a packed convolution's channels are whole fragments")
+    t := self.tile(s.heads)
+    p := if (s.flags / PC_KEYS) % 2 == 1 then (t.scaled else t.mul) else t.mul
+    strips := (s.heads + 8 * t.n - 1) / (8 * t.n)
+    gpu.Job(
+        p: p,
+        bufs: [b.w, b.x, b.bias, b.sa, b.sib, b.sc, b.res, b.out, b.act],
+        consts: [
+            s.n,
+            s.heads,
+            s.taps,
+            s.step,
+            s.xbase,
+            s.ch,
+            s.rj,
+            s.ostride,
+            s.om,
+            s.oa,
+            s.orows,
+            s.flags,
+            s.pw,
+            if self.pan == 0 then strips else self.pan.min(strips),
+        ],
+        n: (s.n + 8 * t.m - 1) / (8 * t.m) * strips * 32,
+        tg: 32,
+        offs: [0, 0, 0, 0, 0, 0, b.res_at, b.out_at, b.act_at],
+    )
+
+## How a stage of a network that makes `n` rows is cut in time: windows of `rows` rows, each made as if alone, of which `keep`
+## are new and the rest there because a row depends on `reach` rows either side.
+pub struct PconvCut
+    pub n int
+    pub keep int
+    pub rows int
+    pub side int
+
+## Windows whose layers of `ch` singles a row take about `size` bytes, so that they stay in the GPU's cache from one job to
+## the next, and with little of them repeated. `by` divides every window's first row and length, and `32 by` each kept part's
+## first row. One window where two would save nothing, or `size` is 0.
+pub fn pconv_cut(n int, ch int, reach int, by int, size int) PconvCut
+    keep := ((size / (4 * ch)).max(24 * reach) + 32 * by - 1) / (32 * by) * 32 * by
+    side := (reach + by - 1) / by * by
+    if size == 0 or n <= keep + keep / 2 + 2 * side
+        return PconvCut(n: n, keep: n, rows: n, side: 0)
+    PconvCut(n: n, keep: keep, rows: keep + 2 * side, side: side)
+
+pub fn PconvCut.windows(self) int
+    (self.n + self.keep - 1) / self.keep
+
+## Window `i`: its first row, the first of the rows it keeps, and the row after those.
+pub fn PconvCut.at(self, i int)(int, int, int)
+    a := i * self.keep
+    ((a - self.side).max(0).min(self.n - self.rows), a, (a + self.keep).min(self.n))
+
+PCONV_MSL := """
+    #include <metal_stdlib>
+    #include <metal_simdgroup_matrix>
+    using namespace metal;
+    #define PK_UN _Pragma("clang loop unroll(full)")
+    // sin(pi t)^2 to 4e-7: AIL compiles with fast math off, where sin() is several times this
+    static inline float4 av_sq(float4 t) \{
+        float4 r = t - rint(t);
+        float4 q = r * r;
+        float4 s = fma(q, float4(0.07722016423940659f), float4(-0.5980451703071594f));
+        s = fma(s, q, float4(2.5500314235687256f));
+        s = fma(s, q, float4(-5.1677069664001465f));
+        s = fma(s, q, float4(3.141592502593994f)) * r;
+        return s * s;
+    }
+    static inline float av_sq1(float t) \{
+        float r = t - rint(t);
+        float q = r * r;
+        float s = fma(q, 0.07722016423940659f, -0.5980451703071594f);
+        s = fma(s, q, 2.5500314235687256f);
+        s = fma(s, q, -5.1677069664001465f);
+        s = fma(s, q, 3.141592502593994f) * r;
+        return s * s;
+    }
+    #if PK_W == 0
+    #define PK_T ushort
+    #define PK_T2 packed_ushort2
+    static inline float2 pk_w(device const packed_ushort2 *p) \{ return as_type<float2>(uint2(ushort2(*p)) << 16u); }
+    #elif PK_W == 1
+    #define PK_T float
+    #define PK_T2 packed_float2
+    static inline float2 pk_w(device const packed_float2 *p) \{ return float2(*p); }
+    #else
+    #define PK_T half
+    #define PK_T2 packed_half2
+    static inline float2 pk_w(device const packed_half2 *p) \{ return float2(half2(*p)); }
+    #endif
+    #if PK_PLAIN
+    #define PK_LANE thread_index_in_threadgroup
+    #define PK_ACC(m) (m)
+    #else
+    #define PK_LANE thread_index_in_simdgroup
+    #define PK_ACC(m) PK_EL(m)
+    #endif
+    #define PK_EL(m) reinterpret_cast<thread float2 &>((m).thread_elements())
+
+    // Weight rows of `wst` numbers (`heads` of them, the first `kk` used) into strips of 8 PK_N rows: 8 columns after another,
+    // each PK_N transposed 8 x 8 fragments, a fragment's 32 pairs in the order of the lanes that hold them.
+    kernel void av_pack(device const PK_T *w [[buffer(0)]], device PK_T *o [[buffer(1)]], constant int &heads [[buffer(2)]],
+        constant int &kk [[buffer(3)]], constant int &wst [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        int lane = int(i) / 2 % 32;
+        int f = int(i) / 64;
+        int c = f / PK_N % (kk / 8);
+        int h = f / PK_N / (kk / 8) * 8 * PK_N + f % PK_N * 8 + (lane / 4 & 2) * 2 + lane % 2 * 2 + int(i) % 2;
+        int k = c * 8 + (lane / 4 & 4) + lane / 2 % 4;
+        o[i] = h < heads ? w[h * wst + k] : PK_T(0);
+    }
+
+    kernel void av_pk(device const PK_T *w [[buffer(0)]], device const float *x [[buffer(1)]],
+        device const float *bias [[buffer(2)]], device const float *sa [[buffer(3)]],
+        device const float *sib [[buffer(4)]], device const float *sc [[buffer(5)]], device const float *res [[buffer(6)]],
+        device float *out [[buffer(7)]], device float *act [[buffer(8)]],
+        constant int &n [[buffer(9)]], constant int &heads [[buffer(10)]], constant int &taps [[buffer(11)]],
+        constant int &step [[buffer(12)]], constant int &xbase [[buffer(13)]], constant int &ch [[buffer(14)]],
+        constant int &rj [[buffer(15)]], constant int &ostride [[buffer(16)]], constant int &om [[buffer(17)]],
+        constant int &oa [[buffer(18)]], constant int &orows [[buffer(19)]], constant int &flags [[buffer(20)]],
+        constant int &pw [[buffer(21)]], constant int &pan [[buffer(22)]],
+        uint gid [[threadgroup_position_in_grid]], uint lane [[PK_LANE]]) \{
+        int fm = (int(lane) / 4 & 4) + int(lane) / 2 % 4;
+        int fn = (int(lane) / 4 & 2) * 2 + int(lane) % 2 * 2;
+        // the tile: `pan` strips of heads go over all rows before the next ones, so their weights stay in the cache
+        int nt = (n + 8 * PK_M - 1) / (8 * PK_M);
+        int ns = (heads + 8 * PK_N - 1) / (8 * PK_N);
+        int p = int(gid) / (pan * nt);
+        int left = int(gid) - p * pan * nt;
+        int q = min(pan, ns - p * pan);
+        int t0 = left / q * 8 * PK_M;
+        int st = p * pan + left % q;
+        int h0 = st * 8 * PK_N;
+    #if PK_PLAIN
+        // the same sums by the definition, for devices without SIMD-group matrices (the checks on software Vulkan)
+        float2 acc[PK_M][PK_N];
+        device const PK_T *ws = w + long(st) * long(taps * ch) * long(8 * PK_N);
+        for (int i = 0; i < PK_M; i++) \{
+            device const float *xr = x + (xbase + min(t0 + 8 * i + fm, n - 1) * step);
+            for (int j = 0; j < PK_N; j++) \{
+                float2 s = float2(0.0f, 0.0f);
+                for (int k = 0; k < taps * ch; k++) \{
+                    int kc = k % ch;
+                    float v = xr[k / ch * rj + kc];
+    #if PK_KS
+                    v = v * sc[kc];
+    #endif
+                    int l = fn / 2 % 2 + k % 4 * 2 + fn / 4 * 8 + k % 8 / 4 * 16;
+                    s = s + v * pk_w((device const PK_T2 *)(ws + (k / 8 * PK_N + j) * 64 + 2 * l));
+                }
+                acc[i][j] = s;
+            }
+        }
+    #else
+        simdgroup_float8x8 acc[PK_M][PK_N];
+        int at[PK_M];
+        PK_UN for (int i = 0; i < PK_M; i++) \{
+            at[i] = xbase + min(t0 + 8 * i + fm, n - 1) * step + fn;
+            PK_UN for (int j = 0; j < PK_N; j++) PK_EL(acc[i][j]) = float2(0.0f);
+        }
+        device const PK_T2 *wp = (device const PK_T2 *)w + long(st) * long(taps * ch) * long(4 * PK_N) + long(lane);
+        for (int tp = 0; tp < taps; tp++) \{
+            device const float *xp = x + tp * rj;
+            for (int kc = 0; kc < ch; kc += 8) \{
+                simdgroup_float8x8 a[PK_M];
+                simdgroup_float8x8 b[PK_N];
+                PK_UN for (int i = 0; i < PK_M; i++) \{
+                    float2 v = float2(*(device const packed_float2 *)(xp + at[i] + kc));
+    #if PK_KS
+                    v = v * float2(*(device const packed_float2 *)(sc + kc + fn));
+    #endif
+                    PK_EL(a[i]) = v;
+                }
+                PK_UN for (int j = 0; j < PK_N; j++) PK_EL(b[j]) = pk_w(wp + 32 * j);
+                wp += 32 * PK_N;
+                PK_UN for (int i = 0; i < PK_M; i++)
+                    PK_UN for (int j = 0; j < PK_N; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+    #endif
+        PK_UN for (int i = 0; i < PK_M; i++) \{
+            int t = t0 + 8 * i + fm;
+            if (t >= n) continue;
+            PK_UN for (int j = 0; j < PK_N; j++) \{
+                float2 v2 = PK_ACC(acc[i][j]);
+                PK_UN for (int e = 0; e < 2; e++) \{
+                    int h = h0 + 8 * j + fn + e;
+                    if (h >= heads) continue;
+                    int phase = h >= pw ? h / pw : 0;
+                    int row = t * om + oa + phase;
+                    if (row < 0 || row >= orows) continue;
+                    int c = h - phase * pw;
+                    int o = row * ostride + c;
+                    float v = e == 0 ? v2.x : v2.y;
+                    if ((flags & 8) != 0) v = v * sc[h];
+                    if ((flags & 4) != 0) v = v + bias[h];
+                    if ((flags & 2) != 0) v = v + res[o];
+                    if ((flags & 64) != 0) out[o] = v;
+                    if ((flags & 128) != 0) act[o] = fma(sib[c], av_sq1(sa[c] * 0.31830988618f * v), v);
+                }
+            }
+        }
+    }
+"""
+
+@test fn pconv_cut_covers_every_row_once_with_its_reach()
+    for n in [960, 5120, 30720, 122880, 983040]
+        for size in [0, 1000000, 4000000]
+            c := pconv_cut(n, 128, 39, 2, size)
+            mut next := 0
+            for i in 0..c.windows()
+                w := c.at(i)
+                assert(w.1 == next and w.2 > w.1 and w.0 >= 0 and w.0 + c.rows <= n)
+                assert(w.0 % 2 == 0 and w.1 % 64 == 0)
+                assert(w.0 == 0 or w.1 - w.0 >= 39)
+                assert(w.0 + c.rows == n or w.0 + c.rows - w.2 >= 39)
+                next = w.2
+            assert(next == n)
+
+fn pconv_test_put(dev gpu.Device, xs List[float]) gpu.Buffer
+    b := dev.buffer(xs.len() * 4) else unreachable("a buffer")
+    b.write_f32(xs)
+    b
+
+## A conv of `taps` taps of 16 channels to 72 heads over 37 rows, and with `up` one of 2 taps to 3 x 24, by the plain kernels
+## on whatever GPU there is, against the sums in f64: with bias, scales, residual and snake.
+fn pconv_test_case(dev gpu.Device, taps int, up int)
+    knob := if dev.spirv() then "plain" else ""
+    if not pconv_ok(dev, knob)
+        return
+    pc := pconv_open(dev, 1, true, knob) else err
+        assert(false, "the kernels compile: {err.why}")
+        return
+    ch := 16
+    heads := 72
+    n := 37
+    kk := taps * ch
+    pw := if up > 0 then heads / up else heads
+    orows := if up > 0 then (n - 1) * up else n
+    f := |k int, i int| ((i * k + 7) % 101).to_float() * 0.02 - 1.0
+    size := (n + taps) * ch
+    ws := [f(37, i) for i in 0..heads * kk]
+    xs := [f(53, i) for i in 0..size]
+    bias := [f(11, i) for i in 0..heads]
+    sa := [1.0 + f(5, i) for i in 0..heads]
+    sib := [1.5 + f(9, i) for i in 0..heads]
+    sc := [1.2 + 0.2 * f(17, i) for i in 0..heads]
+    res := [f(29, i) for i in 0..orows * pw]
+    w := pconv_test_put(dev, ws)
+    pk := pconv_test_put(dev, [0.0 for _i in 0..pc.len(heads, kk)])
+    out := pconv_test_put(dev, [7.0 for _i in 0..orows * pw])
+    act := pconv_test_put(dev, [7.0 for _i in 0..orows * pw])
+    dev.run_all([
+        pc.pack_job(w, pk, heads, kk, kk),
+        pc.job(
+            PconvBufs(w: pk, x: pconv_test_put(dev, xs), bias: pconv_test_put(dev, bias), sa: pconv_test_put(dev, sa), sib: pconv_test_put(dev, sib), sc: pconv_test_put(dev, sc), res: pconv_test_put(dev, res), out: out, act: act),
+            PconvShape(
+                n: n,
+                heads: heads,
+                taps: taps,
+                ch: ch,
+                step: ch,
+                xbase: 0,
+                rj: ch,
+                ostride: pw,
+                om: up.max(1),
+                oa: -up / 2,
+                orows: orows,
+                pw: pw,
+                flags: PC_RES + PC_BIAS + PC_OUT + PC_ACT + (if up > 0 then PC_KEYS else PC_HEADS),
+            ),
+        ),
+    ]) else err
+        assert(false, "the kernels run: {err.why}")
+        return
+    got := out.read_f32(orows * pw)
+    snaked := act.read_f32(orows * pw)
+    for t in 0..n
+        for h in 0..heads
+            row := t * up.max(1) - up / 2 + h / pw
+            if row < 0 or row >= orows
+                continue
+            mut s := 0.0
+            for k in 0..kk
+                s += ws[h * kk + k] * xs[t * ch + k] * (if up > 0 then sc[k % ch] else sc[h])
+            at := row * pw + h % pw
+            s += bias[h] + res[at]
+            q := (sa[h % pw] * s).sin()
+            assert((got[at] - s).abs() < 0.0001, "key {t} head {h}: {got[at]} against {s}")
+            assert((snaked[at] - s - q * q * sib[h % pw]).abs() < 0.0005, "key {t} head {h} snaked: {snaked[at]}")
+
+@needs(fs) @test fn pconv_sums_and_snakes_are_the_definition()
+    dev := gpu.open() else return
+    pconv_test_case(dev, 7, 0)
+    pconv_test_case(dev, 1, 0)
+    pconv_test_case(dev, 2, 3)
