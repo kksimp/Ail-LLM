@@ -175,8 +175,8 @@ settings of the other engine.
 | transcribe a 10.4 s clip, word times (`whisper`) | **2.8 to 3.9** | mlx-whisper 8.2 to 8.3 |
 | transcribe a 90 s song, with fallback, no previous text | **10.2 to 11.3** (3 runs) | mlx-whisper 28.1 to 28.6 (3 runs) |
 | the same, loading left out | **9.9 to 11.0** | mlx-whisper 23.5 to 24.1 |
-| align words, 180 s of speech (`fa-serve`) | **2.9 to 3.1** | PyTorch on the CPU 4.9 |
-| align words, 139 s of singing | **2.2** | PyTorch on the CPU 4.1 |
+| align words, 180 s of speech (`fa-serve`) | **2.2 to 2.3** (3 runs) | PyTorch on the CPU 4.9 to 5.2 (3 runs) |
+| align words, 139 s of singing | **1.8** | PyTorch on the CPU 4.1 |
 | voice conversion, 10 s clip, 30 steps (`seedvc`) | **19.0 to 19.3** | PyTorch on the GPU, loading left out 70.7 to 75.2 |
 | voice converter's vocoder, 10 s in pieces | **1.6** | PyTorch on the GPU 10.0 |
 
@@ -189,7 +189,7 @@ Peak memory of the same runs:
 | song plan, 0.6B planner (memory footprint) | **0.85 GB** | acestep.cpp 1.8 GB |
 | split into stems (memory footprint) | **1.5 GB** | demucs-mlx 5.3 GB |
 | transcribe the song (memory footprint) | **0.62 GB** | mlx-whisper 3.1 to 3.2 GB |
-| align 180 s of speech | **0.67 GB** | PyTorch 1.36 GB |
+| align 180 s of speech (memory footprint) | **0.48 GB** | PyTorch 1.3 GB |
 | voice conversion (memory footprint) | **1.3 GB** | PyTorch 6.1 GB |
 | voice converter's vocoder | **0.82 to 0.89 GB** | PyTorch 2.8 GB |
 
@@ -197,7 +197,7 @@ mlx-whisper loaded its Python from an external drive in the song's runs, so the 
 closer. A draft song's peak is 1.7 GB. The planner's rows are from 2026-12-23, three rounds in turn; the two programs draw
 different plans of nearly the same length (898 codes each for 180 s, 151 and 149 for 30 s). In a final song most of the lead is in loading and in turning the result into
 sound; the music model itself is 7 to 8% faster. The outputs are the other engine's where they can be compared: the same
-words and word times from the aligner (one word with a score of 0.0 aside), and the transcripts
+words and word times from the aligner (in the song one word of 265 ends 0.4 s later), and the transcripts
 and stems of ail-llm's own CPU path (stems within one 16-bit step).
 
 A 180 s vocal in 19 pieces took 345 s to convert, 1.64 GB, before the vocoder's last speedup (2.6 to 1.6 s). The voice converter's times are from 2026-12-23, PyTorch's from the day before. Part of that speed comes from not converting the silence each piece is padded with, and PyTorch has not been timed on it yet. A 10 s conversion on ail-llm's CPU path takes 157 to 165 s. PyTorch's 6 GB may have swapped on this 8 GB Mac, so on one
@@ -237,8 +237,9 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
 - **The 4B song planner.** 85.1 to 85.8 s for the plan of a 3 min Final song against 79.4 to 80.6 s in acestep.cpp
   (2026-12-20). Its prompts are faster since; the whole plan is not timed again yet.
-- **Word alignment without the GPU.** On the M2's CPU alone 180 s of speech takes 10.6 to 11.7 s, against 4.9 s in
-  PyTorch; on the GPU it takes 2.9 to 3.1 s.
+- **Word alignment without the GPU.** The table sets our GPU against PyTorch on the CPU, where the music app's Python engine runs it. On
+  the M2's CPU alone ours takes about twice as long as PyTorch: 9.2 to 10.6 s for 180 s of speech against 4.9 to 5.2 s, and
+  6.6 to 7.2 s for 139 s of singing against 4.1 s.
 - **Breadth on the GPU.** Most of llama.cpp's architectures run from GGUF files on the CPU
   ([ARCHITECTURES.md](ARCHITECTURES.md)); the fast whole-token GPU path covers fewer. Windows: see [Windows](#windows).
 

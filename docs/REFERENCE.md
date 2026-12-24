@@ -419,6 +419,8 @@ other engine ran in the same session.
 | the same, 139 s of singing | 1.08 s; 0.49 GB | fe34a5f9, median of 5; before 1.61 s, 0.62 GB | not timed | 2026-12-23, in turn |
 | align 180 s of speech on the CPU | 11.74, 10.60 s; 680 MB | 255f11a8, 2026-12-23; in turn ce095770: 12.77, 11.41 s, 1,505 MB; 922d0eb3: 14.65, 13.46 s, 691 MB | PyTorch on the CPU: 4.91 s | 2026-12-22 |
 | align 139 s of singing on the CPU | 6.90, 6.89 s; 675 MB | 255f11a8; ce095770: 8.48, 8.66 s, 1,483 MB; 922d0eb3: 9.24, 9.56 s | PyTorch 4.10 s | 2026-12-22 |
+| align 180 s of speech, GPU then CPU | 2.22, 2.25, 2.23 s (aligning alone 1.37); 478 MB. CPU 9.83, 10.60, 9.22 s; 680 MB | 111ffad7 | PyTorch 2.10.0 on the CPU, 4 threads: 5.17, 5.06, 4.94 s (3.93); 1,308 MB | 2026-12-24, same session, order changed every round; all 427 word times equal |
+| align 139 s of singing, GPU then CPU | 1.77, 1.79, 1.78 s (1.07); 417 MB. CPU 7.16, 7.06, 6.56 s; 675 MB | 111ffad7 | PyTorch as above: 4.10, 4.12, 4.10 s (3.07); 1,593 MB | same session; 264 of 265 word times equal, one word ends 0.4 s later on the GPU |
 | vocoder, 10 s, 96-frame pieces | 5.33 s | a69483f4 with 573's tiles, median of 3 | PyTorch, MPS: 9.96 to 10.03 s | earlier the same day |
 | vocoder, 10 s, 96-frame pieces, packed convolutions (#762) | 1,587, 1,586, 1,639 ms (whole clip 1,268, 1,268, 1,310); footprint 842 to 911 MB | 9d5ce1fb, 2026-12-23; 28619ab9 in turn: 2,895, 2,884, 2,890 ms (2,236, 2,246, 2,218); 820 to 822 MB | PyTorch as above | 2026-12-22 |
 | music VAE, 30 s of latents to audio, loading left out | 1,722, 1,715, 1,725 ms; 655 MB | the same two builds in turn: 3,754, 3,658, 3,609 ms; 1,212 MB | not timed alone | - |
