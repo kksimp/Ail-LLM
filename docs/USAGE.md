@@ -1120,6 +1120,7 @@ few large outlier channels; smaller groups help, and keeping the keys in half pr
 leaves only the values' rounding, which moves the logits about as much as the f16 cache
 itself does. Hence `kf16` was the default until AIL's `q8_0` kernels made the half-memory
 form fast (2026-12-12, tables above); it stays the default for heads that `q8_0` does not fit.
+Its cost over a longer text, beside llama.cpp's own 8-bit cache: [QUALITY.md](QUALITY.md).
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
@@ -1140,6 +1141,7 @@ holds five tokens, and larger blocks are as fast or faster on the float block ke
 What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
 the mode gives it back at the middle weight, 7.5; only each input's rounding error times
 its weight's distance from the middle is left. That cut the drift about 15 times.
+What it costs on each format, beside llama.cpp: [QUALITY.md](QUALITY.md).
 
 It is faster and it is not the reference any more: the logits move by about 0.4, so greedy
 output can leave the default's where two tokens are close. Inside the mode everything
@@ -1316,6 +1318,34 @@ are identical, the first differing position, the largest logit difference after 
 prompt and whether top-1 agrees, then both modes' median prompt and decode speeds.
 Finally, inside the mode, it checks that lookup and a half-wrong `--draft` give the
 tokens of `--no-lookup`.
+
+## Scoring a text (`perplexity`)
+
+```sh
+ail-llm perplexity MODEL_DIR|FILE.gguf TEXT_FILE [-c N] [--chunks N] [--act 8|16|exact] [--q6 fast]
+    [--kv f16|f64|i8] [--stepwise] [--kl-divergence-base FILE [--kl-divergence]]
+```
+
+How well a model predicts a text, counted as llama.cpp's `llama-perplexity` counts it: the text is cut into chunks of
+`-c` tokens (512), each read from an empty cache with its first token replaced by BOS where the model has one, and every
+token of a chunk's second half is scored. `--chunks N` stops after N chunks. One line a chunk gives the running
+perplexity. Lower is better, and numbers compare only between runs over the same text, `-c` and tokenizer.
+
+`--kl-divergence-base FILE` also writes the log-probabilities of every scored position to FILE, and with
+`--kl-divergence` the run is compared with such a file instead: the text comes from the file, and the report gives the mean
+divergence from it, its largest values, and how often both runs' likeliest token is the same. FILE is in llama.cpp's
+format, so either program reads the other's. It holds two bytes a vocabulary entry a scored position: about 77 MB a
+chunk of 512 with 150,000 tokens of vocabulary.
+
+To see what a file and a mode cost, write FILE once from the full-precision model, then compare each:
+
+```sh
+ail-llm perplexity f16.gguf wiki.txt --chunks 8 --kl-divergence-base f16.kl
+ail-llm perplexity q4.gguf --kl-divergence-base f16.kl --kl-divergence --act 8
+```
+
+`--stepwise` reads the text a token at a time, as decoding does; `--q6 fast` always does, since only one-token steps use
+that mode. The numbers of every mode, beside llama.cpp's: [QUALITY.md](QUALITY.md).
 
 ## Task shape knobs (timing only, same bits)
 
@@ -3864,6 +3894,7 @@ docs/GATE.md           the checker gate: use, what it does, measured against a r
 tools/gate/            the gate's 20 tasks, run.sh and summary.py
 tools/guide/           checker-guided decoding measured: 10 AIL-writing prompts, plain against guided (run.sh, measure.py)
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
+docs/QUALITY.md        what each format and mode costs in quality, beside llama.cpp, and how to repeat it
 docs/USAGE.md          this file
 docs/BENCHMARKS.md     the measured tables: machine, models, commands
 docs/REFERENCE.md      every timed run: machine, commit, AIL commit, prompt, current against reference
