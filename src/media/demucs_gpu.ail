@@ -17,7 +17,7 @@
 #
 # `AIL_DEMUCS_GPU` holds words that change the kernels, to compare them: `plain` (the kernels of a device without SIMD
 # groups), `half` (the keys' tile in half precision), `pf` (a step's loads ahead of the step before's products), `ftr1`, `fbk16` and `fbk64` (attention's
-# tile), and those of demucs_gpu_pack.ail (`dmp_open`; `loose`, `fl` and `nocv` turn its kernels off). `DM_PROF=1` prints each segment's times, `DM_PROF=kernels` one segment's device time by kernel,
+# tile), and those of demucs_gpu_pack.ail (`dmp_open`; `loose`, `fl`, `nocv` and `wide` turn its kernels off). `DM_PROF=1` prints each segment's times, `DM_PROF=kernels` one segment's device time by kernel,
 # `DM_GPU_TIME` where each segment's time goes (`dmg_finish`).
 use std.env
 use std.gpu
@@ -142,6 +142,8 @@ struct DmgProd
     ## The weights are packed (`DmgConv.packed`, `glu`).
     packed bool = false
     glu bool = false
+    ## Packed: the results are added to what is there.
+    add bool = false
 
 ## The kernels by entry name, the device and the jobs being built.
 struct DmgB
@@ -153,6 +155,8 @@ struct DmgB
     ## demucs_gpu_pack.ail's attention, and its convolutions, with its products.
     flash bool
     cv bool
+    ## The residual branches' widest layer is made twice, not stored.
+    thin bool
     jobs List[gpu.Job]
     names List[str]
     ## A label a job (`DmGpu.tags`) and the branch being built: `spec`, `wave` or `tr`.
@@ -352,9 +356,9 @@ fn dmg_conv_of(dev gpu.Device, cv DmConv, glu bool) DmgConv ! Fail
 fn dmg_lin_of(dev gpu.Device, w DmW) DmgConv ! Fail
     dmg_conv_of(dev, DmConv(w: w, kh: 1, kw: 1), false)
 
-## `c` with its weights packed.
+## `c` with its weights packed, a row's zeros up to `dmg_wst` with it.
 fn DmgB.packed(mut self, c DmgConv) DmgConv ! Fail
-    cols := c.kh * c.kw * c.cin
+    cols := dmg_wst(c.kh * c.kw * c.cin)
     pw := self.dev.buffer(2 * pk_len(c.heads, cols)) else err
         return Fail(msg: "GPU buffer of packed weights: {err.why}")
     self.packs.push(self.dp[0].pack.pack_job(c.w, 0, pw, 0, c.heads, cols))
@@ -369,6 +373,16 @@ fn DmgB.packed(mut self, c DmgConv) DmgConv ! Fail
 fn DmgB.lin_of(mut self, w DmW) DmgConv ! Fail
     c := dmg_lin_of(self.dev, w)?
     if self.dp.is_empty() or c.cin % 16 != 0 then c else self.packed(c)?
+
+## The widening layer of a residual branch, in the form `DmpKernels.thin_job` takes where that runs (`DmgConv.glu`). The
+## kernels read the bias in the file's order.
+fn DmgB.thin_of(mut self, w DmW) DmgConv ! Fail
+    if self.dp.is_empty() or not self.thin or w.rows % 32 != 0 or w.cols % 2 != 0 or w.bias.is_empty()
+        return self.lin_of(w)
+    c := dmg_conv_of(self.dev, DmConv(w: w, kh: 1, kw: 1), true)?
+    mut o := self.packed(c)?
+    o.b = dmg_up(self.dev, w.bias)?
+    o
 
 ## Whether a convolution of `rows` filters, `cin` channels and `cols` weights a filter runs packed. Few filters would leave
 ## most of a strip empty.
@@ -433,7 +447,7 @@ fn DmgB.dlayers(mut self, ls List[DmDLayer]) List[DmgDLayer] ! Fail
             c1: self.conv_of(l.conv1, false)?,
             g1: dmg_up(self.dev, l.g1)?,
             b1: dmg_up(self.dev, l.b1)?,
-            c2: self.lin_of(l.w2)?,
+            c2: self.thin_of(l.w2)?,
             g2: dmg_up(self.dev, l.g2)?,
             b2: dmg_up(self.dev, l.b2)?,
             s: dmg_up(self.dev, l.scale)?,
@@ -473,7 +487,7 @@ fn DmgB.push(mut self, name str, kind str, j gpu.Job)
 fn DmgB.prod(mut self, kind str, s DmgProd, w gpu.Buffer, woff int, x gpu.Buffer, xoff int, b gpu.Buffer, out gpu.Buffer, ooff int)
     if s.packed
         shape := "in {s.hin}x{s.win}x{s.cin}, {s.heads} heads, kernel {s.kk / s.cin / s.kw}x{s.kw}, stride {s.sh}x{s.sw}, dilation {s.dh}x{s.dw}, packed"
-        flags := (if s.bias then 1 else 0) + (if s.gelu then 4 else 0) + (if s.phase_y then 8 else 0) + (if s.glu then 64 else 0)
+        flags := (if s.bias then 1 else 0) + (if s.gelu then 4 else 0) + (if s.phase_y then 8 else 0) + (if s.glu then 64 else 0) + (if s.add then 32 else 0)
         self.push("dmp_cv", "{kind}|{shape}", gpu.Job(
             p: self.dp[0].cv,
             bufs: [w, x, b, out],
@@ -646,6 +660,15 @@ fn DmgB.dconv(mut self, y gpu.Buffer, h int, w int, c int, ls List[DmgDLayer]) !
         a, _, _ := self.conv(l.c1, y, h, w, w, false)?
         hid := l.c1.heads
         self.gnorm(a, h, w * hid, hid, l.g1, l.b1, true)?
+        if l.c2.packed and l.c2.glu
+            dp := self.dp[0]
+            hid2 := l.c2.cin
+            parts := self.act(2 * h * ((w + 31) / 32))?
+            self.push("dmp_zs", "1x1 product|{hid2} to {2 * c}, statistics", dp.thin_stats_job(l.c2.w, a, l.c2.b, parts, h, w, hid2, c))
+            st := self.act(2 * h)?
+            self.ew("dmg_lstats", [parts, st], [h, w * 2 * c, 64 * c], h)
+            self.push("dmp_zr", "1x1 product|{hid2} to {2 * c}, gated sum", dp.thin_job(l.c2.w, a, l.c2.b, y, st, l.g2, l.b2, l.s, h, w, hid2, c))
+            continue
         z := self.lin(l.c2, a, h * w, false)?
         st := self.stats(z, h, w * 2 * c)?
         self.ew4("dmg_glures", [y, z, st, l.g2, l.b2, l.s], [h * w * c, c, w], h * w * c, c)
@@ -669,13 +692,15 @@ fn DmgB.enc(mut self, e DmEnc, x gpu.Buffer, h int, w int, wpad int)(gpu.Buffer,
     (self.glu(z, ho * wo, co)?, ho, wo)
 
 ## A decoder layer: `x += skip`, the rewrite and GLU, the residual branches, the transposed convolution along
-## the rows (`freq`, to `4 h` rows) or the columns (to `out_len`).
-fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c int, freq bool, out_len int)(
+## the rows (`freq`, to `4 h` rows) or the columns (to `out_len`). Packed, that one goes straight onto the skip of the next
+## layer (the last of `next`), which is then that layer's `x` and `skip` in one.
+fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c int, freq bool, out_len int, next List[gpu.Buffer])(
     gpu.Buffer,
     int,
     int,
 ) ! Fail
-    self.add(x, skip, h * w * c)
+    if not x.same(skip)
+        self.add(x, skip, h * w * c)
     rw := self.conv_of(dd.rewrite, true)?
     z, _, _ := self.conv(rw, x, h, w, w, false)?
     y := if rw.glu then z else self.glu(z, h * w, c)?
@@ -684,7 +709,8 @@ fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c i
     co := dd.cout
     oh := if freq then 4 * h else 1
     ow := if freq then w else out_len
-    out := self.act(oh * ow * co)?
+    onto := ct.packed and not next.is_empty()
+    out := if onto then next[next.len() - 1] else self.act(oh * ow * co)?
     self.prod("transposed conv", DmgProd(
         n: (if freq then h + 1 else 1) * (if freq then w else w + 1),
         heads: 4 * co,
@@ -710,6 +736,7 @@ fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c i
         gelu: not dd.last,
         phase_y: freq,
         packed: ct.packed,
+        add: onto,
     ), ct.w, 0, y, 0, ct.b, out, 0)
     (out, oh, ow)
 
@@ -873,6 +900,7 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
         ftr: if knob.contains("ftr1") then 1 else 2,
         flash: not knob.contains("fl"),
         cv: not knob.contains("nocv"),
+        thin: not knob.contains("wide"),
         jobs: [],
         names: [],
         tags: [],
@@ -942,14 +970,14 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
     for i in 0..4
         skip := saved.pop() else return Fail(msg: "demucs GPU: skips")
         b.part = "spec"
-        y, ho, _ := b.dec(m.dec[i], x, skip, fh, le, c, true, 0)?
+        y, ho, _ := b.dec(m.dec[i], x, skip, fh, le, c, true, 0, saved)?
         x = y
         fh = ho
         c = m.dec[i].cout
         skt := saved_t.pop() else return Fail(msg: "demucs GPU: skips")
         lt := lens_t.pop() else 0
         b.part = "wave"
-        yt, _, wt := b.dec(m.tdec[i], xt, skt, 1, tl, ct, false, lt)?
+        yt, _, wt := b.dec(m.tdec[i], xt, skt, 1, tl, ct, false, lt, saved_t)?
         xt = yt
         tl = wt
         ct = m.tdec[i].cout

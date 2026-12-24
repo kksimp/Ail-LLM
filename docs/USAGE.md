@@ -2947,7 +2947,9 @@ On Metal most products run over packed weights (`src/media/demucs_gpu_pack.ail`)
 SIMD group that makes 32 positions by 32 rows, its inputs and weights straight from the device, with no
 threadgroup memory. The weights are packed once at load. A product ends in what follows it where that needs
 no pass of its own: GELU, a gated unit, the scaled sum onto the residual. Keys and values are written in the
-fragments the attention reads, so it has no threadgroup memory either.
+fragments the attention reads, so it has no threadgroup memory either. A residual branch's widening
+product, 8 times as many numbers as it is made from and twice its layer's, is made twice and never stored: once for the mean and
+deviation of each line, once for the norm, gate and scaled sum onto the layer.
 
 The other products (few filters, or channels that are no multiple of 8) are `dmg_mm` (`src/media/demucs_gpu_simd.ail`): 8 x 8
 SIMD-group fragments over a tile of 64 keys by 64, 32 or 16 heads, the shape of MLX's
@@ -2962,9 +2964,10 @@ weights are the file's halves, activations f32; values that die inside a layer s
 by role. A segment that fails on the device runs on the CPU.
 
 - `AIL_DEMUCS_GPU` takes words, to compare. For the packed kernels: `loose` (none of them), `nocv` (not the
-  convolutions), `fl` (not the attention), `kv16` (keys and values in half precision), `hid16` (the
+  convolutions), `wide` (the residual branches' widest layer stored, as below), `fl` (not the attention), `kv16` (keys and values in half precision), `hid16` (the
   feed-forward step's inner numbers in half precision), `winN` (that step `N` tokens at a time), `trN` and `nbN` (the
-  attention's rows of 8 a SIMD group, 1 to 4, and its fragments of 8 positions a block, 2 or 4).
+  attention's rows of 8 a SIMD group, 1 to 4, and its fragments of 8 positions a block, 2 or 4), `panN` (the
+  products' strips of 32 rows a pass over all positions, 4 unless given, 0 all).
   For the others: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `pf` (a step's loads ahead of the
   step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`

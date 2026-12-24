@@ -9,18 +9,18 @@ trap 'rm -rf "$out"' EXIT
 flags=(-O2)
 [ "${1:-}" = asan ] && flags=(-O1 -g -fsanitize=address,undefined)
 # the kernels' text out of the AIL strings, the Metal-only lines and address spaces out
-text() { sed -n "/^$1 := \"\"\"/,/^\"\"\"/p" "$2" | sed -e '1d' -e '$d' -e 's/\\{/{/g' -e '/#include/d' -e '/using namespace metal;/d' \
+text() { sed -n "/^$1 := \"\"\"/,/^\"\"\"/p" "$2" | sed -e '1d' -e '$d' -e 's/\\{/{/g' -e 's/\\\\/\\/g' -e '/#include/d' -e '/using namespace metal;/d' \
     -e 's/_Pragma("clang loop unroll(full)")//' -e 's/<thread /</g'; }
 text DMP_MSL src/media/demucs_gpu_pack.ail > "$out/dmp.h"
 # the packing alone: the product after it belongs to packed_gpu_sim.sh
 text PK_MSL src/media/packed_gpu.ail | sed -n '/kernel void pk_pack/,/^    }/p' > "$out/pack.h"
 pids=()
-# keys and values, hidden numbers, TR, NB
-for v in "half float 2 4" "float float 2 4" "half half 1 2" "half half 3 4" "float half 4 2"; do
+# keys and values, hidden numbers, TR, NB, PAN
+for v in "half float 2 4 4" "float float 2 4 0" "half half 1 2 1" "half half 3 4 2" "float half 4 2 4"; do
     (
-        read -r kt ht tr nb <<< "$v"
+        read -r kt ht tr nb pan <<< "$v"
         exe="$out/sim${v// /_}"
-        g++ "${flags[@]}" -std=c++20 -Wno-attributes -fno-strict-aliasing -DDP_KT="$kt" -DDP_HT="$ht" -DDP_TR="$tr" -DDP_NB="$nb" \
+        g++ "${flags[@]}" -std=c++20 -Wno-attributes -fno-strict-aliasing -DDP_KT="$kt" -DDP_HT="$ht" -DDP_TR="$tr" -DDP_NB="$nb" -DDP_PAN="$pan" \
             -DKT_HALF="$([ "$kt" = half ] && echo 1 || echo 0)" -DHT_HALF="$([ "$ht" = half ] && echo 1 || echo 0)" \
             -I"$out" -Itools/media -o "$exe" tools/media/demucs_pack_sim.cpp
         r=$("$exe") || { echo "$v: FAIL $r"; exit 1; }
