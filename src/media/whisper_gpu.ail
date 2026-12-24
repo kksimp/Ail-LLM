@@ -4,7 +4,8 @@
 # - half precision (the default where `dev.msl_simd()`): std.gpu.dense's and `conv.open2`'s products read the file's
 #   half-precision weights where they lie, one buffer over the encoder's part of the file (on Metal its own pages, no
 #   copy). The GELU is in the product, and a block's two residuals are added by the products that end them.
-#   AIL_LLM_WHISPER_GPU_W=half also rounds a product's activations to half precision (`dense.Kind.half`; sums stay f32).
+#   AIL_LLM_WHISPER_GPU_W=split is for an NVIDIA card's tensor cores: an activation goes in as two halves (`dense.Kind.split`),
+#   22 of its 24 bits, and a layer of products takes 3.7 ms on an RTX 3070 in place of 10.1. AIL_LLM_WHISPER_GPU_W=half rounds the activations to half precision (`dense.Kind.half`; sums stay f32).
 # - single precision (elsewhere, or AIL_LLM_WHISPER_GPU_W=f32): std.gpu.conv's windowed product with `step` = the row, over
 #   weights widened at load, twice the encoder's size in the file. `WHG_MSL` holds its two extra steps, the widening and
 #   the exact GELU.
@@ -30,6 +31,8 @@ struct WhgLin
     rows int
     cols int
     has_b bool
+    ## In `WhgMul.pack_job`'s order.
+    packed bool = false
 
 ## A block; the norms as `[w - 1, b]`, the modulation `ln_mod` takes.
 struct WhgBlock
@@ -47,11 +50,21 @@ struct WhgHalf
     p dense.Product
     up dense.Product
     cv conv.Conv2
+    ## Metal's own (whisper_gpu_mul.ail), else empty.
+    mul List[WhgMul]
+
+## `a` times the rows of `xb` as `s` says, with the GELU after it where `gelu`.
+fn WhgHalf.job(self, gelu bool, a WhgLin, xb gpu.Buffer, out gpu.Buffer, s dense.Shape) gpu.Job
+    for m in self.mul
+        if j := m.job(gelu, a.packed, a.w, xb, a.b, out, s)
+            return j
+    (if gelu then self.up else self.p).job(a.w, xb, a.b, out, s)
 
 ## The encoder on the device with the buffers of one window.
 pub struct WhGpu
     dev gpu.Device
-    cv conv.Conv
+    ## The convolutions' kernel over f32 weights, where the half-precision products do not run; else empty.
+    cv List[conv.Conv]
     dk dit.DitKernels
     gelu_p gpu.Pipeline
     ## The half-precision form's products; empty: the single-precision form.
@@ -158,15 +171,38 @@ fn whg_file(dev gpu.Device, m WhWModel, names List[str]) List[WhgLin] ! Fail
         out.push(WhgLin(w: w, wat: (t.off - lo) / 2, b: whg_vec(dev, b)?, rows: t.rows, cols: t.cols, has_b: b.len() > 0))
     out
 
+## `ws` with the matrices `lo..hi` packed, each in a buffer of its own. On Metal the file's pages they came from can be dropped after.
+fn whg_packed(dev gpu.Device, l WhgMul, ws List[WhgLin], lo int, hi int) List[WhgLin] ! Fail
+    mut out := ws
+    mut jobs := List[gpu.Job]()
+    for i in lo..hi
+        a := ws[i]
+        if a.cols % 8 != 0
+            continue
+        w := dev.buffer(2 * l.pack_len(a.rows, a.cols)) else e
+            return whg_err(e)
+        jobs.push(l.pack_job(a.w, a.wat, w, a.rows, a.cols))
+        out[i] = WhgLin(w: w, wat: 0, b: a.b, rows: a.rows, cols: a.cols, has_b: a.has_b, packed: true)
+    dev.run_all(jobs) else e
+        return whg_err(e)
+    out
+
 ## The products over half-precision weights.
-fn whg_half(dev gpu.Device, half bool) WhgHalf ! Fail
-    p := dense.open(dev, dense.Kind(half: half)) else e
+fn whg_half(dev gpu.Device, half bool, split bool) WhgHalf ! Fail
+    pk := dense.Kind(half: half, split: split)
+    uk := dense.Kind(gelu: true, half: half, split: split)
+    ck := conv.Kind2(f16: true)
+    # All of them side by side: translated one by one they are a third of a discrete card's start.
+    dev.translate(dense.kernels(dev, pk).concat(dense.kernels(dev, uk)).concat(conv.kernels2(dev, ck)).concat(whg_coop_kernels(dev)))
+    p := dense.open(dev, pk) else e
         return whg_err(e)
-    up := dense.open(dev, dense.Kind(gelu: true, half: half)) else e
+    up := dense.open(dev, uk) else e
         return whg_err(e)
-    c := conv.open2(dev, conv.Kind2(f16: true)) else e
+    c := conv.open2(dev, ck) else e
         return whg_err(e)
-    WhgHalf(p: p, up: up, cv: c)
+    mul := whg_mul_open(dev) else e
+        return whg_err(e)
+    WhgHalf(p: p, up: up, cv: c, mul: mul)
 
 ## SIMD groups a threadgroup of `attn_flash_tok`, with blocks of 64 positions: the fastest on an RTX 3070 with CUDA and with
 ## Vulkan (kksimp/ail#2784).
@@ -182,7 +218,8 @@ fn whg_flash(dev gpu.Device, hd int, nt int) gpu.Pipeline ! Fail
 
 ## The kernels of an encoder of `nt` positions and heads of `hd` numbers.
 struct WhgKit
-    cv conv.Conv
+    ## The convolutions' kernel over f32 weights, where the half-precision products do not run; else empty.
+    cv List[conv.Conv]
     dk dit.DitKernels
     widen gpu.Pipeline
     gelu_p gpu.Pipeline
@@ -193,8 +230,6 @@ struct WhgKit
 
 fn whg_kit(dev gpu.Device, hd int, nt int) WhgKit ! Fail
     wform := env.get("AIL_LLM_WHISPER_GPU_W") else ""
-    cv := conv.open(dev) else e
-        return whg_err(e)
     dk := dit.open(dev) else e
         return whg_err(e)
     lib := dev.library(WHG_MSL) else e
@@ -205,7 +240,12 @@ fn whg_kit(dev gpu.Device, hd int, nt int) WhgKit ! Fail
         return whg_err(e)
     mut hp := List[WhgHalf]()
     if dev.msl_simd() and wform != "f32"
-        hp.push(whg_half(dev, wform == "half")?)
+        hp.push(whg_half(dev, wform == "half", wform == "split")?)
+    mut cv := List[conv.Conv]()
+    if hp.is_empty()
+        c := conv.open(dev) else e
+            return whg_err(e)
+        cv.push(c)
     mut flash := List[gpu.Pipeline]()
     want := env.get("AIL_LLM_WHISPER_GPU_ATT") else ""
     if want == "flash" or (want == "" and dev.msl_simd())
@@ -306,6 +346,10 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
     mut ws := List[WhgLin]()
     if half
         ws = whg_file(dev, m, names)?
+        if with_enc
+            for l in kit.hp[0].mul
+                if not l.pack.is_empty()
+                    ws = whg_packed(dev, l, ws, 2, n_enc)?
     else
         # A block's worth at a time, so few of the half-precision copies are up at once.
         mut i := 0
@@ -314,7 +358,7 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
             ws.extend(whg_lins(dev, kit.widen, m, names[i..j])?)
             i = j
     t_ws := time.since_ms(t0)
-    dec := if with_dec then [whd_open(dev, m, ws[n_enc..])?] else List[WhGpuDec]()
+    dec := if with_dec then [whd_open(dev, m, ws[n_enc..], half)?] else List[WhGpuDec]()
     g := whg_new(dev, kit, ws, norms, wh_sinusoid_rows(nt, ns).flatten(), nt, m.n_head, m.n_mels, dec)?
     if (env.get("AIL_LLM_WHISPER_PROF") else "") != ""
         att := if g.flash.is_empty() then "f32" elif g.coop.is_empty() then "flash" else "tensor cores"
@@ -326,11 +370,11 @@ pub fn wh_gpu_open(m WhWModel) WhGpu ! Fail
 fn WhGpu.lin(self, a WhgLin, xb gpu.Buffer, out gpu.Buffer, res bool) gpu.Job
     if not self.hp.is_empty()
         d := dense.Shape(rows: a.rows, cols: a.cols, ntok: self.nt, wat: a.wat, biased: a.has_b, add: res)
-        return self.hp[0].p.job(a.w, xb, a.b, out, d)
+        return self.hp[0].job(false, a, xb, out, d)
     z := self.zero
     s := conv.Shape(n: self.nt, heads: a.rows, k: a.cols, step: a.cols, xbase: 0, ch: a.cols, rj: a.cols, ostride: a.rows,
         om: 1, oa: 0, orows: self.nt, pw: a.rows, snake: false, res: res, bias: a.has_b)
-    self.cv.job(a.w, xb, a.b, z, z, out, out, s)
+    self.cv[0].job(a.w, xb, a.b, z, z, out, out, s)
 
 ## A kernel-3 convolution over `xb` (rows of `ch`, a zero row first, so padding 1): `cnt` outputs, their inputs `stride`
 ## rows apart, into `out` from row `oa` of `orows`.
@@ -338,7 +382,7 @@ fn WhGpu.conv3(self, a WhgLin, xb gpu.Buffer, ch int, stride int, cnt int, out g
     z := self.zero
     s := conv.Shape(n: cnt, heads: a.rows, k: 3 * ch, step: stride * ch, xbase: 0, ch: ch, rj: ch, ostride: a.rows,
         om: 1, oa: oa, orows: orows, pw: a.rows, snake: false, res: false, bias: a.has_b)
-    self.cv.job(a.w, xb, a.b, z, z, out, out, s)
+    self.cv[0].job(a.w, xb, a.b, z, z, out, out, s)
 
 ## GELU of `cnt` numbers of `xb` in place, then plus `add`'s when `plus`.
 fn WhGpu.gelu(self, xb gpu.Buffer, cnt int, add gpu.Buffer, plus bool) gpu.Job
@@ -404,7 +448,7 @@ fn WhGpu.lin_gelu(self, a WhgLin, xb gpu.Buffer, out gpu.Buffer) List[gpu.Job]
     if self.hp.is_empty()
         return [self.lin(a, xb, out, false), self.gelu(out, self.nt * a.rows, self.zero, false)]
     d := dense.Shape(rows: a.rows, cols: a.cols, ntok: self.nt, wat: a.wat, biased: a.has_b)
-    [self.hp[0].up.job(a.w, xb, a.b, out, d)]
+    [self.hp[0].job(true, a, xb, out, d)]
 
 ## The mel frames through both convolutions, each with its GELU, plus the positions, into `self.x`.
 fn WhGpu.front(self) List[gpu.Job] ! Fail
