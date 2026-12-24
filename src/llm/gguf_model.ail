@@ -20,10 +20,12 @@ pub fn weights_path(model str) str
         return model
     "{model}/model.safetensors"
 
-## The tokenizer of a model directory (`tokenizer.json`) or of a GGUF file
-## (its metadata).
+## The tokenizer of a model directory (`tokenizer.json`, or SentencePiece's
+## `tokenizer.model` where it has only that) or of a GGUF file (its metadata).
 pub fn model_tokenizer(model str) Tokenizer ! Fail
     if not is_gguf(model)
+        if not fs.exists("{model}/tokenizer.json") and fs.exists("{model}/tokenizer.model")
+            return load_spm_dir(model)
         return load_tokenizer("{model}/tokenizer.json")
     d := map_head(model) else return Fail(msg: "cannot map {model}")
     g := read_gguf(d)?
@@ -54,12 +56,16 @@ fn gguf_template(path str) str
 
 fn meta_int(g Gguf, key str) int ! Fail
     v := g.meta.get(key) else return Fail(msg: "the GGUF metadata has no {key}")
+    if v.ty == GGUF_STR or v.ty == GGUF_ARR or v.ty == 6 or v.ty == 12
+        return Fail(msg: "{key}: expected a whole number")
     v.i
 
 fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
     if v := g.vecs.get(name)
         return v
     t := need(g.tensors, name)?
+    if t.nbytes == 0
+        return Fail(msg: "{name}: holds no values")
     # A converter may keep small tensors (Qwen4-Exp's convolution taps) in
     # half precision: each number widened exactly, as ggml reads them.
     if t.dtype == "F16"
@@ -166,10 +172,7 @@ fn gguf_fmt(dtype str) int
         "PTQ1_0" => FMT_PTQ1_0
         "FQ4_G256" => FMT_FQ4
         "TQ2_H" => FMT_TQ2_H
-        "ATX3" => FMT_ATX3
-        "ATX4" => FMT_ATX4
-        "ATX5" => FMT_ATX5
-        _ => -1
+        _ => if VTQ_TYPES.contains(dtype) then vtq_fmt(dtype) else atx_fmt(dtype)
 
 ## `glin_t`, with the copies some formats keep for products where `copies`.
 fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
@@ -181,7 +184,9 @@ fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
     if fmt < 0
         return Fail(msg: "{wn}: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ1_S to IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
     mut per := GBLOCK
-    if fmt == FMT_TQ2_H or is_atx(fmt)
+    if is_atx(fmt)
+        per = atx_run(w.dtype)
+    elif fmt == FMT_TQ2_H or is_vtq(fmt)
         per = 128
     elif is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0 or as_tq2(fmt) or fmt == FMT_FQ4
         per = 256
@@ -190,11 +195,12 @@ fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
     elif fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16
         per = 1
     # A 3-D tensor (the experts of a mixture, moe.ail) is a matrix of all
-    # its experts' rows, one expert after the other.
+    # its experts' rows, one expert after the other. A vector is one row
+    # (the one-type table and the score of bge-reranker).
     nd := w.shape.len()
-    if nd < 2 or nd > 3 or w.shape[nd - 1] % per != 0
+    if nd < 1 or nd > 3 or w.shape[nd - 1] % per != 0
         return Fail(msg: "{wn}: expected a matrix with a multiple of {per} columns")
-    rows := if nd == 3 then w.shape[0] * w.shape[1] else w.shape[0]
+    rows := if nd == 3 then w.shape[0] * w.shape[1] elif nd == 2 then w.shape[0] else 1
     mut bias := List[float]()
     if g.tensors.contains("{name}.bias")
         bias = gvec(d, g, "{name}.bias")?
@@ -440,7 +446,7 @@ fn rope_norm(g Gguf, arch str) bool
     if g.hf_heads
         # An MLX directory's rows are in Hugging Face's order, which is
         # llama.cpp's for the latent attention of DeepSeek and Ling 3.
-        return arch == "deepseek2" or arch == "bailingmoe3"
+        return arch == "deepseek2" or arch == "bailingmoe3" or mlx_rope_pairs(arch)
     if arch == "glm4" or arch == "bailingmoe3"
         return not g.meta.contains("{arch}.rope.dimension_sections")
     ROPE_NORM_ARCHS.contains(arch)
@@ -1821,7 +1827,7 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
             # The sum keeps the reads from being dropped as unused.
             if gguf_touch(d0, table_spans(raw)) < 0
                 return Fail(msg: "{path}: cannot read the file")
-    mut g0 := fold_prepare(d0, atx_prepare(nv_prepare(d0, trellis_states(known_types(raw)?)?)?)?)?
+    mut g0 := fold_prepare(d0, atx_prepare(vtq_prepare(nv_prepare(d0, trellis_states(known_types(raw)?)?)?)?)?)?
     g0.d_map = not read
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
@@ -1920,8 +1926,6 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             return Fail(msg: "{path}: a decision model ({arch}) answers questions and writes no text: run `ail-llm decide {path} REQUEST.json` or `ail-llm serve {path} --http ADDR` (POST /v1/systemone)")
         g = meta_as(g, arch, base)
         arch = base
-    if RWKV_ARCHS.contains(arch)
-        return load_rwkv(path, d, g, arch)
     # SenseNova Loop's layers are Qwen 3.5's, some run more than once
     # (snloop.ail).
     snloop := arch == SNLOOP
@@ -1932,8 +1936,12 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     if snloop or quokka or mallard
         g = meta_as(g, arch, "qwen35")
         arch = "qwen35"
-    if not ARCHS.contains(arch)
+    if not ARCHS.contains(arch) and not RWKV_ARCHS.contains(arch)
         return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
+    fit_meta(d, g, arch) else err
+        return Fail(msg: "{path}: {err.msg}")
+    if RWKV_ARCHS.contains(arch)
+        return load_rwkv(path, d, g, arch)
     # Every token attends to every position (`attention.causal` false: the
     # diffusion models), which only `ail-llm diffuse` runs.
     noncausal := if c := g.meta.get("{arch}.attention.causal") then c.i == 0 else false
@@ -1963,7 +1971,10 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # HRM-Text's `block_count` is its cache slots; its blocks are two stacks.
     slots := n_layers
     if arch == "hrm_text"
-        n_layers = 2 * meta_int(g, "hrm_text.hrm.layers_per_stack")?
+        lps := meta_int(g, "hrm_text.hrm.layers_per_stack")?
+        if lps < 1 or lps > MAX_LAYERS
+            return Fail(msg: "hrm_text.hrm.layers_per_stack: {lps}")
+        n_layers = 2 * lps
     # Head counts and MLP widths may be per layer (vheads.ail).
     hl := meta_layers(d, g, "{arch}.attention.head_count", n_layers, [])?
     if hl.is_empty()
@@ -1996,6 +2007,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # layer that has some.
     h0 := hl.find(|x| x != 0) else 0
     hd0 := if k := g.meta.get("{arch}.attention.key_length") then k.i else (if h0 > 0 then dim / h0 else 0)
+    if kvl.any(|x| x < 0) or hl.any(|x| x < 0) or (h0 > 0 and hd0 < 1)
+        return Fail(msg: "{path}: {heads} heads for {dim} features")
     kd_swa := if v := g.meta.get("{arch}.attention.key_length_swa") then v.i else hd0
     # dots.llm3's cache rows are its widest layer's.
     hd := if mla_own then hd0.max(kd_swa) else hd0
@@ -2114,10 +2127,10 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         or (arch == "cohere2moe" and not g.meta.contains("{arch}.attention.layer_norm_rms_epsilon"))
     # Metis's `block_count` is its passes' layers; the file holds one pass's
     # (metis.ail), which every pass shares.
-    n_phys := if arch == "metis16" then n_layers / meta_int(
+    n_phys := if arch == "metis16" then (n_layers / meta_int(
         g,
         "metis16.metis.pass_count",
-    )?.max(1) else n_layers
+    )?.max(1)).max(1) else n_layers
     if n_layers % n_phys != 0
         return Fail(msg: "{path}: {n_layers} layers do not split into passes of {n_phys}")
     # The multi-token prediction blocks (mtp.ail) load as layers of the
@@ -2163,6 +2176,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
                 dt := need(g.tensors, "{p}.attn_qkv_gate.weight")?.dtype
                 both := glin(d, g, "{p}.attn_qkv_gate")?
                 nz := gd.nv * gd.hv
+                if both.rows < nz
+                    return Fail(msg: "{p}.attn_qkv_gate: {both.rows} rows, expected {nz} for the gate and more")
                 lq = glin_rows(both, dt, 0, both.rows - nz)
                 lk = glin_rows(both, dt, both.rows - nz, both.rows)
             elif gd.fused
@@ -2645,7 +2660,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         noncausal: noncausal,
         alibi: alibi,
         clamp_kqv: meta_float(g, "{arch}.attention.clamp_kqv", 0.0),
-        ctx: mint(g, "{arch}.context_length", 0),
+        ctx: mint(g, "{arch}.context_length", 0).max(0).min(MAX_CTX),
         norm_groups: if arch == "k2-horizon" then mint(
             g,
             "{arch}.attention.group_norm_groups",
@@ -2699,6 +2714,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     )
     pf, probe := moe_pf_env()
     model.moe_pf = pf
+    if model.layers.any(|l| has_moe(l)) and moe_ask_on(d.len(), g.d_map)
+        model.moe_ask = true
+        model.moe_long_pass = moe_ask_pass(dim, mem_room())
     model.pf_probe = probe
     if arch == "gemma3n"
         model.g3n = gload_g3n(d, g, n_layers, dim)?
@@ -2780,6 +2798,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # worker and the MLP as one region (`gmlp`) where the kernels are fused.
     # The same bits for every setting.
     shape_from_env(mut model)
+    fit_model(model) else err
+        return Fail(msg: "{path}: {err.msg}")
     model
 
 ## `widen_gguf` keeps the header, copies a tensor of another type as it is,
