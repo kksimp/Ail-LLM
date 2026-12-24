@@ -226,6 +226,8 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
 - **The 4B song planner.** 85.1 to 85.8 s for the plan of a 3 min Final song against 79.4 to 80.6 s in acestep.cpp
   (2026-12-20). Its prompts are faster since; the whole plan is not timed again yet.
+- **Word alignment without the GPU.** On the M2's CPU alone 180 s of speech takes 10.6 to 11.7 s, against 4.9 s in
+  PyTorch; on the GPU it takes 2.9 to 3.1 s.
 - **Breadth on the GPU.** Most of llama.cpp's architectures run from GGUF files on the CPU
   ([ARCHITECTURES.md](ARCHITECTURES.md)); the fast whole-token GPU path covers fewer. Windows: see [Windows](#windows).
 
