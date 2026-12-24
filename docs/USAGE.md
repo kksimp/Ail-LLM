@@ -3793,10 +3793,10 @@ picture 31.9 dB 8-bit PSNR. Speed on 4 x86-64 cores at 256x256: 111 s (text enco
 four steps 82 s, VAE 5 s), peak 3.1 GB; PyTorch with bfloat16 weights limited to AVX2 480 s
 (text encoder 56 s, four steps 420 s, VAE 3 s), and 23 s with the box's AMX units.
 
-`--gpu` (`src/media/flux_gk.ail` and the `flux_*gpu.ail` files) runs every stage on the GPU, on Metal with std.gpu's
-MLX-shaped 4-bit product (`gemm_x`) and flash attention, each stage's weights there only while it runs. The text encoder
+`--gpu` (`src/media/flux_gk.ail` and the `flux_*gpu.ail` files) runs every stage on the GPU, on Metal with 4-bit matrices
+unpacked once a product in the transformer, std.gpu's MLX-shaped product (`gemm_x`) in the other stages, and flash attention, each stage's weights there only while it runs. The text encoder
 uses a layer once, so two sets of buffers take turns: one is filled from the file while the other computes. The
-transformer's first step loads each block while the ones before it compute. The transformer runs its MLPs 512 tokens at a time and the VAE its convolutions (Winograd F(4x4, 3x3), as `esrgan --gpu`) in
+transformer's first step loads each block while the ones before it compute. With a `GemmX` shape the transformer runs its MLPs 512 tokens at a time (packed: all at once); the VAE runs its convolutions (Winograd F(4x4, 3x3), as `esrgan --gpu`) in
 strips, so at 1024x1024 the buffers beside the weights stay near half a gigabyte for the transformer and 1.2 GB for
 the VAE. On an NVIDIA card's tensor cores the transformer unpacks each 4-bit matrix once a product and takes all tokens at
 once, with about 0.1 GB more of buffers. Where no GPU can be opened, or a stage fails on it, a line on standard error says so and the CPU makes the
@@ -3805,7 +3805,7 @@ matrices on 16 bytes Metal reads the file's own pages; where not, they are copie
 
 | variable | what it does |
 |---|---|
-| `AIL_FLUX_GEMM` | the 4-bit product: a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`), `u4f` for the older one, or on Metal `packed` with the kilobytes of a panel's tokens (`packed 2048`, or `packed 2048 h` with half fragments): `src/media/flux_packed.ail`, which unpacks a matrix once a product, about 0.05 GB more of buffers; on tensor cores `32` for tiles of 32 tokens, not 64 |
+| `AIL_FLUX_GEMM` | the transformer's 4-bit product: on Metal `packed` with the kilobytes of a panel's tokens, `h` for half fragments (`packed 4096 h`, the default there): `src/media/flux_packed.ail`, which unpacks a matrix once a product; or a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`, which the text encoder and the VAE take); `u4f` for the older one; on tensor cores `32` for tiles of 32 tokens, not 64 |
 | `AIL_FLUX_ATT=half` | on tensor cores, the attention's queries and weights rounded to half precision: faster, less exact |
 | `AIL_WINO_MUL` | the convolutions' product here and in `esrgan --gpu`: `plain`, or a SIMD-group tile (on Metal `64 64 16` here and `64 32 16` in the upscaler by default; `src/media/wino_simd.ail`); an NVIDIA card takes tensor cores unless it is `plain` |
 | `AIL_FLUX_GPU_PLAIN=1` | plain kernels for the products and the attention, as on a device without 32-lane SIMD groups; slow, for checking (`whole`: with the transformer's work in the order of the tensor cores) |
@@ -3909,7 +3909,7 @@ src/llm/st.ail         safetensors header
 src/media/esrgan.ail   `ail-llm esrgan`: Real-ESRGAN x4 from ncnn's model files, in tiles
 src/media/esrgan_gpu.ail  the same network on the GPU (`--gpu`)
 src/media/wino_simd.ail  its product on Metal's SIMD-group matrices, also the image decoder's (`AIL_WINO_MUL`)
-src/media/flux_packed.ail  the transformer's products on Metal over unpacked matrices (`AIL_FLUX_GEMM=packed`)
+src/media/flux_packed.ail  the transformer's products on Metal over unpacked matrices
 src/media/flux_coop.ail  the same product and `flux --gpu`'s attention on NVIDIA's tensor cores
 src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
