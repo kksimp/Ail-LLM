@@ -11,6 +11,16 @@ use std.proc
 # the other 4 (`QLin.low`): the pair of inputs is then `x`, `2x` or `4x`, not
 # `16x`. The 8-bit mode rounds both at one scale, and beside `16x` the input
 # `x` lost 4 bits: logits off by 1 to 3 (rms) where 4-bit weights give 0.14.
+# The 8-bit mode gives back what its rounding takes from a group's inputs at
+# the middle of a 4-bit weight's range, 7.5 (`Q_MID`), so weights whose halves
+# lie far from it keep an error that others lose. Two things move them there
+# and leave every weight what it was: a 1-, 2- or 3-bit code goes in as 8, 4 or
+# 2 times itself, with its scale divided by as much (`mlx_up`), and a cut code
+# gives some of its high half to its low one (`cut_level`: 2 + 4 * 5 is
+# 6 + 4 * 4). On a 1.5B model the divergence of `--act 8` from the unquantized
+# model fell from 5.36 to 5.02 (2 bits; the exact mode's is about 5.0), from
+# 0.457 to 0.446 (3), 0.0285 to 0.0223 (5) and 0.0113 to 0.0070 (6):
+# docs/QUALITY.md.
 # MLX packs the codes of a row one after the other, the first in the lowest
 # bits, with no gap at a byte or word.
 
@@ -66,6 +76,10 @@ struct Spread
     lo3 int
     hi3 int
     s3 int
+    ## The places a 1- to 3-bit code moves up in its 4 bits (`mlx_up`).
+    up int = 0
+    ## `QLin.low` below 4: the bits of a cut code's low half; else 0.
+    cut int = 0
 
 ## The masks of one halving: lanes of `lane` bits that hold `n` codes of
 ## `from` bits each, for codes that end in `to` bits.
@@ -107,7 +121,22 @@ fn spread_of(from int, to int, low int) Spread
         lo3: e.0,
         hi3: e.1,
         s3: e.2,
+        cut: if to == 8 and low < 4 then low else 0,
     )
+
+## The eight cut codes of `x`, each a low half of `low` bits (1 or 2) and a
+## high half from bit 4 on, with both halves nearer the middle of 4 bits: where
+## the high half has them, 1 (`low` 2) or 2 (`low` 1) of it move to the low
+## half as 4. The code's value, `low half + high half * 2^low`, stays.
+fn cut_level(x int, low int) int
+    ones := 0x0101010101010101
+    if low == 2
+        # High halves of 1 or more.
+        some_ := ((x >> 4) | (x >> 5) | (x >> 6) | ((x >> 7) & ones)) & ones
+        return x.wrapping_sub(some_ * 12)
+    # High halves of 2 or more.
+    some_ := ((x >> 5) | (x >> 6) | ((x >> 7) & ones)) & ones
+    x.wrapping_sub(some_ * 28)
 
 ## Words `a` to `b - 1` of the codes at `off` in `d`, spread.
 fn spread_words(d bytes, off int, p Spread, a int, b int) bytes
@@ -120,6 +149,10 @@ fn spread_words(d bytes, off int, p Spread, a int, b int) bytes
         x = (x & p.lo1) | ((x & p.hi1) << p.s1)
         x = (x & p.lo2) | ((x & p.hi2) << p.s2)
         x = (x & p.lo3) | ((x & p.hi3) << p.s3)
+        if p.up > 0
+            x = x << p.up
+        elif p.cut > 0
+            x = cut_level(x, p.cut)
         out.push_i64_le(x)
     bytes.from_list(out)
 
@@ -141,6 +174,8 @@ struct MlxWide
     names List[str]
     src List[TensorInfo]
     from List[int]
+    ## For a 1- to 3-bit matrix and for its scales, `mlx_up`; else 0.
+    up List[int]
     head bytes
     total int
     ## Whether 5- and 6-bit codes are cut into halves (`mlx_low`).
@@ -158,8 +193,36 @@ struct MlxWide
 fn mlx_low(bits int, cut bool) int
     if cut and (bits == 5 or bits == 6) then bits - 4 else 4
 
+## The places the codes of a matrix of `bits` bits move up in 4 bits, its
+## scales `t` divided by that power of two: up to the top of the 4; 0 for
+## others, and where a scale would lose bits (a half below its normal range).
+fn mlx_up(d bytes, t TensorInfo, bits int) int
+    up := match bits
+        1 => 3
+        2 => 2
+        3 => 1
+        _ => 0
+    if up == 0 or (t.dtype != "BF16" and t.dtype != "F16")
+        return 0
+    eb := if t.dtype == "BF16" then 7 else 10
+    for i in 0..t.nbytes / 2
+        x := d.u16_le(t.off + 2 * i) & 0x7fff
+        if x != 0 and (x >> eb) <= up
+            return 0
+    up
+
+## The scales `t` of `d` divided by 2^`up` (`mlx_up`).
+fn mlx_scales_down(d bytes, t TensorInfo, up int) bytes
+    one := up << (if t.dtype == "BF16" then 7 else 10)
+    mut out := List[u8]()
+    out.reserve(t.nbytes)
+    for i in 0..t.nbytes / 2
+        x := d.u16_le(t.off + 2 * i)
+        out.push_u16_le(if (x & 0x7fff) == 0 then x else x - one)
+    bytes.from_list(out)
+
 ## How the matrices of `h` widen; `none` when none has to.
-fn mlx_wide_plan(h Map[str, TensorInfo], gs MlxGroups, cut bool) MlxWide? ! Fail
+fn mlx_wide_plan(d bytes, h Map[str, TensorInfo], gs MlxGroups, cut bool) MlxWide? ! Fail
     mut names := h.keys()
     mut loud := Set[str]()
     for n in mlx_loud_names(h, gs)
@@ -172,6 +235,7 @@ fn mlx_wide_plan(h Map[str, TensorInfo], gs MlxGroups, cut bool) MlxWide? ! Fail
     mut src := List[TensorInfo]()
     mut out := List[TensorInfo]()
     mut from := List[int]()
+    mut up := List[int]()
     mut some_ := not loud.is_empty()
     mut total := 0
     for k in names
@@ -182,12 +246,14 @@ fn mlx_wide_plan(h Map[str, TensorInfo], gs MlxGroups, cut bool) MlxWide? ! Fail
             src.push(t)
             out.push(o)
             from.push(-1)
+            up.push(0)
             total += o.nbytes
             continue
         if gs.fold > 0 and t.dtype == "F32" and mlx_fold_left(h, k) != none
             src.push(t)
             out.push(t)
             from.push(-2)
+            up.push(0)
             total += t.nbytes
             continue
         bits := if base == "" then 0 else mlx_bits(h, base, gs)
@@ -203,16 +269,21 @@ fn mlx_wide_plan(h Map[str, TensorInfo], gs MlxGroups, cut bool) MlxWide? ! Fail
         src.push(t)
         out.push(o)
         from.push(if to > 0 then bits else 0)
+        own := if to > 0 then base else k.strip_suffix(".scales") else ""
+        sc := h.get("{own}.scales") else t
+        up.push(if own == "" or loud.contains(own) then 0 else mlx_up(d, sc, mlx_bits(h, own, gs)))
         total += o.nbytes
     if not some_
         return none
     head := mlx_join_head([MlxPart(names: names, infos: out)])?
-    MlxWide(names: names, src: src, from: from, head: head, total: head.len() + total, cut: cut, loud: loud, h: h, gs: gs)
+    MlxWide(names: names, src: src, from: from, up: up, head: head, total: head.len() + total, cut: cut, loud: loud, h: h, gs: gs)
 
 ## The next piece of the widened file from word `a` of tensor `i` on: its
 ## bytes, and where the piece after it starts.
 fn mlx_wide_next(d bytes, w MlxWide, i int, a int)(List[bytes], int, int)
     t := w.src[i]
+    if w.from[i] == 0 and w.up[i] > 0
+        return ([mlx_scales_down(d, t, w.up[i])], i + 1, 0)
     if w.from[i] == 0
         e := (a + PUSH_CHUNK).min(t.nbytes)
         piece := d[t.off + a..t.off + e]
@@ -223,7 +294,8 @@ fn mlx_wide_next(d bytes, w MlxWide, i int, a int)(List[bytes], int, int)
             if w.from[i] == -2
                 return (mlx_fold_rows(d, t, s, gs.fold), i + 1, 0)
         return (mlx_loud_rows(d, w.h, w.names[i].strip_suffix(".weight") else "", gs), i + 1, 0)
-    p := spread_of(w.from[i], mlx_wide_bits(w.from[i]), mlx_low(w.from[i], w.cut))
+    mut p := spread_of(w.from[i], mlx_wide_bits(w.from[i]), mlx_low(w.from[i], w.cut))
+    p.up = w.up[i]
     words := t.nbytes / p.step
     b := (a + SPREAD_WORDS * SPREAD_TASKS).min(words)
     n := (b - a + SPREAD_WORDS - 1) / SPREAD_WORDS
@@ -324,7 +396,7 @@ fn mlx_weights(dir str, gs MlxGroups) MlxWeights ! Fail
     if not h.keys().any(|k| mlx_wide_bits(mlx_bits(h, k.strip_suffix(".weight") else "", gs)) > 0)
         if v := mlx_loud_beside(path, d, h, gs)
             return v
-    w := mlx_wide_plan(h, gs, cut)? else return MlxWeights(
+    w := mlx_wide_plan(d, h, gs, cut)? else return MlxWeights(
         d: d,
         h: h,
         mapped: true,
@@ -336,7 +408,7 @@ fn mlx_weights(dir str, gs MlxGroups) MlxWeights ! Fail
         if w.from[i] > 0 and mlx_low(w.from[i], cut) != 4
             low[(w.names[i].strip_suffix(".weight") else "")] = mlx_low(w.from[i], cut)
     m := fs.metadata(path) else return Fail(msg: "cannot read {path}")
-    name := "mlx.{if w.cut then "h" else "w"}{w.total}-{m.size}-{m.modified_ms}.wide"
+    name := "mlx2.{if w.cut then "h" else "w"}{w.total}-{m.size}-{m.modified_ms}.wide"
     if v := mlx_wide_put(name, w.total, |part str| mlx_wide_write(part, d, w))
         return MlxWeights(d: v, h: read_header(v)?, mapped: true, own: false, low: low)
     v := mlx_wide_mem(d, w)
@@ -367,6 +439,8 @@ fn mlx_weights(dir str, gs MlxGroups) MlxWeights ! Fail
         h["n.weight"] = TensorInfo(dtype: "BF16", shape: [2], off: 0, nbytes: 4)
         h["a.weight"] = TensorInfo(dtype: "U32", shape: [2, 3, 2 * bits], off: 28, nbytes: nw)
         mut all := [i.to_u8() for i in 0..28]
+        for i in 0..12
+            all.set_u16_le(4 + 2 * i, 0x3c00 + 5 * i)
         all.push_bytes(bytes.from_list(packed))
         d := bytes.from_list(all)
         mut by := Map[str, int]()
@@ -374,35 +448,63 @@ fn mlx_weights(dir str, gs MlxGroups) MlxWeights ! Fail
         gs := MlxGroups(group: 64, by: by, low: Map[str, int]())
         assert_eq(mlx_bits(h, "a", gs), bits)
         for cut in [false, true]
-            mut w := mlx_wide_plan(h, gs, cut)? else unreachable("a plan")
+            mut w := mlx_wide_plan(d, h, gs, cut)? else unreachable("a plan")
             w.map = false
             v := mlx_wide_mem(d, w)
             assert_eq(v.len(), w.total)
             o := read_header(v)?
             assert_eq(o["a.weight"].shape, [2, 3, 2 * to])
             assert_eq(mlx_bits(o, "a", gs), to)
-            assert_eq(v[o["a.scales"].off], 4.to_u8())
+            # The scales go down by what the codes go up.
+            up := if bits < 4 then 4 - bits else 0
+            for i in 0..12
+                assert_eq(v.u16_le(o["a.scales"].off + 2 * i), 0x3c00 + 5 * i - (up << 7))
             assert_eq(v[o["n.weight"].off + 3], 3.to_u8())
             at := o["a.weight"].off
             low := mlx_low(bits, cut)
             for i in 0..n
                 x := v[at + i * to / 8].to_int()
                 if to == 4
-                    assert_eq((x >> (4 * (i % 2))) & 15, code(i))
+                    assert_eq((x >> (4 * (i % 2))) & 15, code(i) << up)
                 else
-                    assert((x & 15) < (1 << low) or low == 4)
-                    assert_eq((x & 15) + ((x >> 4) << low), code(i))
+                    if low < 4
+                        assert_eq((x & 15) + ((x >> 4) << low), code(i))
+                        # Both halves near the middle where the code has as much.
+                        assert((x & 15) >= 4 or code(i) < 4)
+                    else
+                        assert_eq(x, code(i))
     # Nothing to widen: the file stays as it is.
     mut h := Map[str, TensorInfo]()
     h["a.scales"] = TensorInfo(dtype: "BF16", shape: [3, 1], off: 0, nbytes: 6)
     h["a.weight"] = TensorInfo(dtype: "U32", shape: [3, 8], off: 6, nbytes: 96)
     assert(
         mlx_wide_plan(
+            b"",
             h,
             MlxGroups(group: 64, by: Map[str, int](), low: Map[str, int]()),
             true,
         )? == none,
     )
+
+## A scale that a division would push below the normal range stays, and so do
+## its matrix's codes.
+@test fn small_scales_stay_as_they_are()
+    mut raw := List[u8]()
+    for x in [0x3c00, 0x0c00, 0x0000, 0x0800]
+        raw.push_u16_le(x)
+    d := bytes.from_list(raw)
+    t := TensorInfo(dtype: "F16", shape: [1, 3], off: 0, nbytes: 6)
+    assert_eq(mlx_up(d, t, 2), 2)
+    assert_eq(mlx_up(d, t, 3), 1)
+    assert_eq(mlx_up(d, t, 1), 0)
+    assert_eq(mlx_up(d, t, 6), 0)
+    s := mlx_scales_down(d, t, 2)
+    f := f16_table()
+    for i in 0..3
+        assert_eq(f[s.u16_le(2 * i)] * 4.0, f[d.u16_le(2 * i)])
+    small := TensorInfo(dtype: "F16", shape: [1, 4], off: 0, nbytes: 8)
+    assert_eq(mlx_up(d, small, 2), 0)
+    assert_eq(mlx_up(d, small, 3), 1)
 
 ## A 6-bit matrix cut into halves of 2 and 4 bits: the products of the plain
 ## 8-bit bytes' weights.

@@ -1120,6 +1120,7 @@ few large outlier channels; smaller groups help, and keeping the keys in half pr
 leaves only the values' rounding, which moves the logits about as much as the f16 cache
 itself does. Hence `kf16` was the default until AIL's `q8_0` kernels made the half-memory
 form fast (2026-12-12, tables above); it stays the default for heads that `q8_0` does not fit.
+Its cost over a longer text, beside llama.cpp's own 8-bit cache: [QUALITY.md](QUALITY.md).
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
@@ -1140,6 +1141,7 @@ holds five tokens, and larger blocks are as fast or faster on the float block ke
 What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
 the mode gives it back at the middle weight, 7.5; only each input's rounding error times
 its weight's distance from the middle is left. That cut the drift about 15 times.
+What it costs on each format, beside llama.cpp: [QUALITY.md](QUALITY.md).
 
 It is faster and it is not the reference any more: the logits move by about 0.4, so greedy
 output can leave the default's where two tokens are close. Inside the mode everything
@@ -1316,6 +1318,34 @@ are identical, the first differing position, the largest logit difference after 
 prompt and whether top-1 agrees, then both modes' median prompt and decode speeds.
 Finally, inside the mode, it checks that lookup and a half-wrong `--draft` give the
 tokens of `--no-lookup`.
+
+## Scoring a text (`perplexity`)
+
+```sh
+ail-llm perplexity MODEL_DIR|FILE.gguf TEXT_FILE [-c N] [--chunks N] [--act 8|16|exact] [--q6 fast]
+    [--kv f16|f64|i8] [--stepwise] [--kl-divergence-base FILE [--kl-divergence]]
+```
+
+How well a model predicts a text, counted as llama.cpp's `llama-perplexity` counts it: the text is cut into chunks of
+`-c` tokens (512), each read from an empty cache with its first token replaced by BOS where the model has one, and every
+token of a chunk's second half is scored. `--chunks N` stops after N chunks. One line a chunk gives the running
+perplexity. Lower is better, and numbers compare only between runs over the same text, `-c` and tokenizer.
+
+`--kl-divergence-base FILE` also writes the log-probabilities of every scored position to FILE, and with
+`--kl-divergence` the run is compared with such a file instead: the text comes from the file, and the report gives the mean
+divergence from it, its largest values, and how often both runs' likeliest token is the same. FILE is in llama.cpp's
+format, so either program reads the other's. It holds two bytes a vocabulary entry a scored position: about 77 MB a
+chunk of 512 with 150,000 tokens of vocabulary.
+
+To see what a file and a mode cost, write FILE once from the full-precision model, then compare each:
+
+```sh
+ail-llm perplexity f16.gguf wiki.txt --chunks 8 --kl-divergence-base f16.kl
+ail-llm perplexity q4.gguf --kl-divergence-base f16.kl --kl-divergence --act 8
+```
+
+`--stepwise` reads the text a token at a time, as decoding does; `--q6 fast` always does, since only one-token steps use
+that mode. The numbers of every mode, beside llama.cpp's: [QUALITY.md](QUALITY.md).
 
 ## Task shape knobs (timing only, same bits)
 
@@ -3316,14 +3346,13 @@ gives the vocoder pieces of 384 frames (`SV_GPU_PIECE`, 100 MB of layers) in pla
 worked out twice, and the seams are fewer (in PyTorch, 96-frame pieces are 51 dB from the clip vocoded whole, 288 are 58
 and 432 are 64).
 
-| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_mm` | `std.gpu.conv` before |
-|---|---|---|
-| the clip whole | 2.25 s | 4.14 s |
-| in 96-frame pieces | 2.91 s | 5.34 s |
-| inside `convert --gpu`, 30 steps | 2.55 s | 5.35 s |
-| peak of that conversion | 1,398 MB | 1,388 MB |
+| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_pk` | `av_mm` | `std.gpu.conv` |
+|---|---|---|---|
+| the clip whole | 1.27 s | 2.24 s | 4.14 s |
+| in 96-frame pieces | 1.59 s | 2.89 s | 5.34 s |
+| peak of the process | 889 MB | 821 MB | about 800 MB |
 
-(Medians of 3; 94.7 dB from PyTorch. Inside a conversion the pieces are of 384 frames now, 96 before.)
+(Medians of 3; 94.6 dB from PyTorch. Inside `convert --gpu` it took 2.55 s with `av_mm`; `av_pk` has not been timed there.)
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
@@ -3589,13 +3618,14 @@ of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile
 step's loads are issued early, 15-32% slower there) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
 against double precision on any host.
 
-| Apple M2, 10 GPU cores | `std.gpu.conv` | `av_mm` | CPU |
+| Apple M2, 10 GPU cores | `av_pk` | `av_mm` | `std.gpu.conv` |
 |---|---|---|---|
-| decode 30 s | 5.23 s, 1,371 MB | 3.52 s, 1,210 MB | |
-| decode 180 s | 31.6 s, 1,451 MB | 21.4 s, 1,280 MB | |
-| encode 30 s | 5.38 s, 1,119 MB | 3.66 s, 975 MB | 28.3 s, 1,146 MB |
+| decode 30 s | 1.72 s, 655 MB | 3.66 s, 1,212 MB | 5.23 s, 1,371 MB |
+| decode 180 s | 10.5 s, 778 MB | 22.1 s, 1,285 MB | 31.6 s, 1,451 MB |
 
-(The middle run of 3; decode 180 s 2, the CPU 1. Weights loaded before; peak is the whole process.) `av_mm`'s audio is 112 dB from
+The encoder took 3.66 s and 975 MB for 30 s with `av_mm`, 5.38 s and 1,119 MB with `std.gpu.conv` and 28.3 s on the CPU.
+(The middle run of 3, 180 s the mean of 2; the last column on another day. Weights loaded before; peak is the whole process.)
+`av_pk`'s audio is 118 dB from `av_mm`'s, and that 112 dB from
 `std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
@@ -3878,6 +3908,7 @@ docs/GATE.md           the checker gate: use, what it does, measured against a r
 tools/gate/            the gate's 20 tasks, run.sh and summary.py
 tools/guide/           checker-guided decoding measured: 10 AIL-writing prompts, plain against guided (run.sh, measure.py)
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
+docs/QUALITY.md        what each format and mode costs in quality, beside llama.cpp, and how to repeat it
 docs/USAGE.md          this file
 docs/BENCHMARKS.md     the measured tables: machine, models, commands
 docs/REFERENCE.md      every timed run: machine, commit, AIL commit, prompt, current against reference

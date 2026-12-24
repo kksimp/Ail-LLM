@@ -116,6 +116,7 @@ On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 m
 | doc | what is in it |
 |---|---|
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
+| [docs/QUALITY.md](docs/QUALITY.md) | what each file type and CPU mode loses against the full-precision model, beside llama.cpp |
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
 | [docs/CHAT.md](docs/CHAT.md) | the chat window: models, Simple and Advanced modes, code checks |
 | [docs/ARCHITECTURES.md](docs/ARCHITECTURES.md) | which of llama.cpp's architectures run, and which models were checked |
