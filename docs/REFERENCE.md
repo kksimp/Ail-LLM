@@ -299,6 +299,21 @@ GPU, longer prompts, 2026-12-10 (AIL ca3ce57e3, ail-llm da93911, `--gpu-token st
 at 800 tokens, 666.9 and 691.1 against 660.3 and 664.2 at 4,000, where mlx-lm's decode was 68.6 and 68.5 over 21 tokens;
 657.6 and 657.5 at 6,000 (mlx-lm not run).
 
+GPU, 2026-12-24, 1.5B, quiet Mac, `--gpu-token stdh --no-lookup --temp 0`, batch 512, cache 4,096, 128 tokens, a fresh process
+a run, medians of three rounds in turn with the other engine:
+
+| file, prompt | prompt tok/s | first token, ms | decode tok/s | footprint | other engine: the same four |
+|---|---|---|---|---|---|
+| MLX 4-bit, 75 | 517.2 | 149 | 90.08 | 1,342 MB | mlx-lm 0.32.2 (mlx 0.33.0), warm: 453.8, 167, 85.82, 1,308 MB |
+| MLX 4-bit, 425 | 710.7 | 608 | 87.67 | 1,337 MB | 666.1, 639, 83.22, 1,700 MB |
+| MLX 4-bit, 800 | 770.7 | 1,042 | 84.99 | 1,346 MB | 712.6, 1,123, 80.59, 1,731 MB |
+| Q4_K_M, 75 | 367.6 | 213 | 77.02 | 1,360 MB | llama.cpp 12359 (Metal, flash attention): 643.7, 117 derived, 74.71, 105 MB |
+| Q4_K_M, 425 | 538.0 | 795 | 72.77 | 1,361 MB | 845.6, 503 derived, 73.87, 135 MB |
+| Q4_K_M, 800 | 559.0 | 1,445 | 71.43 | 1,365 MB | 879.9, 909 derived, 72.45, 155 MB |
+
+llama-bench reports no first-token time, so those are the prompt's tokens over its speed. Resident memory on the Q4_K_M file is
+level: 1,258 to 1,261 MB against 1,210 to 1,261.
+
 ## Mac (M2, 8 GB), Q4_K_M file
 
 The public 1.5B coder model as a Q4_K_M GGUF file (no GGUF of the trained model exists).

@@ -22,8 +22,8 @@ GPU, generating text (decode):
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | **96.0 to 96.8** | mlx-lm 83.0 |
-| 1.5B | Q4_K_M GGUF | **77.5 to 79.1** | llama.cpp 74.6 |
+| 1.5B | MLX 4-bit | **85.0 to 90.1** | mlx-lm 80.6 to 85.8 |
+| 1.5B | Q4_K_M GGUF | 71.4 to 77.0 | llama.cpp 72.5 to 74.7 |
 | 7B | MLX 4-bit | **21.7 to 22.4** | mlx-lm 18.5 to 21.5 |
 | 7B | Q4_K_M GGUF | 19.9 to 20.1 | llama.cpp 19.8 to 19.9 |
 
@@ -31,13 +31,13 @@ GPU, reading the prompt:
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | **737 to 738** | mlx-lm 679 to 695 |
-| 1.5B | Q4_K_M GGUF | 316 to 460 | **llama.cpp 701** |
+| 1.5B | MLX 4-bit | **517 to 771** | mlx-lm 454 to 713 |
+| 1.5B | Q4_K_M GGUF | 368 to 559 | **llama.cpp 644 to 880** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
 | 7B | Q4_K_M GGUF | 82 to 85 | llama.cpp 52 to 117 |
 
-ail-llm generates faster on three of the four files and level with llama.cpp on the 7B
-GGUF file. It reads prompts faster than mlx-lm on the 1.5B MLX file; the other engines are ahead on the 1.5B GGUF file
+The 1.5B ranges go over prompts of 75, 425 and 800 tokens. ail-llm generates faster than mlx-lm on both MLX files and level
+with llama.cpp on both GGUF files. It reads prompts faster than mlx-lm on the 1.5B MLX file; the other engines are ahead on the 1.5B GGUF file
 and the 7B MLX file, and on the 7B GGUF file the two ranges overlap.
 
 ## 1.5B model
@@ -48,24 +48,35 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 
 | GPU | ail-llm | mlx-lm |
 |---|---|---|
-| decode | **96.0 to 96.8** | 83.0 |
-| prompt, about 800 tokens | **737 to 738** | 679 to 695 |
+| prompt, 75 tokens | **517** | 454 |
+| prompt, 425 tokens | **711** | 666 |
+| prompt, 800 tokens | **771** | 713 |
 | prompt, about 4,000 tokens | **691 to 693** | 660 to 664 |
+| decode after 75 tokens | **90.1** | 85.8 |
+| decode after 425 tokens | **87.7** | 83.2 |
+| decode after 800 tokens | **85.0** | 80.6 |
 | decode after about 4,000 tokens | 68.3 | 68.5 to 68.6 |
-| peak resident memory | 1.9 GB | **1.2 GB** |
+| first token, prompt of 800 tokens | **1,042 ms** | 1,123 ms |
+| peak memory footprint, prompt of 75 tokens | 1,342 MB | 1,308 MB |
+| peak memory footprint, prompt of 800 tokens | **1,346 MB** | 1,731 MB |
+| peak resident memory | 1.54 to 1.55 GB | **1.21 GB** |
 
-The rows with longer prompts are from 2026-12-10 (two runs each, mlx-lm 0.32.2), the others from early December.
-ail-llm loads this file in 1.5 s, and its peak footprint (the memory the process owns) is
-1,154 to 1,163 MB.
+Measured 2026-12-24, medians of three rounds in turn, 128 tokens, mlx-lm 0.32.2 with mlx 0.33.0; mlx-lm's rows are its
+second, warm pass. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
 
 ### 1.5B against llama.cpp (Q4_K_M GGUF file)
 
 | GPU | ail-llm | llama.cpp |
 |---|---|---|
-| decode | **77.5 to 79.1** | 74.6 |
-| prompt, 74 tokens | 316 to 335 | **701** (161 tokens) |
-| prompt, 696 tokens | 442 to 460 | not measured |
-| peak resident memory | **1.04 GB** | 2.1 GB |
+| prompt, 75 tokens | 368 | **644** |
+| prompt, 425 tokens | 538 | **846** |
+| prompt, 800 tokens | 559 | **880** |
+| decode after 75 tokens | **77.0** | 74.7 |
+| decode after 425 tokens | 72.8 | 73.9 |
+| decode after 800 tokens | 71.4 | 72.5 |
+| peak resident memory | 1.26 GB | 1.21 to 1.26 GB |
+
+Measured 2026-12-24, medians of three rounds in turn, 128 tokens; llama.cpp build 12359 with flash attention.
 
 | CPU only | ail-llm, `--act 8` | llama.cpp |
 |---|---|---|
@@ -211,8 +222,8 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
 
 ## Where it is behind
 
-- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 316 to 460 tok/s on the Q4_K_M file, where llama.cpp
-  reads 701: these formats don't use the faster product of the MLX files yet. Short prompts
+- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 368 to 559 tok/s on the Q4_K_M file, where llama.cpp
+  reads 644 to 880: these formats don't use the faster product of the MLX files yet. Short prompts
   are slowest, since a short checked pass still costs about 33 ms
   ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
@@ -220,7 +231,7 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **The exact CPU mode on GGUF files.** At 55 to 58% of llama.cpp's decode speed in early December, and slower at
   prompts; not timed again since. `--act 8` is level at decode and more than twice as fast at prompts.
-- **Memory on the MLX file on the GPU.** More resident memory than mlx-lm: an MLX matrix
+- **Memory on the MLX file on the GPU.** More resident memory than mlx-lm (1.5 against 1.2 GB), though it owns less on long prompts: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
 - **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 3.8 to 4.1 s on an RTX 3070, where
   openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
@@ -310,7 +321,7 @@ is still 1.3 to 1.5 times as fast: its encoder takes 1.0 s where ail-llm's takes
 **Machine.** Apple M2, 8 GB unified memory, macOS. Nothing else running: readings from a
 busy machine are never reported. Models on the internal disk.
 
-**Runs.** Greedy decoding, a 74-token chat prompt
+**Runs.** The 1.5B GPU tables say how they were measured. The rest: greedy decoding, a 74-token chat prompt
 ([tools/bench/chat-prompt.txt](../tools/bench/chat-prompt.txt)), 96 new tokens for the
 1.5B and 48 for the 7B, two runs each; a range gives both. The 792-token rows use a long
 prompt of the same kind. Memory is from `/usr/bin/time -l`: "maximum resident set size"
@@ -320,9 +331,7 @@ counts the mapped model file, "peak memory footprint" is what the process owns.
 `seed-2026.12.03a`, pinned in [.ail-version](../.ail-version)), measured 2026-12-03.
 
 **The other engines.** mlx-lm 0.32.2 and llama.cpp 1.0.0 (Homebrew, build 12359, commit
-b1b770d90; `-ngl 99` for the GPU, `-ngl 0` for the CPU). Their 1.5B rows are from
-2026-11-29 on the same Mac: the median of three cold runs with a 161-token prompt, so
-their decode runs a little further into the context. Their 7B rows were timed beside
+b1b770d90; `-ngl 99` for the GPU, `-ngl 0` for the CPU). Their 7B rows were timed beside
 ail-llm's on 2026-12-03, two runs each, in fresh processes.
 
 **Models.**
