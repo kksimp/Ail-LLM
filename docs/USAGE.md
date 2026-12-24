@@ -2889,10 +2889,12 @@ the text encoder computes, and a small GPU job takes the DiT's pages over before
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
 M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
-With `--device MTL0` the text, lyric and timbre encoders and the detokenizer run on the GPU too, each stack whole
-([src/llm/enc_gpu.ail](../src/llm/enc_gpu.ail)); `ace-front --device MTL0` runs them alone. Products are in single
+The text, lyric and timbre encoders and the detokenizer can run on the GPU too, each stack whole
+([src/llm/enc_gpu.ail](../src/llm/enc_gpu.ail)): `AIL_ACE_ENC_GPU=on` with `--device MTL0`. It is off by default, because on
+a Mac with 8 GB they pushed other programs into swap (0.4 to 1.1 GB for a 30 s song; two whole songs with the encoders on the CPU added none).
+`ace-front --device MTL0` runs them alone. Products are in single
 precision. `--act 8`, a GPU without the kernels or a failed run leaves them on the CPU, with a note.
-`AIL_ACE_ENC_GPU` takes words: `off` (the CPU), `x` (products with half-precision inputs), `plain` (attention with
+`AIL_ACE_ENC_GPU` takes words: `on` (all), `text` (the encoders), `detok` (the detokenizer), `off` (the CPU, also for `ace-front`), `x` (products with half-precision inputs), `plain` (attention with
 keys and values in single precision), `prof` (each stack's time).
 
 ## The music DiT (`ace-dit`)
