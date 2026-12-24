@@ -3622,10 +3622,12 @@ against double precision on any host.
 |---|---|---|---|
 | decode 30 s | 1.72 s, 655 MB | 3.66 s, 1,212 MB | 5.23 s, 1,371 MB |
 | decode 180 s | 10.5 s, 778 MB | 22.1 s, 1,285 MB | 31.6 s, 1,451 MB |
+| encode 30 s | 1.75 s, 790 MB | 3.76 s, 965 MB | 5.38 s, 1,119 MB |
+| encode 180 s | 10.4 s, 910 MB | 22.6 s, 1,071 MB | not timed |
 
-The encoder took 3.66 s and 975 MB for 30 s with `av_mm`, 5.38 s and 1,119 MB with `std.gpu.conv` and 28.3 s on the CPU.
+The CPU encodes 30 s in 28.3 s.
 (The middle run of 3, 180 s the mean of 2; the last column on another day. Weights loaded before; peak is the whole process.)
-`av_pk`'s audio is 118 dB from `av_mm`'s, and that 112 dB from
+`av_pk`'s audio is 118 dB and its latents 98 dB from `av_mm`'s, whose audio is 112 dB from
 `std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
