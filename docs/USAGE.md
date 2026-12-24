@@ -2028,9 +2028,8 @@ own pages, no copy). Where a device cannot run those kernels (a Vulkan device wi
 groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
 single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280).
 `AIL_LLM_WHISPER_GPU_W=half` reads them where they lie and also rounds the activations a product
-reads to half precision. On an NVIDIA card the
-products run on the tensor cores with each activation as two halves, 22 of single precision's 24 bits;
-`AIL_LLM_WHISPER_GPU_W=f16` keeps all 24 and is slower. Sums are
+reads to half precision. `AIL_LLM_WHISPER_GPU_W=split`, for an NVIDIA card's tensor cores, takes each
+activation as two halves, 22 of single precision's 24 bits, and is faster there. Sums are
 single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
 GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
 runs the CPU encoder on every window and prints how far apart they are. The attention
@@ -2051,6 +2050,22 @@ whose decoder fails on the GPU is decoded on the CPU, with a line on standard er
 `AIL_LLM_WHISPER_GPU_DEC=0` keeps the decoder on the CPU, and that is the default where the
 half-precision products cannot run: the single-precision product works through 128 tokens however
 few there are (`=1` runs it anyway). `AIL_LLM_WHISPER_GPU_ENC=0` keeps the encoder on the CPU.
+
+On Metal a step also checks guesses of the next tokens. Where a decode's last tokens (two or more, a time
+counting as any other time) were already in this window's text, in the window before or in an
+earlier try at this window, the tokens that followed there go into the same pass, as many as matched and at
+most 7. Those the decode picks itself save a step each, the rest are dropped, so the text is
+the one a token a step gives. It pays where a chorus or a loop repeats and
+does nothing for plain speech. `AIL_LLM_WHISPER_DRAFT=N` allows at most N guesses, 0 none, and turns them on elsewhere.
+The GPU there does not wait for the CPU between steps either: it picks the likeliest token itself and
+starts on it while the CPU applies Whisper's rules to the same numbers; where the CPU picks another, that pass
+is run again. On an M2 the two take 90 s of a song from 14.6 to 11.8 s, with the same words and times. `AIL_LLM_WHISPER_AHEAD=0` turns this off, `=1` turns it on elsewhere.
+`AIL_LLM_WHISPER_GPU_MUL=R,TMxTN` runs the products of the encoder and of a step with several tokens on
+Metal kernels of their own ([src/media/whisper_gpu_mul.ail](../src/media/whisper_gpu_mul.ail)) in place of
+`std.gpu.dense`'s, in the shapes given (`2,32x32`: 2 rows
+a threadgroup for a few tokens, tiles of 32 tokens by 32 rows for a window), and `=2,32x32p` also puts the
+encoder's matrices in the order its tiles read them, a second copy of them in memory (1.2 GB for 32 layers of 1,280).
+On an M2 a matrix product for 2 to 4 tokens takes about as long as for one.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
@@ -3543,6 +3558,7 @@ src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/media/whisper_gpu.ail  the audio encoder on the GPU (`whisper --gpu`)
 src/media/whisper_gpu_dec.ail  the decoder on the GPU: up to six decodes of a window a pass, the word times' pass
+src/media/whisper_gpu_mul.ail  the two's matrix products on Metal (tools/media/whisper_mul_sim.sh checks them as C++)
 src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
