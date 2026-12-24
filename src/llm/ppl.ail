@@ -1,0 +1,418 @@
+use std.file
+use std.time
+
+# `ail-llm perplexity`: how well a model predicts a text, and how far its
+# numbers are from a reference's, as llama.cpp's `llama-perplexity` counts
+# both. The text is cut into chunks of `-c` tokens, each read from an empty
+# cache with its first token replaced by BOS where the model has one, and the
+# second half of each chunk is scored: every token there is predicted from at
+# least half a chunk before it.
+#
+# `--kl-divergence-base FILE` keeps every scored position's log-probabilities
+# in llama.cpp's file format, and `--kl-divergence` compares a run with such a
+# file, so either program reads the other's. Layout (little-endian):
+#   0   magic "_logits_"
+#   8   u32 tokens a chunk, i32 vocabulary, i32 chunks
+#   20  chunks x tokens x i32: the token ids (before BOS replaces any)
+#   then per scored position: f32 `scale`, f32 `low`, and per token of the
+#       vocabulary a u16 `q` (one more, 0, when their number is odd), its
+#       log-probability being `scale * q + low`. The range covered is the 16
+#       below the largest logit; anything lower is 0.
+
+PPL_MAGIC := b"_logits_"
+PPL_HEAD := 20
+## The logits below the largest that a file keeps apart.
+PPL_RANGE := 16.0
+
+## What `perplexity` was asked.
+struct PplArgs
+    model str
+    text str
+    ctx int
+    chunks int
+    base str
+    kl bool
+    stepwise bool
+    act8 bool
+    act16 bool
+    q6 bool
+    kv_f16 bool
+    kv_i8 bool
+
+## Bytes of one scored position in a file for `nv` tokens of vocabulary.
+fn ppl_row(nv int) int
+    2 * ((nv + 1) / 2) * 2 + 8
+
+## The largest of `l` and the logarithm of the sum of `exp(x - largest)`.
+fn ppl_norm(l List[float]) (float, float)
+    mut top := l[0]
+    for x in l
+        if x > top
+            top = x
+    mut s := 0.0
+    for x in l
+        d := x - top
+        # Nothing below this changes the sum's bits.
+        if d > -60.0
+            s += d.exp()
+    (top, s.ln())
+
+## Minus the log-probability of token `tok` after the logits `l`.
+fn ppl_nll(l List[float], tok int) float
+    top, ls := ppl_norm(l)
+    top + ls - l[tok]
+
+## One scored position as a file holds it, and `ppl_nll`.
+fn ppl_pack(l List[float], tok int) (bytes, float)
+    top, ls := ppl_norm(l)
+    mut low := l[0]
+    for x in l
+        if x < low
+            low = x
+    low = low.max(top - PPL_RANGE)
+    scale := (top - low) / 65535.0
+    mut out := List[u8]()
+    out.reserve(ppl_row(l.len()))
+    out.push_f32_le(scale)
+    out.push_f32_le(low - top - ls)
+    for x in l
+        out.push_u16_le(if x > low then ((x - low) / scale).round().to_int().min(65535) else 0)
+    if l.len() % 2 == 1
+        out.push_u16_le(0)
+    (bytes.from_list(out), top + ls - l[tok])
+
+## One position against the reference's.
+struct PplPos
+    nll float
+    base float
+    kld float
+    ## The token's probability less the reference's.
+    dp float
+    same bool
+
+## The logits `l` before token `tok` against the reference's row at `at` of `d`.
+fn ppl_compare(l List[float], d bytes, at int, tok int) PplPos
+    top, ls := ppl_norm(l)
+    scale := d.f32_le(at)
+    low := d.f32_le(at + 4)
+    lt := top + ls
+    mut best := 0
+    mut bestq := -1
+    mut mine := 0
+    mut sum := 0.0
+    for i, x in l.enumerate()
+        q := d.u16_le(at + 8 + 2 * i)
+        if q > bestq
+            bestq = q
+            best = i
+        if x > l[mine]
+            mine = i
+        p := scale * q.to_float() + low
+        if p > -PPL_RANGE
+            sum += p.exp() * (p - x + lt)
+    nll := lt - l[tok]
+    base := -(scale * d.u16_le(at + 8 + 2 * tok).to_float() + low)
+    PplPos(nll: nll, base: base, kld: sum, dp: (-nll).exp() - (-base).exp(), same: mine == best)
+
+## The mean of `xs` and its standard error, as llama.cpp's
+## `mean_and_uncertainty`.
+fn ppl_mean(xs List[float]) (float, float)
+    n := xs.len().to_float()
+    f := xs.sum() / n
+    v := [x * x for x in xs].sum() / n - f * f
+    (f, if v > 0.0 and xs.len() > 10 then (v / (n - 1.0)).sqrt() else 0.0)
+
+## The value a fraction `f` of the sorted `xs` lies below, between neighbours.
+fn ppl_at(xs List[float], f float) float
+    p := f * (xs.len() - 1).to_float()
+    i := p.floor().to_int()
+    t := p - i.to_float()
+    (1.0 - t) * xs[i] + t * xs[(i + 1).min(xs.len() - 1)]
+
+## The running figures of a comparison, one line: perplexity, the logarithm
+## of its ratio to the reference's, KL divergence, the same top token.
+fn ppl_line(ps List[PplPos]) str
+    p, _pe := ppl_mean([x.nll for x in ps])
+    b, _be := ppl_mean([x.base for x in ps])
+    k, _ke := ppl_mean([x.kld for x in ps])
+    same := ps.count(|x| x.same).to_float() * 100.0 / ps.len().to_float()
+    "{p.exp():>10.4} {(p - b):>10.5} {k:>10.5} {same:>8.3}%"
+
+## A comparison's closing table, under llama.cpp's names.
+fn ppl_report(ps List[PplPos]) List[str]
+    nll := [x.nll for x in ps]
+    base := [x.base for x in ps]
+    p, pe := ppl_mean(nll)
+    b, be := ppl_mean(base)
+    # The error of the mean difference, position by position.
+    r, re := ppl_mean([x.nll - x.base for x in ps])
+    ks := [x.kld for x in ps].sorted()
+    k, ke := ppl_mean(ks)
+    ds := [x.dp for x in ps].sorted()
+    d, de := ppl_mean(ds)
+    d2, _d2e := ppl_mean([x * x for x in ds])
+    same := ps.count(|x| x.same).to_float() / ps.len().to_float()
+    se := (same * (1.0 - same) / (ps.len() - 1).max(1).to_float()).sqrt()
+    [
+        "Mean PPL(Q)               : {p.exp():>11.6} +/- {(p.exp() * pe):.6}",
+        "Mean PPL(base)            : {b.exp():>11.6} +/- {(b.exp() * be):.6}",
+        "Mean ln(PPL(Q)/PPL(base)) : {r:>11.6} +/- {re:.6}",
+        "Mean    KLD: {k:>10.6} +/- {ke:.6}",
+        "Maximum KLD: {ppl_at(ks, 1.0):>10.6}",
+        "99.0%   KLD: {ppl_at(ks, 0.99):>10.6}",
+        "95.0%   KLD: {ppl_at(ks, 0.95):>10.6}",
+        "Median  KLD: {ppl_at(ks, 0.5):>10.6}",
+        "Mean    dp : {(100.0 * d):>10.3} +/- {(100.0 * de):.3} %",
+        "RMS     dp : {(100.0 * d2.sqrt()):>10.3} %",
+        "Same top p : {(100.0 * same):>10.3} +/- {(100.0 * se):.3} %",
+    ]
+
+fn ppl_args(args List[str]) PplArgs ! Fail
+    mut a := PplArgs(
+        model: "",
+        text: "",
+        ctx: 512,
+        chunks: -1,
+        base: "",
+        kl: false,
+        stepwise: false,
+        act8: false,
+        act16: false,
+        q6: false,
+        kv_f16: true,
+        kv_i8: false,
+    )
+    mut i := 0
+    while i < args.len()
+        f := args[i]
+        if f == "--kl-divergence"
+            a.kl = true
+        elif f == "--stepwise"
+            a.stepwise = true
+        elif not f.starts_with("-")
+            if a.model == ""
+                a.model = f
+            elif a.text == ""
+                a.text = f
+            else
+                return Fail(msg: "perplexity takes one model and one text file, not also {f}")
+        else
+            if i + 1 >= args.len()
+                return Fail(msg: "{f} needs a value, or is not an option of perplexity")
+            v := args[i + 1]
+            i += 1
+            if f == "-f"
+                a.text = v
+            elif f == "-c" or f == "--chunks"
+                n := v.to_int() else return Fail(msg: "bad {f} {v}")
+                if f == "-c"
+                    a.ctx = n
+                else
+                    a.chunks = n
+            elif f == "--kl-divergence-base"
+                a.base = v
+            elif f == "--act" and ["8", "16", "exact"].contains(v)
+                a.act8 = v == "8"
+                a.act16 = v == "16"
+            elif f == "--q6" and v == "fast"
+                a.q6 = true
+            elif f == "--kv" and ["f16", "f64", "i8"].contains(v)
+                a.kv_f16 = v != "f64"
+                a.kv_i8 = v == "i8"
+            else
+                return Fail(msg: "perplexity has no option {f} {v}")
+        i += 1
+    if a.model == ""
+        return Fail(msg: "perplexity needs a model")
+    if a.kl and a.base == ""
+        return Fail(msg: "--kl-divergence needs the reference's file: --kl-divergence-base FILE")
+    if not a.kl and a.text == ""
+        return Fail(msg: "perplexity needs a text file")
+    if a.ctx < 4
+        return Fail(msg: "-c {a.ctx}: a chunk has at least 4 tokens")
+    a
+
+## What a reference file says of itself, checked against its size.
+struct PplBase
+    d bytes
+    ctx int
+    nv int
+    chunks int
+    ids List[int]
+    ## Where the first scored position's row starts.
+    rows int
+
+fn ppl_open(path str) PplBase ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot read {path}")
+    if d.len() < PPL_HEAD or d[0..8] != PPL_MAGIC
+        return Fail(msg: "{path} does not hold log-probabilities")
+    ctx := d.i32_le(8)
+    nv := d.i32_le(12)
+    chunks := d.i32_le(16)
+    lim := 1 << 24
+    if ctx < 4 or nv < 1 or chunks < 1 or ctx > lim or nv > lim or chunks > lim
+        return Fail(msg: "{path}: {chunks} chunks of {ctx} tokens, {nv} tokens of vocabulary: not a usable file")
+    n := chunks * ctx
+    rows := PPL_HEAD + 4 * n
+    # Compared by division: the product of a hostile header may not fit.
+    if (d.len() - PPL_HEAD) / 4 < n or (d.len() - rows) / ppl_row(nv) / (ctx - 1 - ctx / 2) < chunks
+        return Fail(msg: "{path} is cut short: {chunks} chunks of {ctx} tokens do not fit in {d.len()} bytes")
+    ids := [d.i32_le(PPL_HEAD + 4 * i) for i in 0..n]
+    if ids.any(|t| t < 0 or t >= nv)
+        return Fail(msg: "{path}: a token id is outside the vocabulary of {nv}")
+    PplBase(d: d, ctx: ctx, nv: nv, chunks: chunks, ids: ids, rows: rows)
+
+fn ppl_head(ctx int, nv int, chunks int, ids List[int]) bytes
+    mut out := PPL_MAGIC.to_list()
+    out.push_i32_le(ctx)
+    out.push_i32_le(nv)
+    out.push_i32_le(chunks)
+    for t in ids
+        out.push_i32_le(t)
+    bytes.from_list(out)
+
+## `ail-llm perplexity MODEL -f TEXT ...`: progress on standard error, and the
+## lines to print.
+pub fn ppl_run(args List[str]) List[str] ! Fail
+    a := ppl_args(args)?
+    mut base := PplBase(d: b"", ctx: a.ctx, nv: 0, chunks: 0, ids: [], rows: 0)
+    if a.kl
+        base = ppl_open(a.base)?
+    mut m := load_for(a.model, a.act8)?
+    m.kv_f16 = a.kv_f16
+    m.kv_i8 = a.kv_i8
+    if a.kv_i8
+        m.kv8 = kv8_from_env(m.cfg.hd)?
+    kv8_fits_model(m)?
+    set_act8(mut m, a.act8)
+    if a.act16
+        set_act16(mut m, act16_mode())
+    if a.q6
+        io.eprint(set_q6_fast(mut m))
+    tk := model_tokenizer(a.model)?
+    ctx := base.ctx
+    mut ids := base.ids
+    if not a.kl
+        text := fs.read_text(a.text) else return Fail(msg: "cannot read {a.text}")
+        ids = encode_prompt(tk, text)
+    if not a.kl and ids.len() < 2 * ctx
+        return Fail(msg: "{a.text} is {ids.len()} tokens: chunks of {ctx} need at least {2 * ctx} (-c sets a smaller one)")
+    all := ids.len() / ctx
+    chunks := if a.chunks < 0 then all else a.chunks.min(all)
+    if chunks < 1
+        return Fail(msg: "--chunks {a.chunks}: nothing to score")
+    _n := pos_fit(m, ctx, 1)?
+    # The fast Q6_K kernel is one token's (`set_q6_fast`): what decoding uses
+    # is scored only by feeding tokens one by one.
+    one := a.stepwise or m.q6_fast
+    first := ctx / 2
+    n := ctx - 1 - first
+    nv := m.head.rows
+    if a.kl and nv != base.nv
+        return Fail(msg: "{a.base} is of a vocabulary of {base.nv} tokens, the model has {nv}")
+    io.eprint("perplexity: {chunks} chunks of {ctx} tokens, {n} scored in each")
+    save := a.base != "" and not a.kl
+    mut ps := List[PplPos]()
+    mut nlls := List[float]()
+    if save
+        fs.write_bytes(a.base, ppl_head(ctx, nv, chunks, ids[..chunks * ctx])) else return Fail(msg: "cannot write {a.base}")
+    t0 := time.mono_ns()
+    if a.kl
+        io.eprint("chunk        PPL  ln(ratio)        KLD   same top")
+    for k in 0..chunks
+        real := ids[k * ctx..(k + 1) * ctx]
+        mut toks := real[..ctx - 1]
+        if tk.bos >= 0
+            toks[0] = tk.bos
+        mut c := new_cache(m)
+        ssm_no_marks(mut c)
+        _ := feed(m, mut c, toks[..first], one)
+        mut at := first
+        w := steps_max(m.act8)
+        hs := if one then List[List[float]]() else feed_hidden(m, mut c, toks[first..])
+        while at < toks.len()
+            end := (at + w).min(toks.len())
+            mut ls := List[List[float]]()
+            if one
+                for t in toks[at..end]
+                    ls.push(head_logits(m, step_hidden(m, mut c, t)))
+            else
+                ls = heads_logits(m, hs[at - first..end - first])
+            if ls[0].len() != nv
+                return Fail(msg: "the model gives {ls[0].len()} logits for a vocabulary of {nv}")
+            s := at
+            if a.kl
+                r0 := base.rows + (k * n + s - first) * ppl_row(nv)
+                ps.extend([ppl_compare(ls[i], base.d, r0 + i * ppl_row(nv), real[s + i + 1]) par for i in 0..ls.len()])
+            elif save
+                rows := [ppl_pack(ls[i], real[s + i + 1]) par for i in 0..ls.len()]
+                for r in rows
+                    fs.append_bytes(a.base, r.0) else return Fail(msg: "cannot write {a.base}")
+                    nlls.push(r.1)
+            else
+                nlls.extend([ppl_nll(ls[i], real[s + i + 1]) par for i in 0..ls.len()])
+            at = end
+        if k == 0
+            io.eprint("{time.since_ms(t0)} ms a chunk")
+        if a.kl
+            io.eprint("{(k + 1):>5} {ppl_line(ps)}")
+        else
+            p, _e := ppl_mean(nlls)
+            io.eprint("[{k + 1}] {p.exp():.4}")
+    if a.kl
+        return ppl_report(ps)
+    p, e := ppl_mean(nlls)
+    ["Final estimate: PPL = {p.exp():.4} +/- {(p.exp() * e):.5}"]
+
+@test fn a_position_kept_in_a_file_compares_as_the_same()
+    l := [((i * 37) % 101).to_float() / 9.0 for i in 0..301]
+    row, nll := ppl_pack(l, 7)
+    assert_eq(row.len(), ppl_row(301))
+    assert(nll > 0.0 and (nll - ppl_nll(l, 7)).abs() < 1.0e-12)
+    p := ppl_compare(l, row, 0, 7)
+    assert(p.same and p.kld.abs() < 1.0e-4 and p.dp.abs() < 1.0e-4)
+    assert((p.nll - nll).abs() < 1.0e-12 and (p.base - nll).abs() < 1.0e-3)
+    # Other numbers: another top token, and a divergence that is not 0.
+    mut far := l
+    far[3] = 40.0
+    q := ppl_compare(far, row, 0, 7)
+    assert(not q.same and q.kld > 1.0 and q.dp < 0.0)
+
+@test fn the_divergence_is_the_sum_as_written()
+    # Two tokens, 3 to 1 for the reference and even for the model.
+    row, _n := ppl_pack([3.0.ln(), 0.0], 0)
+    p := ppl_compare([0.0, 0.0], row, 0, 0)
+    want := 0.75 * (0.75 / 0.5).ln() + 0.25 * (0.25 / 0.5).ln()
+    assert((p.kld - want).abs() < 1.0e-4)
+    assert((p.nll - 2.0.ln()).abs() < 1.0e-12)
+
+@test fn means_and_percentiles()
+    xs := [i.to_float() for i in 0..101]
+    m, e := ppl_mean(xs)
+    assert_eq(m, 50.0)
+    assert((e - (850.0 / 100.0).sqrt()).abs() < 1.0e-12)
+    assert_eq(ppl_at(xs, 0.5), 50.0)
+    assert((ppl_at(xs, 0.995) - 99.5).abs() < 1.0e-9)
+
+## Writes `x` to `p` and reads it as a file of log-probabilities.
+fn ppl_try(p str, x bytes) PplBase ! Fail
+    fs.write_bytes(p, x) else return Fail(msg: "cannot write {p}")
+    ppl_open(p)?
+
+@needs(fs) @test fn a_damaged_file_of_log_probabilities_is_refused() !
+    p := "{fs.temp_dir()}/ppl-test.bin"
+    ids := [1, 2, 3, 4, 5, 6, 7, 0]
+    row, _n := ppl_pack([i.to_float() for i in 0..8], 1)
+    mut ok := ppl_head(8, 8, 1, ids).to_list()
+    for _i in 0..3
+        ok.push_bytes(row)
+    b := ppl_try(p, bytes.from_list(ok))?
+    assert(b.ids == ids and b.rows == PPL_HEAD + 32)
+    mut bad := [bytes.from_list(ok[..ok.len() - 1]), PPL_MAGIC, b""]
+    bad.push(ppl_head(8, 8, 1 << 23, ids))
+    bad.push(ppl_head(8, 5, 1, ids))
+    bad.push(ppl_head(-1, 8, 1, ids))
+    for x in bad
+        _g := ppl_try(p, x) else continue
+        assert(false)
+    fs.remove(p) else return
