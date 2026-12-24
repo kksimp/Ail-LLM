@@ -299,7 +299,7 @@ GPU, longer prompts, 2026-12-10 (AIL ca3ce57e3, ail-llm da93911, `--gpu-token st
 at 800 tokens, 666.9 and 691.1 against 660.3 and 664.2 at 4,000, where mlx-lm's decode was 68.6 and 68.5 over 21 tokens;
 657.6 and 657.5 at 6,000 (mlx-lm not run).
 
-GPU, 2026-12-24, 1.5B, quiet Mac, `--gpu-token stdh --no-lookup --temp 0`, batch 512, cache 4,096, 128 tokens, a fresh process
+GPU, 2026-12-24, main 922d0eb3, 1.5B, quiet Mac, `--gpu-token stdh --no-lookup --temp 0`, batch 512, cache 4,096, 128 tokens, a fresh process
 a run, medians of three rounds in turn with the other engine:
 
 | file, prompt | prompt tok/s | first token, ms | decode tok/s | footprint | other engine: the same four |
