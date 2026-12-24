@@ -3,7 +3,8 @@
 # adaptive norms' scales (small) stay on the CPU, as does the sampler. Where SIMD-group kernels run (Metal), every product
 # is packed_gpu.ail's over weights in half precision (`SV_GPU_PACK=0`: std.gpu.dense's, the same output); elsewhere, or with `SV_GPU_W=f32`, std.gpu.conv's windowed product with
 # `step` = the row (a dense f32 product). The norms, SwiGLU and plain attention are std.gpu.dit's, and on Metal the
-# attention is std.gpu's flash attention over half-precision keys and values (`SV_GPU_ATT=f32` for the plain one).
+# attention is packed_gpu.ail's; with `SV_GPU_FUSE=0` std.gpu's flash attention over half-precision keys and values
+# (`SV_GPU_ATT=f32` for the plain one).
 # `SVG_MSL` holds what std has no job for: the rotary turn without a norm, and SiLU. f32 sums in the GPU's order: not
 # the CPU path's bits.
 #
@@ -48,6 +49,8 @@ pub struct SvGpu
     dn List[dense.Product]
     ## The product over packed matrices, else empty.
     pk List[PkKernels]
+    ## The joined products of a layer, else empty.
+    fu List[SvgFuse]
     dk dit.DitKernels
     turn gpu.Pipeline
     turn_h gpu.Pipeline
@@ -62,6 +65,41 @@ pub struct SvGpu
     zero gpu.Buffer
     hid int
     ffn int
+
+## packed_gpu.ail's joined products of a layer: `att` the queries, keys and values with their turn, and the attention over
+## them; `glu` the gated unit.
+struct SvgFuse
+    k PkFused
+    att bool
+    glu bool
+
+## The joined products `text` names: `att` and `glu` as above; `tN` and `bN` the attention's fragments of queries and of
+## positions; `xh`, `qh`, `vh` half precision for the products' inputs (with `att` and `glu`), the queries, and the keys'
+## and values' fragments. "0": none.
+fn svg_fuse(dev gpu.Device, text str, hd int) List[SvgFuse] ! Fail
+    ws := text.split(" ")
+    att := ws.contains("att")
+    glu := ws.contains("glu")
+    if not att and not glu or hd % 8 != 0
+        return List[SvgFuse]()
+    mut tr := 2
+    mut nb := 4
+    for w in ws
+        if w.starts_with("t")
+            tr = w.replace("t", "").replace("b", "").to_int() else 2
+        elif w.starts_with("b")
+            nb = w.replace("t", "").replace("b", "").to_int() else 4
+    k := pk_fused_open(
+        dev,
+        hd,
+        tr,
+        nb,
+        ws.contains("xh") and att and glu,
+        ws.contains("qh"),
+        ws.contains("vh"),
+    ) else e
+        return svg_err(e)
+    [SvgFuse(k: k, att: att, glu: glu)]
 
 ## The buffers of `nb` sequences of `nt` frames and the jobs of one estimator pass over them.
 pub struct SvGpuRun
@@ -104,7 +142,10 @@ fn svg_vec(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
 fn svg_put(wt SvWeights, b gpu.Buffer, at int, off int, n int)
     if (env.get("SV_READ") else "") != "0"
         cut := llm.Q35_CUT
-        cuts := [llm.Q35Cut(at: at + i * cut, off: off + i * cut, n: cut.min(n - i * cut)) for i in 0..(n + cut - 1) / cut]
+        cuts := [
+            llm.Q35Cut(at: at + i * cut, off: off + i * cut, n: cut.min(n - i * cut))
+            for i in 0..(n + cut - 1) / cut
+        ]
         nt := cuts.len().min(4)
         g := TaskGroup[bool]()
         for k in 0..nt
@@ -116,7 +157,8 @@ fn svg_put(wt SvWeights, b gpu.Buffer, at int, off int, n int)
 
 ## The matrices `names` of the file, one under the other (the same `k`), and the bias of the first. The file's pages are
 ## let go once copied. With `half` the device rounds them to f16, each of the `parts` parts of a row in a block of its own,
-## and packs those for `pk` where there is one and their rows are whole fragments.
+## and packs those for `pk` where there is one and their rows are whole fragments; `glu`: the two matrices for
+## `PkFused.glu_job`.
 fn svg_lin(
     dev gpu.Device,
     dk dit.DitKernels,
@@ -125,6 +167,7 @@ fn svg_lin(
     wt SvWeights,
     names List[str],
     parts int,
+    glu bool = false,
 ) SvgLin ! Fail
     k := wt.shape("{names[0]}.weight")[1]
     rows := names.map(|n| wt.shape("{n}.weight")[0]).sum()
@@ -150,9 +193,13 @@ fn svg_lin(
     packed := half and not pk.is_empty() and k / parts % 8 == 0
     if packed
         ch := k / parts
-        len := pk_len(rows, ch)
+        len := if glu then pk_glu_len(rows / 2, ch) else pk_len(rows, ch)
         pw := svg_buf(dev, (parts * len + 1) / 2)?
-        dev.run_all([pk[0].pack_job(w, p * rows * ch, pw, p * len, rows, ch) for p in 0..parts]) else e
+        packs := if glu then [pk[0].pack_glu_job(w, pw, rows / 2, ch)] else [
+            pk[0].pack_job(w, p * rows * ch, pw, p * len, rows, ch)
+            for p in 0..parts
+        ]
+        dev.run_all(packs) else e
             return svg_err(e)
         w.release()
         w = pw
@@ -184,14 +231,34 @@ pub fn sv_gpu_open(dev gpu.Device, wt SvWeights) SvGpu ! Fail
             return svg_err(e)
         dn.push(p)
     mut pk := List[PkKernels]()
-    if not dn.is_empty() and pk_ok(dev) and (env.get("SV_GPU_PACK") else "") != "0" and (env.get("SV_GPU_HALF") else "") != "1"
+    if not dn.is_empty()
+        and pk_ok(dev)
+        and (env.get("SV_GPU_PACK") else "") != "0"
+        and (env.get("SV_GPU_HALF") else "") != "1"
         k := pk_open(dev) else e
             return svg_err(e)
         pk.push(k)
-    svg_open(dev, wt, dn, pk)
+    mut fu := List[SvgFuse]()
+    if not pk.is_empty()
+        fu = svg_fuse(
+            dev,
+            env.get("SV_GPU_FUSE") else SVG_FUSE,
+            wt.shape("dit.estimator.x_embedder.weight")[0] / SV_HEADS,
+        )?
+    svg_open(dev, wt, dn, pk, fu)
 
-## `sv_gpu_open` with the product `dn` (empty: std.gpu.conv's), and `pk` for the matrices it can pack.
-fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product], pk List[PkKernels]) SvGpu ! Fail
+## The default of `SV_GPU_FUSE`, the fastest of 17 on an M2: a pass takes 466 ms, 507 with "0" (2026-12-24).
+SVG_FUSE := "att glu t2 b2"
+
+## `sv_gpu_open` with the product `dn` (empty: std.gpu.conv's), `pk` for the matrices it can pack, and a layer's joined
+## products `fu`.
+fn svg_open(
+    dev gpu.Device,
+    wt SvWeights,
+    dn List[dense.Product],
+    pk List[PkKernels],
+    fu List[SvgFuse],
+) SvGpu ! Fail
     t0 := time.mono_ns()
     cv := conv.open(dev) else e
         return svg_err(e)
@@ -217,6 +284,7 @@ fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product], pk List[PkKern
         fp := quant.attn_flash_mx_pipeline(dev, hd, svg_flash()) else e2
             return svg_err(e2)
         flash.push(fp)
+    glu := not fu.is_empty() and fu[0].glu
     mut layers := List[SvgLayer]()
     mut nl := 0
     while wt.has("{e}.transformer.layers.{nl}.attention.wqkv.weight")
@@ -229,7 +297,16 @@ fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product], pk List[PkKern
         layers.push(SvgLayer(
             qkv: svg_lin(dev, dk, half, pk, wt, ["{p}.attention.wqkv"], 1)?,
             wo: wo,
-            gu: svg_lin(dev, dk, half, pk, wt, ["{p}.feed_forward.w1", "{p}.feed_forward.w3"], 1)?,
+            gu: svg_lin(
+                dev,
+                dk,
+                half,
+                pk,
+                wt,
+                ["{p}.feed_forward.w1", "{p}.feed_forward.w3"],
+                1,
+                glu: glu,
+            )?,
             w2: svg_lin(dev, dk, half, pk, wt, ["{p}.feed_forward.w2"], 1)?,
             skip: if hs then svg_lin(dev, dk, half, pk, wt, ["{p}.skip_in_linear"], 2)? else wo,
             has_skip: hs,
@@ -243,6 +320,7 @@ fn svg_open(dev gpu.Device, wt SvWeights, dn List[dense.Product], pk List[PkKern
         cv: cv,
         dn: dn,
         pk: pk,
+        fu: fu,
         dk: dk,
         turn: turn,
         turn_h: turn_h,
@@ -298,7 +376,15 @@ fn SvGpu.lin(
                 add: res or p > 0,
                 offs: [0, xo + 4 * far * p, 0, oo],
             )
-            js.push(if a.packed then self.pk[0].job(a.w, x, a.b, out, d) else self.dn[0].job(a.w, x, a.b, out, d))
+            js.push(
+                if a.packed then self.pk[0].job(
+                    a.w,
+                    x,
+                    a.b,
+                    out,
+                    d,
+                ) else self.dn[0].job(a.w, x, a.b, out, d),
+            )
         return js
     s := conv.Shape(
         n: n,
@@ -365,12 +451,17 @@ pub fn SvGpu.begin(
     xin := svg_vec(dev, xs)?
     md := svg_buf(dev, (2 * nl + 1) * 2 * hid)?
     a := svg_buf(dev, slot)?
-    qkv := svg_buf(dev, 3 * slot)?
+    att := not self.fu.is_empty() and self.fu[0].att
+    glu := not self.fu.is_empty() and self.fu[0].glu
+    xh := not self.fu.is_empty() and self.fu[0].k.xh
+    # The joined products' keys and values: each sequence's positions filled up to whole tiles.
+    kn := if att then nb * pk_kv_len(nt) * hid else slot
+    qkv := svg_buf(dev, if att then 1 else 3 * slot)?
     qf := svg_buf(dev, slot)?
     # The turned keys (and, for the flash attention, the values) in the precision attention reads.
-    kf := svg_buf(dev, slot)?
-    vh := svg_buf(dev, if self.flash.is_empty() then 1 else slot / 2)?
-    gu := svg_buf(dev, n * 2 * self.ffn)?
+    kf := svg_buf(dev, if att then kn / 2 else slot)?
+    vh := svg_buf(dev, if att then kn / 2 elif self.flash.is_empty() then 1 else slot / 2)?
+    gu := svg_buf(dev, if glu then 1 else n * 2 * self.ffn)?
     f := svg_buf(dev, n * self.ffn)?
     out := svg_buf(dev, n * SV_MELS)?
     csb := svg_vec(dev, cs)?
@@ -412,72 +503,111 @@ pub fn SvGpu.begin(
                 o = i
         cur = o
         mo := 4 * hid * l
-        js.push(dk.rms_mod(h, L.an, md, a, hid, 0.00001, mo, mo + hid, n, [i * sb]))
+        an := dk.rms_mod(h, L.an, md, a, hid, 0.00001, mo, mo + hid, n, [i * sb])
+        js.push(if xh then self.fu[0].k.normed(an) else an)
         svg_name(mut nm, js, "norm")
-        js.extend(self.lin(L.qkv, a, 0, 1, hid, qkv, 0, false, 0, n))
-        svg_name(mut nm, js, "qkv")
-        if self.flash.is_empty()
-            js.push(gpu.Job(
-                p: self.turn,
-                bufs: [qkv, csb, snb, qf, kf],
-                consts: [hid, hd, nt, n * hid],
-                n: n * hid,
-            ))
-        else
-            js.push(gpu.Job(
-                p: self.turn_h,
-                bufs: [qkv, csb, snb, qf, kf, vh],
-                consts: [hid, hd, nt, n * hid],
-                n: n * hid,
-            ))
-        svg_name(mut nm, js, "turn")
-        for b in 0..nb
-            at := b * nt * hid
-            if self.flash.is_empty()
-                mut j := dk.attn(
-                    qf,
-                    kf,
-                    qkv,
+        if att
+            fk := self.fu[0].k
+            xb := if xh then 2 else 4
+            qb := if fk.qh then 2 else 4
+            for b in 0..nb
+                at := b * nt * hid
+                ka := 2 * b * pk_kv_len(nt) * hid
+                js.push(fk.qkv_job(
+                    L.qkv.w,
                     a,
-                    nt,
-                    nt,
-                    nh,
-                    1,
+                    L.qkv.b,
+                    L.qkv.has_b,
+                    [qf, kf, vh],
+                    csb,
+                    snb,
+                    hid,
                     hd,
-                    1.0 / hd.to_float().sqrt(),
-                    0,
-                    hid,
-                    0,
-                    hid,
-                    0,
-                    3 * hid,
-                    2 * hid,
-                )
-                j.offs = [4 * at, 4 * at, 12 * at, 4 * at]
-                js.push(j)
-            else
-                # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
-                fm := svg_flash()
-                js.push(gpu.Job(
-                    p: self.flash[0],
-                    bufs: [qf, kf, vh, a, self.zero],
-                    consts: [nt - 1, nt, nh, 1, sc, hid, 1, nt],
-                    n: quant.attn_flash_mx_tgs(fm, nt, nh, 1, 1) * 32 * fm.nsg,
-                    tg: 32 * fm.nsg,
-                    offs: [4 * at, 2 * at, 2 * at, 4 * at],
+                    nt,
+                    [xb * at, qb * at, ka, ka],
                 ))
-        svg_name(mut nm, js, "attention")
-        js.extend(self.lin(L.wo, a, 0, 1, hid, h, o * sb, true, i * sb, n))
+            svg_name(mut nm, js, "qkv")
+            for b in 0..nb
+                at := b * nt * hid
+                ka := 2 * b * pk_kv_len(nt) * hid
+                js.push(fk.attn_job(qf, kf, vh, a, sc, hid, nh, nt, [qb * at, ka, ka, xb * at]))
+            svg_name(mut nm, js, "attention")
+        else
+            js.extend(self.lin(L.qkv, a, 0, 1, hid, qkv, 0, false, 0, n))
+            svg_name(mut nm, js, "qkv")
+            if self.flash.is_empty()
+                js.push(gpu.Job(
+                    p: self.turn,
+                    bufs: [qkv, csb, snb, qf, kf],
+                    consts: [hid, hd, nt, n * hid],
+                    n: n * hid,
+                ))
+            else
+                js.push(gpu.Job(
+                    p: self.turn_h,
+                    bufs: [qkv, csb, snb, qf, kf, vh],
+                    consts: [hid, hd, nt, n * hid],
+                    n: n * hid,
+                ))
+            svg_name(mut nm, js, "turn")
+            for b in 0..nb
+                at := b * nt * hid
+                if self.flash.is_empty()
+                    mut j := dk.attn(
+                        qf,
+                        kf,
+                        qkv,
+                        a,
+                        nt,
+                        nt,
+                        nh,
+                        1,
+                        hd,
+                        1.0 / hd.to_float().sqrt(),
+                        0,
+                        hid,
+                        0,
+                        hid,
+                        0,
+                        3 * hid,
+                        2 * hid,
+                    )
+                    j.offs = [4 * at, 4 * at, 12 * at, 4 * at]
+                    js.push(j)
+                else
+                    # Every query at a position past the last key, in one part: nothing is masked (as flux_gpu.ail).
+                    fm := svg_flash()
+                    js.push(gpu.Job(
+                        p: self.flash[0],
+                        bufs: [qf, kf, vh, a, self.zero],
+                        consts: [nt - 1, nt, nh, 1, sc, hid, 1, nt],
+                        n: quant.attn_flash_mx_tgs(fm, nt, nh, 1, 1) * 32 * fm.nsg,
+                        tg: 32 * fm.nsg,
+                        offs: [4 * at, 2 * at, 2 * at, 4 * at],
+                    ))
+            svg_name(mut nm, js, "attention")
+        mut wo := self.lin(L.wo, a, 0, 1, hid, h, o * sb, true, i * sb, n)
+        if xh
+            wo[wo.len() - 1] = self.fu[0].k.reads(wo[wo.len() - 1])
+        js.extend(wo)
         if js.len() - nm.len() == 2
             nm.push("copy")
         svg_name(mut nm, js, "wo")
-        js.push(dk.rms_mod(h, L.fnw, md, a, hid, 0.00001, mo + 2 * hid, mo + 3 * hid, n, [o * sb]))
+        fnorm := dk.rms_mod(h, L.fnw, md, a, hid, 0.00001, mo + 2 * hid, mo + 3 * hid, n, [o * sb])
+        js.push(if xh then self.fu[0].k.normed(fnorm) else fnorm)
         svg_name(mut nm, js, "norm")
-        js.extend(self.lin(L.gu, a, 0, 1, hid, gu, 0, false, 0, n))
-        svg_name(mut nm, js, "w1 w3")
-        js.push(dk.swiglu(gu, f, 2 * self.ffn, 0, self.ffn, self.ffn, 0, n))
-        svg_name(mut nm, js, "swiglu")
-        js.extend(self.lin(L.w2, f, 0, 1, self.ffn, h, o * sb, true, o * sb, n))
+        if glu
+            js.push(self.fu[0].k.glu_job(L.gu.w, a, f, self.ffn, hid, n))
+            svg_name(mut nm, js, "w1 w3")
+        else
+            js.extend(self.lin(L.gu, a, 0, 1, hid, gu, 0, false, 0, n))
+            svg_name(mut nm, js, "w1 w3")
+            js.push(dk.swiglu(gu, f, 2 * self.ffn, 0, self.ffn, self.ffn, 0, n))
+            svg_name(mut nm, js, "swiglu")
+        mut w2 := self.lin(L.w2, f, 0, 1, self.ffn, h, o * sb, true, o * sb, n)
+        if xh
+            w2[w2.len() - 1] = self.fu[0].k.reads(w2[w2.len() - 1])
+        js.extend(w2)
         svg_name(mut nm, js, "w2")
         chunks.push(js)
         names.push(nm)

@@ -98,8 +98,63 @@ fn svt_has_gpu() bool
     p := dev.pipeline(SVT_MSL, "svt_gemm") else e
         return Fail(msg: e.why)
     wt := svt_weights(file, svt_shapes())?
-    svt_matches(wt, svg_open(dev, wt, [dense.Product(tiles: [dense.Tile(p: p, bm: 32, bn: 64, threads: 128, upto: 2147483647)], one: p)], List[PkKernels]())?)?
+    svt_matches(
+        wt,
+        svg_open(
+            dev,
+            wt,
+            [dense.Product(tiles: [dense.Tile(p: p, bm: 32, bn: 64, threads: 128, upto: 2147483647)], one: p)],
+            List[PkKernels](),
+            List[SvgFuse](),
+        )?,
+    )?
     fs.remove(file) else return
+
+## The packed products joined with the turn, the gated unit and the attention: the layouts and the jobs, with plain kernels
+## in place of the SIMD-group ones (those are checked as C++ by `tools/media/packed_gpu_sim.sh`).
+@needs(fs) @test fn sv_gpu_joined_products_match_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svjoin-{proc.pid()}.bin"
+    dev := sv_gpu_dev()?
+    p := dev.pipeline(SVT_MSL, "svt_gemm") else e
+        return Fail(msg: e.why)
+    for xh in [false, true]
+        ps := [svt_pipe(dev, xh, k)? for k in [
+            "svj_mul",
+            "svj_qkv",
+            "svj_glu",
+            "svj_norm",
+            "svj_attn",
+        ]]
+        pack := dev.pipeline(PK_PACK_MSL, "pk_pack") else e
+            return Fail(msg: e.why)
+        # `tr` 4: the plain attention's 32 queries a threadgroup.
+        k := PkFused(
+            xh: xh,
+            qh: false,
+            tr: 4,
+            mul: ps[0],
+            qkv: ps[1],
+            glu: ps[2],
+            norm: ps[3],
+            attn: ps[4],
+        )
+        f0 := svt_weights(file, svt_shapes())?
+        plain := svt_pipe(dev, false, "svj_mul")?
+        g := svg_open(
+            dev,
+            f0,
+            [dense.Product(tiles: [dense.Tile(p: p, bm: 32, bn: 64, threads: 128, upto: 2147483647)], one: p)],
+            [PkKernels(pack: pack, mul: plain)],
+            [SvgFuse(k: k, att: true, glu: true)],
+        )?
+        svt_matches(f0, g)?
+    fs.remove(file) else return
+
+fn svt_pipe(dev gpu.Device, xh bool, name str) gpu.Pipeline ! Fail
+    dev.pipeline("#define SVJ_X {if xh then "half" else "float"}\n{SVJ_MSL}", name) else e
+        return Fail(msg: "{name}: {e.why}")
 
 ## The passes and the sampler of `g`, the estimator of `wt`, against the CPU's.
 fn svt_matches(wt SvWeights, g SvGpu) ! Fail
@@ -220,3 +275,127 @@ SVT_MSL := """
         gn := g.update(10.0)
         assert((gn - cn).abs() < 0.01 * cn, "{gn} {cn}")
     fs.remove(file) else return
+
+## The kernels of packed_gpu.ail number by number, one threadgroup of 32 threads a tile as theirs.
+SVJ_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    // Row r, column k of a packed matrix.
+    static inline float svj_w(device const half *w, int cols, int r, int k) \{
+        int m = k % 8;
+        int c = r % 8;
+        int lane = ((m & 4) << 2) + ((m & 3) << 1) + (c & 4) * 2 + (c & 3) / 2;
+        return float(w[((r / 32) * (cols / 8) + k / 8) * 256 + r % 32 / 8 * 64 + lane * 2 + c % 2]);
+    }
+    kernel void svj_mul(device const half *w [[buffer(0)]], device const SVJ_X *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &ntok [[buffer(6)]],
+        constant int &wat [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &ostride [[buffer(9)]], constant int &obase [[buffer(10)]],
+        constant int &add [[buffer(11)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + 31) / 32;
+        for (int e = int(tid); e < 1024; e += 32) \{
+            int t = (int(tg) / nrt) * 32 + e / 32;
+            int r = (int(tg) % nrt) * 32 + e % 32;
+            if (t >= ntok || r >= rows) continue;
+            float s = 0.0f;
+            for (int k = 0; k < cols; k++) s += svj_w(w + wat, cols, r, k) * float(x[t * cols + k]);
+            if (hasb != 0) s += bias[r];
+            if (add != 0) s += out[t * ostride + obase + r];
+            out[t * ostride + obase + r] = s;
+        }
+    }
+    kernel void svj_qkv(device const half *w [[buffer(0)]], device const SVJ_X *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *oq [[buffer(3)]], device half *ok [[buffer(4)]], device half *ov [[buffer(5)]], device const float *cs [[buffer(6)]],
+        device const float *sn [[buffer(7)]], constant int &rows [[buffer(8)]], constant int &cols [[buffer(9)]],
+        constant int &ntok [[buffer(10)]], constant int &hasb [[buffer(11)]], constant int &hid [[buffer(12)]], constant int &hd [[buffer(13)]],
+        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + 31) / 32;
+        for (int e = int(tid); e < 512; e += 32) \{
+            int t = (int(tg) / nrt) * 32 + e / 16;
+            int r = (int(tg) % nrt) * 32 + e % 16 * 2;
+            float a = 0.0f;
+            float b = 0.0f;
+            int d = r % hid % hd;
+            if (t < ntok) \{
+                for (int k = 0; k < cols; k++) a += svj_w(w, cols, r, k) * float(x[t * cols + k]);
+                for (int k = 0; k < cols; k++) b += svj_w(w, cols, r + 1, k) * float(x[t * cols + k]);
+                if (hasb != 0) \{
+                    a += bias[r];
+                    b += bias[r + 1];
+                }
+                if (r < 2 * hid) \{
+                    float co = cs[t * (hd / 2) + d / 2];
+                    float si = sn[t * (hd / 2) + d / 2];
+                    float u = a * co - b * si;
+                    b = b * co + a * si;
+                    a = u;
+                }
+            }
+            int f = ((r % hid / hd) * ((ntok + 31) / 32 * 4) + t / 8) * (hd / 8) + d / 8;
+            for (int i = 0; i < 2; i++) \{
+                float y = i == 0 ? a : b;
+                int g = d % 8 + i;
+                // Row and column of the fragment: keys lie with their numbers down and their positions across.
+                int m = r / hid == 1 ? g : t % 8;
+                int c = r / hid == 1 ? t % 8 : g;
+                int at = f * 64 + (((m & 4) << 2) + ((m & 3) << 1) + (c & 4) * 2 + (c & 3) / 2) * 2 + c % 2;
+                if (r / hid == 1) ok[at] = half(y);
+                else if (r / hid == 2) ov[at] = half(y);
+                else if (t < ntok) oq[t * hid + r + i] = y;
+            }
+        }
+    }
+    kernel void svj_glu(device const half *w [[buffer(0)]], device const SVJ_X *x [[buffer(1)]], device SVJ_X *out [[buffer(2)]],
+        constant int &h [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &ntok [[buffer(5)]],
+        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (h + 15) / 16;
+        for (int e = int(tid); e < 512; e += 32) \{
+            int t = (int(tg) / nrt) * 32 + e / 16;
+            int r = (int(tg) % nrt) * 32 + e % 16;
+            if (t >= ntok || int(tg) % nrt * 16 + e % 16 >= h) continue;
+            float a = 0.0f;
+            float b = 0.0f;
+            for (int k = 0; k < cols; k++) a += svj_w(w, cols, r, k) * float(x[t * cols + k]);
+            for (int k = 0; k < cols; k++) b += svj_w(w, cols, r + 16, k) * float(x[t * cols + k]);
+            out[t * h + (int(tg) % nrt) * 16 + e % 16] = SVJ_X(a / (1.0f + exp(-a)) * b);
+        }
+    }
+    kernel void svj_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *md [[buffer(2)]],
+        device SVJ_X *out [[buffer(3)]], constant int &c [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &sc [[buffer(6)]],
+        constant int &sh [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        if (int(t) >= c) return;
+        float s = 0.0f;
+        for (int i = 0; i < c; i++) s += x[int(g) * c + i] * x[int(g) * c + i];
+        int i = int(t);
+        out[int(g) * c + i] = SVJ_X(x[int(g) * c + i] / sqrt(s / float(c) + as_type<float>(epsb)) * w[i] * (1.0f + md[sc + i]) + md[sh + i]);
+    }
+    kernel void svj_attn(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],
+        device SVJ_X *out [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &scale_bits [[buffer(6)]],
+        constant int &hid [[buffer(7)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int hd = hid / nh;
+        int h = int(tg) % nh;
+        int t = int(tg) / nh * 32 + int(tid);
+        if (t >= nt) return;
+        float o[128];
+        for (int d = 0; d < hd; d++) o[d] = 0.0f;
+        float l = 0.0f;
+        float top = -1.0e30f;
+        for (int two = 0; two < 2; two++) \{
+            for (int p = 0; p < nt; p++) \{
+                int f = (h * ((nt + 31) / 32 * 4) + p / 8) * (hd / 8);
+                float s = 0.0f;
+                for (int d = 0; d < hd; d++)
+                    s += q[t * hid + h * hd + d] * float(k[(f + d / 8) * 64 + (((d & 4) << 2) + ((d & 3) << 1) + (p & 4) * 2 + (p & 3) / 2) * 2 + p % 2]);
+                s *= as_type<float>(scale_bits);
+                if (two == 0) \{
+                    top = max(top, s);
+                    continue;
+                }
+                float e = exp(s - top);
+                l += e;
+                for (int d = 0; d < hd; d++)
+                    o[d] += e * float(v[(f + d / 8) * 64 + (((p & 4) << 2) + ((p & 3) << 1) + (d & 4) * 2 + (d & 3) / 2) * 2 + d % 2]);
+            }
+        }
+        for (int d = 0; d < hd; d++) out[t * hid + h * hd + d] = SVJ_X(o[d] / l);
+    }
+"""

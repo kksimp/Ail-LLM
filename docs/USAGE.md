@@ -3272,8 +3272,15 @@ weights rounded to half precision and rearranged on the device (240 MB). On an M
 takes 508 ms with them and 704 ms with `std.gpu.dense`'s (`SV_GPU_PACK=0`), with the same output
 (2026-12-22). `SV_GPU_HALF=1` takes `std.gpu.dense`'s with inputs in half precision too;
 elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
-On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
-`SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
+Two of the packed products end in what follows them: the queries, keys and values are turned and written in the
+fragments the attention reads, and the gated unit is multiplied out. The attention is then one SIMD group a threadgroup that
+reads everything from the device. `SV_GPU_FUSE` changes this: `0` for none of it, or words, `att glu t2 b2` unless given
+(`att` the attention, `glu` the gated unit, `tN` and `bN` the attention's rows of 8 queries, 1 to 4, and fragments of 8 positions a
+block, 2 or 4; `xh`, `qh` and `vh` half precision for the products' inputs, the queries, and the keys and values in
+the attention). On a quiet M2 (2026-12-24, three pairs in turn) a pass over a 10 s clip takes 466 ms, 507 with `0`; the diffusion of a
+whole conversion 14.4 s and 15.6 s; the footprint is 1.24 and 1.31 GB; the waveforms are 56.7 dB apart, and with `glu` alone the same.
+Without `att` the attention on Metal is `std.gpu`'s flash attention over half-precision keys and values;
+`SV_GPU_ATT=f32` takes the single-precision one, which other devices always use (`SV_GPU_FUSE=0 SV_GPU_ATT=f32` on Metal). `convert` and
 `run` put the vocoder (below), the content encoder, the pitch tracker and the length regulator on
 the same device. `SV_PROF=gpu` runs the last pass again with each job alone and prints the
 device time of each kind of job. A window
