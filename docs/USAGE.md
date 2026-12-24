@@ -3124,7 +3124,7 @@ time and then across the bands (8 heads of 16, rotary positions, gated output, G
 feed-forward), a final norm, and a mask per band that multiplies the input spectrum.
 
 ```sh
-./run.sh dereverb MODEL.onnx voice.wav dry.wav
+./run.sh dereverb MODEL.onnx voice.wav dry.wav [--gpu]
 ```
 
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
@@ -3145,6 +3145,16 @@ Speed on 4 x86-64 cores (AVX-512, a shared cloud machine, 2026-12-22), a 6 s voi
 21.8-30.7 s and 2.2 GB for the engine on onnxruntime. Most of what is left is the dense
 product kernel, which works in 256-bit registers.
 
+`--gpu` (`src/media/dereverb_gpu.ail`) runs the network on the GPU, from each band's columns of
+the spectrum to each band's mask; the STFT, the mask and the inverse STFT stay on the CPU, and
+without a GPU that takes the kernels (or when it fails) the CPU path runs, with a line on standard
+error. On Metal the products take the file's half-precision weights, packed ahead into the order the
+SIMD groups read them (`src/media/packed_gpu.ail`; `AIL_AUDIO_GPU=dense`: `std.gpu.dense`, not packed); elsewhere,
+or with `AIL_AUDIO_GPU=plain`, they are `std.gpu.conv`'s plain product in single precision. The sums
+are in the GPU's order: on Mesa's lavapipe (a CPU Vulkan driver) a 6 s voice comes out at 110 dB
+SNR against the CPU path. On an 8 GB M2 (2026-12-24, medians of three rounds in turn) a 20 s voice takes 9.8 s with
+`--gpu` against 27.1 s on the CPU (`dense` 10.6 s, `plain` 13.5 s), with a peak footprint of 907 against 603 MB, and
+comes out at 139 dB against the CPU path.
 
 ## Voice conversion (`seedvc`)
 
@@ -3520,7 +3530,7 @@ from its PyTorch file by `pt2st` (below; no Python); the tokenizer is the folder
 
 ```sh
 ./run.sh pt2st MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
-./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
+./run.sh clap MODEL_DIR song.wav [--prompts prompts.json] [--gpu]
 ```
 
 It prints the engine's JSON line: up to three 10 s clips (at 20, 45 and 70 % of a song longer
@@ -3545,6 +3555,14 @@ Speed on 4 x86-64 cores (AVX-512), three clips: the whole run 2.3-2.5 s, PyTorch
 (1.3 s limited to AVX2); the audio side 1.2 s, PyTorch 0.49-0.64 s (0.62-0.76 s with AVX2),
 where the gap is the thin products of the first stages (128 and 256 inputs a token). Peak
 memory 0.97 GB, PyTorch 1.25 GB.
+
+`--gpu` (`src/media/clap_gpu.ail`) runs both encoders on the GPU; the features, the embeddings and
+the two projection heads stay on the CPU, and it falls back to the CPU path as `dereverb --gpu` does.
+Metal takes the products in half precision, packed as for `dereverb --gpu`; elsewhere and with `AIL_AUDIO_GPU=plain`
+in single. On lavapipe (single precision) every score is within 7e-7 of the CPU path's and the JSON
+is the same on two test songs. On an M2 in half precision the tags and effects are the CPU path's on two clips and no
+score moves by more than 0.01; its speed there is not measured yet.
+
 ## Word alignment (`fa-serve`)
 
 `fa-serve` is the music engine's fine word aligner (`engine/fa.py`; `src/media/w2v.ail`,
@@ -3815,7 +3833,9 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 |---|---|
 | `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
 | `ace-synth-parts` | `ace-synth --parts` writes each decoded window as it is made, with a `[Part]` line for each |
+| `clap-gpu` | `clap --gpu` |
 | `demucs-gpu` | `demucs --gpu` |
+| `dereverb-gpu` | `dereverb --gpu` |
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |

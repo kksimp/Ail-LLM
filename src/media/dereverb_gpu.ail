@@ -1,0 +1,295 @@
+# `dereverb --gpu`: the network on the GPU from each band's columns to each band's mask output: the maps and the
+# GELU of small_audio_gpu.ail and the kernels of `DRG_MSL` (the rotary queries, keys and gates, and the attention
+# of all of a block's sequences and heads in one job). The STFT, the gathering of each band's columns, the mask's
+# gate and its application and the inverse STFT stay on the CPU. f32 sums in the GPU's order.
+use std.gpu
+use std.time
+
+## A block's maps, gate bias and rotary tables on the device.
+struct DrgLayer
+    seq int
+    qkvg SaGLin
+    out SaGLin
+    ff1 SaGLin
+    ff2 SaGLin
+    gate_b gpu.Buffer
+    cos gpu.Buffer
+    sin gpu.Buffer
+
+struct DrgMask
+    w int
+    l1 SaGLin
+    l2 SaGLin
+    l3 SaGLin
+
+struct DrGpu
+    sg SaGpu
+    split gpu.Pipeline
+    att gpu.Pipeline
+    tanh gpu.Pipeline
+    bands List[SaGLin]
+    layers List[DrgLayer]
+    masks List[DrgMask]
+    gamma gpu.Buffer
+    nt int
+    nb int
+    ## Each band's gathered columns, and their rows divided by their lengths.
+    v List[gpu.Buffer]
+    vn List[gpu.Buffer]
+    ## Token by token: the block's input and output, a normed copy, the queries-to-gates row, queries, keys, values,
+    ## gates, the attention and the feed-forward's middle.
+    x gpu.Buffer
+    n1 gpu.Buffer
+    qg gpu.Buffer
+    q gpu.Buffer
+    k gpu.Buffer
+    val gpu.Buffer
+    gate gpu.Buffer
+    attn gpu.Buffer
+    f gpu.Buffer
+    ## The final norm, and each band's mask layers.
+    xn gpu.Buffer
+    h1 gpu.Buffer
+    h2 gpu.Buffer
+    o List[gpu.Buffer]
+
+fn drg_open(m Dereverb) DrGpu ! Fail
+    sg := sa_gpu_open()?
+    dev := sg.dev
+    lib := dev.library(DRG_MSL) else e
+        return sa_gerr(e)
+    nt := m.frames
+    nb := m.bands.len()
+    n := nb * nt
+    mut bands := List[SaGLin]()
+    mut v := List[gpu.Buffer]()
+    mut vn := List[gpu.Buffer]()
+    for b in m.bands
+        bands.push(sg.upload(b.lin)?)
+        v.push(sa_gbuf(dev, nt * b.cols.len())?)
+        vn.push(sa_gbuf(dev, nt * b.cols.len())?)
+    mut layers := List[DrgLayer]()
+    for l in m.layers
+        layers.push(DrgLayer(
+            seq: l.seq,
+            qkvg: sg.upload(l.qkvg)?,
+            out: sg.upload(l.out)?,
+            ff1: sg.upload(l.ff1)?,
+            ff2: sg.upload(l.ff2)?,
+            gate_b: sa_gvec(dev, l.gate_b)?,
+            cos: sa_gvec(dev, l.cos)?,
+            sin: sa_gvec(dev, l.sin)?,
+        ))
+    mut masks := List[DrgMask]()
+    mut o := List[gpu.Buffer]()
+    for mk in m.masks
+        masks.push(DrgMask(w: mk.w, l1: sg.upload(mk.l1)?, l2: sg.upload(mk.l2)?, l3: sg.upload(mk.l3)?))
+        o.push(sa_gbuf(dev, nt * mk.l3.rows)?)
+    DrGpu(
+        sg: sg,
+        split: sa_gpipe(lib, dev, "drg_split")?,
+        att: sa_gpipe(lib, dev, "drg_att")?,
+        tanh: sa_gpipe(lib, dev, "drg_tanh")?,
+        bands: bands,
+        layers: layers,
+        masks: masks,
+        gamma: sa_gvec(dev, m.gamma)?,
+        nt: nt,
+        nb: nb,
+        v: v,
+        vn: vn,
+        x: sa_gbuf(dev, n * DR_DIM)?,
+        n1: sa_gbuf(dev, n * DR_DIM)?,
+        qg: sa_gbuf(dev, n * (3 * DR_DIM + DR_HEADS))?,
+        q: sa_gbuf(dev, n * DR_DIM)?,
+        k: sa_gbuf(dev, n * DR_DIM)?,
+        val: sa_gbuf(dev, n * DR_DIM)?,
+        gate: sa_gbuf(dev, n * DR_HEADS)?,
+        attn: sa_gbuf(dev, n * DR_DIM)?,
+        f: sa_gbuf(dev, n * 512)?,
+        xn: sa_gbuf(dev, n * DR_DIM)?,
+        h1: sa_gbuf(dev, nt * 512)?,
+        h2: sa_gbuf(dev, nt * 512)?,
+        o: o,
+    )
+
+## One block's jobs: attention along time (`l.seq` the frames) or along the bands, then the feed-forward, each
+## added to `x`.
+fn DrGpu.block(self, l DrgLayer) List[gpu.Job]
+    sg := self.sg
+    nt := self.nt
+    nb := self.nb
+    n := nb * nt
+    along := if l.seq == nt then 1 else 0
+    nseq := if along == 1 then nb else nt
+    len := l.seq
+    mut js := [
+        sg.l2rows(self.x, 0, self.n1, DR_DIM, n, DR_EPS, sg.none, false),
+        sg.lin(l.qkvg, self.n1, self.qg, n, false),
+        gpu.Job(
+            p: self.split,
+            bufs: [self.qg, l.cos, l.sin, l.gate_b, self.q, self.k, self.val, self.gate],
+            consts: [nt, along],
+            n: n * DR_HEADS,
+        ),
+        gpu.Job(
+            p: self.att,
+            bufs: [self.q, self.k, self.val, self.gate, self.attn],
+            consts: [nt, along, len],
+            n: nseq * DR_HEADS * ((len + 31) / 32) * 32,
+            tg: 32,
+        ),
+        sg.lin(l.out, self.attn, self.x, n, true),
+        sg.l2rows(self.x, 0, self.n1, DR_DIM, n, DR_EPS, sg.none, false),
+    ]
+    js.extend(sg.lin_gelu(l.ff1, self.n1, self.f, n))
+    js.push(sg.lin(l.ff2, self.f, self.x, n, true))
+    js
+
+## Each band's mask layers' output (`[t][2 w]`) from its gathered columns (`cols[b]`, `[t][width]`).
+fn DrGpu.run(self, cols List[List[float]]) List[List[float]] ! Fail
+    sg := self.sg
+    nt := self.nt
+    nb := self.nb
+    mut split := List[gpu.Job]()
+    for b in 0..nb
+        self.v[b].write_f32(cols[b])
+        wd := self.bands[b].cols
+        split.push(sg.l2rows(self.v[b], 0, self.vn[b], wd, nt, DR_EPS, sg.none, false))
+        split.push(sg.lin_at(self.bands[b], self.vn[b], 0, self.x, b * nt, nt, false))
+    mut chunks := [split]
+    for l in self.layers
+        chunks.push(self.block(l))
+    mut tail := [sg.l2rows(self.x, 0, self.xn, DR_DIM, nb * nt, DR_EPS, self.gamma, true)]
+    chunks.push(tail)
+    for b in 0..nb
+        mk := self.masks[b]
+        n1 := nt * mk.l1.rows
+        n2 := nt * mk.l2.rows
+        chunks.push([
+            sg.lin_at(mk.l1, self.xn, b * nt, self.h1, 0, nt, false),
+            gpu.Job(p: self.tanh, bufs: [self.h1], consts: [n1], n: n1),
+            sg.lin(mk.l2, self.h1, self.h2, nt, false),
+            gpu.Job(p: self.tanh, bufs: [self.h2], consts: [n2], n: n2),
+            sg.lin(mk.l3, self.h2, self.o[b], nt, false),
+        ])
+    sa_grun(sg.dev, chunks)?
+    [self.o[b].read_f32(nt * self.masks[b].l3.rows) for b in 0..nb]
+
+DRG_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // A thread a token and head: from the token's row of 3 * 128 + 8 numbers, the head's query and key turned by the
+    // rotary table's row (the token's frame along time, else its band), its values, and its gate.
+    kernel void drg_split(device const float *g [[buffer(0)]], device const float *cs [[buffer(1)]],
+        device const float *sn [[buffer(2)]], device const float *gb [[buffer(3)]], device float *q [[buffer(4)]],
+        device float *k [[buffer(5)]], device float *v [[buffer(6)]], device float *gate [[buffer(7)]],
+        constant int &nt [[buffer(8)]], constant int &along [[buffer(9)]], uint i [[thread_position_in_grid]]) \{
+        int h = int(i) % 8;
+        int tok = int(i) / 8;
+        int p = along != 0 ? tok % nt : tok / nt;
+        long r = long(tok) * 392L;
+        long o = long(tok) * 128L + long(16 * h);
+        for (int d = 0; d < 16; d++) \{
+            float c = cs[p * 16 + d];
+            float s = sn[p * 16 + d];
+            int other = d < 8 ? d + 8 : d - 8;
+            float sign = d < 8 ? -1.0f : 1.0f;
+            q[o + long(d)] = g[r + long(16 * h + d)] * c + sign * g[r + long(16 * h + other)] * s;
+            k[o + long(d)] = g[r + long(128 + 16 * h + d)] * c + sign * g[r + long(128 + 16 * h + other)] * s;
+            v[o + long(d)] = g[r + long(256 + 16 * h + d)];
+        }
+        gate[long(tok) * 8L + long(h)] = 1.0f / (1.0f + exp(-(g[r + long(384 + h)] + gb[h])));
+    }
+
+    // A threadgroup of 32 queries of one head of one sequence (along time a band's frames, else a frame's bands):
+    // 32 keys and values at a time through threadgroup memory, a softmax that rescales as its largest score grows,
+    // the result times the query token's gate for the head.
+    kernel void drg_att(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+        device const float *v [[buffer(2)]], device const float *gate [[buffer(3)]], device float *out [[buffer(4)]],
+        constant int &nt [[buffer(5)]], constant int &along [[buffer(6)]], constant int &len [[buffer(7)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        threadgroup float4 kt[128];
+        threadgroup float4 vt[128];
+        int nq = (len + 31) / 32;
+        int blk = int(g) % nq;
+        int h = (int(g) / nq) % 8;
+        int s = int(g) / (nq * 8);
+        int b0 = along != 0 ? s * nt : s;
+        int st = along != 0 ? 1 : nt;
+        int p = blk * 32 + int(t);
+        int tok = b0 + (p < len ? p : 0) * st;
+        long qa = long(tok) * 128L + long(16 * h);
+        float4 q0 = float4(q[qa], q[qa + 1], q[qa + 2], q[qa + 3]);
+        float4 q1 = float4(q[qa + 4], q[qa + 5], q[qa + 6], q[qa + 7]);
+        float4 q2 = float4(q[qa + 8], q[qa + 9], q[qa + 10], q[qa + 11]);
+        float4 q3 = float4(q[qa + 12], q[qa + 13], q[qa + 14], q[qa + 15]);
+        float4 o0 = float4(0.0f);
+        float4 o1 = float4(0.0f);
+        float4 o2 = float4(0.0f);
+        float4 o3 = float4(0.0f);
+        float m = -3.0e38f;
+        float z = 0.0f;
+        for (int j0 = 0; j0 < len; j0 += 32) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // 128 groups of four of each tile, four a thread
+            for (int e = int(t); e < 128; e += 32) \{
+                int kp = j0 + e / 4;
+                float4 a = float4(0.0f);
+                float4 bb = float4(0.0f);
+                if (kp < len) \{
+                    long ka = long(b0 + kp * st) * 128L + long(16 * h + 4 * (e % 4));
+                    a = float4(k[ka], k[ka + 1], k[ka + 2], k[ka + 3]);
+                    bb = float4(v[ka], v[ka + 1], v[ka + 2], v[ka + 3]);
+                }
+                kt[e] = a;
+                vt[e] = bb;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int cnt = min(32, len - j0);
+            float sc[32];
+            float mx = -3.0e38f;
+            for (int j = 0; j < cnt; j++) \{
+                float d = dot(q0, kt[4 * j]) + dot(q1, kt[4 * j + 1]) + dot(q2, kt[4 * j + 2]) + dot(q3, kt[4 * j + 3]);
+                sc[j] = d;
+                mx = max(mx, d);
+            }
+            float mn = max(m, mx);
+            float a = exp(m - mn);
+            z = z * a;
+            o0 *= a;
+            o1 *= a;
+            o2 *= a;
+            o3 *= a;
+            m = mn;
+            for (int j = 0; j < cnt; j++) \{
+                float w = exp(sc[j] - mn);
+                z += w;
+                o0 += w * vt[4 * j];
+                o1 += w * vt[4 * j + 1];
+                o2 += w * vt[4 * j + 2];
+                o3 += w * vt[4 * j + 3];
+            }
+        }
+        if (p >= len) return;
+        float gt = gate[long(tok) * 8L + long(h)] / z;
+        o0 *= gt;
+        o1 *= gt;
+        o2 *= gt;
+        o3 *= gt;
+        for (int c = 0; c < 4; c++) \{
+            out[qa + c] = o0[c];
+            out[qa + 4 + c] = o1[c];
+            out[qa + 8 + c] = o2[c];
+            out[qa + 12 + c] = o3[c];
+        }
+    }
+
+    kernel void drg_tanh(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] = tanh(x[i]);
+    }
+"""
