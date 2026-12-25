@@ -120,11 +120,11 @@ pub struct RwkvLayerState
     ## feature, the head's rows; RWKV 7 on the CPU, `wkv7_head`): a prefix
     ## file and the GPU hold them by rows.
     cols bool = false
-    ## Each head's matrix by columns in a cell of its own (RWKV 7's one-token
-    ## step on the CPU, `wkv7_heads`), `s` then empty: the heads come back
-    ## from the pool and are kept as they are, not copied into one list
+    ## Each head's matrix by columns on its own (RWKV 7's one-token
+    ## step on the CPU, `wkv7_heads`), `s` then empty: each head's task writes
+    ## its own, and they are kept as they are, not copied into one list
     ## (1 MB a layer on the main thread). `wkv_flat` gives them as `s`.
-    heads List[ref WkvCols] = []
+    heads List[WkvCols] = []
 
 ## A head's wkv matrix by columns (`RwkvLayerState.heads`).
 pub struct WkvCols
@@ -139,8 +139,9 @@ pub fn rwkv_bytes(c Cache) int
     for st in c.rwkv.concat(c.rwkv_cp)
         for i in 0..st.layers.len()
             n += 8 * (st.layers[i].att.len() + st.layers[i].ffn.len() + st.layers[i].s.len())
-            for h in st.layers[i].heads
-                n += 8 * h.v.len() + 4 * h.v32.len()
+            # By index: a loop over the heads themselves would copy them.
+            for h in 0..st.layers[i].heads.len()
+                n += 8 * st.layers[i].heads[h].v.len() + 4 * st.layers[i].heads[h].v32.len()
     n
 
 ## A layer's wkv matrices as one list (`RwkvLayerState.s`), its heads'
@@ -149,12 +150,12 @@ pub fn wkv_flat(l RwkvLayerState) List[float]
     if l.heads.is_empty()
         return l.s
     mut out := List[float]()
-    for hc in l.heads
-        if hc.v32.is_empty()
-            out.extend(hc.v)
+    for h in 0..l.heads.len()
+        if l.heads[h].v32.is_empty()
+            out.extend(l.heads[h].v)
         else
-            for x in hc.v32
-                out.push(x.to_float())
+            for i in 0..l.heads[h].v32.len()
+                out.push(l.heads[h].v32[i].to_float())
     out
 
 ## Every layer's state after some position. On the GPU (grec.ail) the
@@ -757,7 +758,7 @@ fn time_mix7(
     li int,
     prev ref RwkvState,
     keep List[bool],
-)(List[List[float]], List[List[float]], List[ref WkvCols], List[List[float]])
+)(List[List[float]], List[List[float]], List[WkvCols], List[List[float]])
     dim := m.cfg.dim
     nt := xa.len()
     n := r.hs
@@ -853,7 +854,7 @@ fn time_mix7(
     # Every token's wkv: on the device in one run, else here in order.
     mut wy := List[List[float]]()
     mut ss := List[List[float]]()
-    mut s1 := List[ref WkvCols]()
+    mut s1 := List[WkvCols]()
     if gr := m.grec
         for t in 0..nt
             ins.extend(rq[t])
@@ -874,21 +875,25 @@ fn time_mix7(
         wy = [wkv_out(heads, t, r.nh * n) par for t in 0..nt]
         ss = wkv_kept(heads, keep, r.nh * n * n)
     else
-        # One token: each head reads its columns of the state (its cell, or
-        # the layer's list lent from the cell; on vectors, `wkv7_head`) and
-        # its new columns stay in a cell of their own (`RwkvLayerState.heads`).
+        # One token: each head reads its columns of the state (its own list, or
+        # the layer's, lent; on vectors, `wkv7_head`) and writes its new
+        # columns into its own of `s1` (`RwkvLayerState.heads`).
         pc := prev.layers[li].cols
-        heads := if r.f32 then [
-            wkv7_head32(prev, li, pc, rq[0], ws[0], ks[0], vs[0], kks[0], aas[0], h, n) par
-            for h in 0..r.nh
-        ] else wkv7_heads(prev, li, pc, rq[0], ws[0], ks[0], vs[0], kks[0], aas[0], r.nh, n)
-        mut o1 := List[float]()
-        o1.reserve(r.nh * n)
-        for h in 0..r.nh
-            hy, hc := heads[h]
-            o1.extend(hy)
-            s1.push(hc)
-        wy.push(o1)
+        s1 = [WkvCols(v: []) for _h in 0..r.nh]
+        hy := if r.f32 then wkv7_heads32(
+            mut s1,
+            prev,
+            li,
+            pc,
+            rq[0],
+            ws[0],
+            ks[0],
+            vs[0],
+            kks[0],
+            aas[0],
+            n,
+        ) else wkv7_heads(mut s1, prev, li, pc, rq[0], ws[0], ks[0], vs[0], kks[0], aas[0], n)
+        wy.push(hy.flatten())
     mut ys := List[List[float]]()
     if pt
         ys = [tm7_y(r, l, wy[t], rq[t], vs[t], ks[t], hg2, t) par for t in 0..nt]
@@ -1037,7 +1042,7 @@ fn time_mix(
     li int,
     prev ref RwkvState,
     keep List[bool],
-)(List[List[float]], List[List[float]], List[ref WkvCols], List[List[float]])
+)(List[List[float]], List[List[float]], List[WkvCols], List[List[float]])
     if r.v7
         return time_mix7(m, r, l, xa, att0, vf, li, prev, keep)
     y6, ss, s1 := time_mix6(m, r, l, xa, att0, li, prev, keep)
@@ -1065,8 +1070,9 @@ fn rk_head(k List[float], r List[float], rk List[float], at int, n int) float
     t
 
 ## `wkv7_head` of every head of layer `li` of `st`, on the pool: each
-## head's outputs and new columns in a cell.
+## head's outputs, its new columns in `cs`.
 fn wkv7_heads(
+    mut cs List[WkvCols],
     st ref RwkvState,
     li int,
     cols bool,
@@ -1076,19 +1082,19 @@ fn wkv7_heads(
     v List[float],
     kk List[float],
     a List[float],
-    nh int,
     n int,
-) List[(List[float], ref WkvCols)]
+) List[List[float]]
     if st.layers[li].heads.is_empty()
-        return wkv7_heads_flat(mut st.layers[li].s, cols, r, w, k, v, kk, a, nh, n)
+        return wkv7_heads_flat(mut cs, mut st.layers[li].s, cols, r, w, k, v, kk, a, n)
     if not st.layers[li].heads[0].v32.is_empty()
         # Singles from `Rwkv.f32` (the mode since switched off): as doubles.
         mut all := wkv_flat(st.layers[li])
-        return wkv7_heads_flat(mut all, true, r, w, k, v, kk, a, nh, n)
-    [wkv7_head_cell(st.layers[li].heads[h], r, w, k, v, kk, a, h, n) par for h in 0..nh]
+        return wkv7_heads_flat(mut cs, mut all, true, r, w, k, v, kk, a, n)
+    wkv7_heads_own(mut cs, mut st.layers[li].heads, r, w, k, v, kk, a, n)
 
-## `wkv7_head` of every head of one list `s` (lent from the cell, no copy).
+## `wkv7_head` of every head of one list `s` (lent, no copy).
 fn wkv7_heads_flat(
+    mut cs List[WkvCols],
     mut s List[float],
     cols bool,
     r List[float],
@@ -1097,14 +1103,37 @@ fn wkv7_heads_flat(
     v List[float],
     kk List[float],
     a List[float],
-    nh int,
     n int,
-) List[(List[float], ref WkvCols)]
-    [wkv7_head(s, cols, r, w, k, v, kk, a, h, n) par for h in 0..nh]
+) List[List[float]]
+    nh := cs.len()
+    mut ys := [List[float]() for _h in 0..nh]
+    par for h in 0..nh
+        ys[h] = wkv7_head(mut cs[h], s, cols, r, w, k, v, kk, a, h, n)
+    ys
 
-## `wkv7_head` of head `h` from its own cell of columns (lent, no copy).
-fn wkv7_head_cell(
-    pv ref WkvCols,
+## `wkv7_head` of every head from its own columns in `olds` (`mut` only so
+## that they are lent, not copied).
+fn wkv7_heads_own(
+    mut cs List[WkvCols],
+    mut olds List[WkvCols],
+    r List[float],
+    w List[float],
+    k List[float],
+    v List[float],
+    kk List[float],
+    a List[float],
+    n int,
+) List[List[float]]
+    nh := cs.len()
+    mut ys := [List[float]() for _h in 0..nh]
+    par for h in 0..nh
+        ys[h] = wkv7_head_own(mut cs[h], olds[h].v, r, w, k, v, kk, a, h, n)
+    ys
+
+## `wkv7_head` of head `h` from its own columns `old`.
+fn wkv7_head_own(
+    mut c WkvCols,
+    old List[float],
     r List[float],
     w List[float],
     k List[float],
@@ -1113,22 +1142,24 @@ fn wkv7_head_cell(
     a List[float],
     h int,
     n int,
-)(List[float], ref WkvCols)
+) List[float]
     mut ns := List[float]()
     ns.reserve(n * n)
     mut sa := [0.0 for _i in 0..n]
     mut y := [0.0 for _i in 0..n]
     mut col := [0.0 for _i in 0..n]
-    wkv7_from(mut ns, mut sa, mut y, mut col, mut pv.v, 0, r, w, k, v, kk, a, h * n)
-    (y, ref WkvCols(v: ns))
+    wkv7_from(mut ns, mut sa, mut y, mut col, old, 0, r, w, k, v, kk, a, h * n)
+    c.v = ns
+    y
 
 ## ggml's `rwkv_wkv7` for head `h` of the layer's state `old`: with `S` the
 ## head's state (row `i` the value's feature, column `j` the key's), `sa = S
 ## a` for `a = -kk` and `S' = S diag(w) + v k^T + sa b^T` for `b = kk * a`;
-## the output `S' r`, and `S'` by columns. Each column's step runs on
+## the output `S' r`, and `S'` by columns in `c`. Each column's step runs on
 ## vectors over the rows (`wkv7_from`), each row's sums still added column
 ## after column, so the bits are those of the rows one at a time.
 fn wkv7_head(
+    mut c WkvCols,
     old List[float],
     cols bool,
     r List[float],
@@ -1139,7 +1170,7 @@ fn wkv7_head(
     a List[float],
     h int,
     n int,
-)(List[float], ref WkvCols)
+) List[float]
     mut ns := List[float]()
     ns.reserve(n * n)
     mut sa := [0.0 for _i in 0..n]
@@ -1147,12 +1178,13 @@ fn wkv7_head(
     mut col := [0.0 for _i in 0..n]
     sb := h * n * n
     if cols
-        mut o := old[sb..sb + n * n]
-        wkv7_from(mut ns, mut sa, mut y, mut col, mut o, 0, r, w, k, v, kk, a, h * n)
+        o := old[sb..sb + n * n]
+        wkv7_from(mut ns, mut sa, mut y, mut col, o, 0, r, w, k, v, kk, a, h * n)
     else
-        mut tr := wkv_turn(old[sb..sb + n * n], n)
-        wkv7_from(mut ns, mut sa, mut y, mut col, mut tr, 0, r, w, k, v, kk, a, h * n)
-    (y, ref WkvCols(v: ns))
+        tr := wkv_turn(old[sb..sb + n * n], n)
+        wkv7_from(mut ns, mut sa, mut y, mut col, tr, 0, r, w, k, v, kk, a, h * n)
+    c.v = ns
+    y
 
 ## One token of a head (`wkv7_head`) from its columns at `sb` of `old` into
 ## `ns` (`sa`, `y` and `col` at 0, a row each); its outputs left in `y`.
@@ -1162,7 +1194,7 @@ fn wkv7_from(
     mut sa List[float],
     mut y List[float],
     mut col List[float],
-    mut old List[float],
+    old List[float],
     sb int,
     r List[float],
     w List[float],
@@ -1279,12 +1311,12 @@ fn wkv7_run(
 ) WkvHead
     base := h * n
     sb := h * n * n
-    hs := st.layers[li].heads
-    mut s := if hs.is_empty() then st.layers[li].s[sb..sb + n * n] else hs[h].v
-    if hs.is_empty() and not st.layers[li].cols
+    own := not st.layers[li].heads.is_empty()
+    mut s := if own then st.layers[li].heads[h].v else st.layers[li].s[sb..sb + n * n]
+    if not own and not st.layers[li].cols
         s = wkv_turn(s, n)
-    if not hs.is_empty() and not hs[h].v32.is_empty()
-        s = [x.to_float() for x in hs[h].v32]
+    if own and not st.layers[li].heads[h].v32.is_empty()
+        s = [st.layers[li].heads[h].v32[i].to_float() for i in 0..n * n]
     mut os := List[List[float]]()
     mut sts := List[List[float]]()
     mut sa := [0.0 for _i in 0..n]
@@ -1300,17 +1332,16 @@ fn wkv7_run(
 ## cell's singles as they are, else its doubles rounded (exact for numbers
 ## the single-precision steps made).
 fn wkv_cols32(st ref RwkvState, li int, cols bool, h int, n int) List[f32]
-    hs := st.layers[li].heads
     # Room for `wkv7_tok32`'s `2 * n` after the state, so that its pushes
     # do not move it; a new list, so that stepping it in place copies nothing.
     mut o := List[f32]()
     o.reserve(n * n + 2 * n)
-    if not hs.is_empty()
-        if not hs[h].v32.is_empty()
-            o.extend(hs[h].v32)
+    if not st.layers[li].heads.is_empty()
+        if not st.layers[li].heads[h].v32.is_empty()
+            o.extend(st.layers[li].heads[h].v32)
             return o
-        for i in 0..hs[h].v.len()
-            o.push(hs[h].v[i].to_f32())
+        for i in 0..st.layers[li].heads[h].v.len()
+            o.push(st.layers[li].heads[h].v[i].to_f32())
         return o
     sb := h * n * n
     if cols
@@ -1365,8 +1396,7 @@ fn wkv7_run32(
     n int,
 ) WkvHead
     base := h * n
-    hs := st.layers[li].heads
-    mut s := wkv_cols32(st, li, st.layers[li].cols or not hs.is_empty(), h, n)
+    mut s := wkv_cols32(st, li, st.layers[li].cols or not st.layers[li].heads.is_empty(), h, n)
     ss := n * n
     for _i in 0..2 * n
         s.push(0.0.to_f32())
@@ -1381,9 +1411,9 @@ fn wkv7_run32(
     WkvHead(o: os, sts: sts)
 
 ## One token of head `h` of layer `li` in single precision (`Rwkv.f32`):
-## its outputs and its new columns in a cell of their own, the numbers of
-## `wkv7_run32`.
+## its outputs, its new columns in `c`, the numbers of `wkv7_run32`.
 fn wkv7_head32(
+    mut c WkvCols,
     st ref RwkvState,
     li int,
     cols bool,
@@ -1395,9 +1425,8 @@ fn wkv7_head32(
     a List[float],
     h int,
     n int,
-)(List[float], ref WkvCols)
-    hs := st.layers[li].heads
-    mut s := wkv_cols32(st, li, cols or not hs.is_empty(), h, n)
+) List[float]
+    mut s := wkv_cols32(st, li, cols or not st.layers[li].heads.is_empty(), h, n)
     ss := n * n
     for _i in 0..2 * n
         s.push(0.0.to_f32())
@@ -1406,7 +1435,29 @@ fn wkv7_head32(
     y := [s[ss + n + i].to_float() for i in 0..n]
     for _i in 0..2 * n
         s.pop()
-    (y, ref WkvCols(v: [], v32: s))
+    c.v32 = s
+    y
+
+## `wkv7_head32` of every head on the pool: each head's outputs, its new
+## columns in `cs`.
+fn wkv7_heads32(
+    mut cs List[WkvCols],
+    st ref RwkvState,
+    li int,
+    cols bool,
+    r List[float],
+    w List[float],
+    k List[float],
+    v List[float],
+    kk List[float],
+    a List[float],
+    n int,
+) List[List[float]]
+    nh := cs.len()
+    mut ys := [List[float]() for _h in 0..nh]
+    par for h in 0..nh
+        ys[h] = wkv7_head32(mut cs[h], st, li, cols, r, w, k, v, kk, a, h, n)
+    ys
 
 ## A head's numbers for one `wkv7` call (type.coll.42) in singles, a row
 ## each, reused from token to token.
@@ -1501,7 +1552,7 @@ fn time_mix6(
     li int,
     prev ref RwkvState,
     keep List[bool],
-)(List[List[float]], List[List[float]], List[ref WkvCols])
+)(List[List[float]], List[List[float]], List[WkvCols])
     dim := m.cfg.dim
     nt := xa.len()
     n := r.hs
@@ -1540,7 +1591,7 @@ fn time_mix6(
         kq = [tm6_k(kq[t], ws[t]) par for t in 0..nt]
     mut wy := List[List[float]]()
     mut ss := List[List[float]]()
-    mut s1 := List[ref WkvCols]()
+    mut s1 := List[WkvCols]()
     if gr := m.grec
         mut ins := List[float]()
         for t in 0..nt
@@ -1560,18 +1611,10 @@ fn time_mix6(
         wy = [wkv_out(heads, t, r.nh * n) par for t in 0..nt]
         ss = wkv_kept(heads, keep, r.nh * n * n)
     else
-        # One token: each head's new state stays in a cell of its own.
-        heads := [
-            wkv6_one(prev, li, rq[0], ws[0], kq[0], vq[0], l.first, scale, h, n) par
-            for h in 0..r.nh
-        ]
-        mut o1 := List[float]()
-        o1.reserve(r.nh * n)
-        for h in 0..r.nh
-            hy, hc := heads[h]
-            o1.extend(hy)
-            s1.push(hc)
-        wy.push(o1)
+        # One token: each head writes its new state into its own of `s1`.
+        s1 = [WkvCols(v: []) for _h in 0..r.nh]
+        hy := wkv6_heads(mut s1, prev, li, rq[0], ws[0], kq[0], vq[0], l.first, scale, n)
+        wy.push(hy.flatten())
     if pt
         return (mk(m, l.o, [tm6_y(r, l, wy[t], gq[t]) par for t in 0..nt]), ss, s1)
     mut src := List[List[List[float]]]()
@@ -1671,8 +1714,7 @@ fn wkv6_run(
     n int,
 ) WkvHead
     sb := h * n * n
-    hs := st.layers[li].heads
-    mut s := if hs.is_empty() then st.layers[li].s[sb..sb + n * n] else hs[h].v
+    mut s := if st.layers[li].heads.is_empty() then st.layers[li].s[sb..sb + n * n] else st.layers[li].heads[h].v
     mut os := List[List[float]]()
     mut sts := List[List[float]]()
     mut y := [0.0 for _i in 0..n]
@@ -1686,8 +1728,29 @@ fn wkv6_run(
             sts.push(s)
     WkvHead(o: os, sts: sts)
 
-## `wkv6_run` of one token: its outputs and the head's new state in a cell.
+## `wkv6_one` of every head on the pool: each head's outputs, its new state
+## in `cs`.
+fn wkv6_heads(
+    mut cs List[WkvCols],
+    st ref RwkvState,
+    li int,
+    r List[float],
+    w List[float],
+    k List[float],
+    v List[float],
+    u List[float],
+    scale float,
+    n int,
+) List[List[float]]
+    nh := cs.len()
+    mut ys := [List[float]() for _h in 0..nh]
+    par for h in 0..nh
+        ys[h] = wkv6_one(mut cs[h], st, li, r, w, k, v, u, scale, h, n)
+    ys
+
+## `wkv6_run` of one token: its outputs, the head's new state in `c`.
 fn wkv6_one(
+    mut c WkvCols,
     st ref RwkvState,
     li int,
     r List[float],
@@ -1698,16 +1761,16 @@ fn wkv6_one(
     scale float,
     h int,
     n int,
-)(List[float], ref WkvCols)
+) List[float]
     sb := h * n * n
-    hs := st.layers[li].heads
-    mut s := if hs.is_empty() then st.layers[li].s[sb..sb + n * n] else hs[h].v
+    mut s := if st.layers[li].heads.is_empty() then st.layers[li].s[sb..sb + n * n] else st.layers[li].heads[h].v
     mut y := [0.0 for _i in 0..n]
     if u.is_empty()
         gla_tok(mut s, mut y, r, w, k, v, scale, h * n)
     else
         wkv6_tok(mut s, mut y, r, w, k, v, u, h * n)
-    (y, ref WkvCols(v: s))
+    c.v = s
+    y
 
 ## Keys or values of `nkv` heads as every head's (ggml's `repeat`: head `h`
 ## reads head `h / (nh / nkv)`); the same list where they are as many.
@@ -1829,7 +1892,8 @@ fn wkv6_row(
             mut ref_s := s0[h * n * n..(h + 1) * n * n]
             mut kept := 0
             for t in 0..nt
-                y, cell := wkv6_one(now, 0, rq[t], ws[t], ks[t], vs[t], u, 0.25, h, n)
+                mut cell := WkvCols(v: [])
+                y := wkv6_one(mut cell, now, 0, rq[t], ws[t], ks[t], vs[t], u, 0.25, h, n)
                 now = ref RwkvState(layers: [RwkvLayerState(
                     att: [],
                     ffn: [],
