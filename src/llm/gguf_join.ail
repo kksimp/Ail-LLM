@@ -1,0 +1,362 @@
+use std.file
+use std.fs
+use std.proc
+
+# A GGUF model split over files (`NAME-00001-of-00003.gguf`, llama.cpp's
+# `llama-gguf-split`). `map_model` maps the parts as one view (`fs.map_all`),
+# which `read_gguf` reads as one model. `gguf_join` makes one file of them,
+# as `llama-gguf-split --merge` does: the first part's metadata without its
+# `split.*` keys, every part's tensors, and the parts' data one after the
+# other.
+
+## The parts' data is copied in pieces of this many bytes.
+JOIN_STEP := 64 * 1024 * 1024
+
+## A part's name taken apart: what is before `-00001-of-00003.gguf`, its
+## number and the parts there are; none for another name.
+fn split_name(path str)(str, int, int)?
+    if not path.ends_with(".gguf")
+        return none
+    cs := path.chars()
+    # "-00001-of-00003.gguf"
+    n := cs.len() - 20
+    if n < 0 or cs[n..n + 1].join("") != "-" or cs[n + 6..n + 10].join("") != "-of-"
+        return none
+    i := cs[n + 1..n + 6].join("").to_int() else return none
+    of := cs[n + 10..n + 15].join("").to_int() else return none
+    (cs[..n].join(""), i, of)
+
+fn part_no(i int) str
+    s := "{i}"
+    "{"00000".slice(0, (5 - s.len()).max(0))}{s}"
+
+## The names of the parts of the model that `path` is a part of; none for a
+## whole model. `path` may name more files of the model after a comma each
+## (`with_shards`): they come after the parts.
+fn split_parts(path str) List[str]
+    more := path.split(",")
+    if more.len() > 1 and not fs.exists(path)
+        own := own_parts(more[0])
+        extra := more[1..]
+        # The one part that may be left out: the table of per-layer
+        # embeddings, given as a file of its own. `read_gguf` counts.
+        table := not [p for p in extra if is_table(p)].is_empty()
+        parts := [p for p in own if not table or fs.exists(p)]
+        return (if parts.is_empty() then [more[0]] else parts).concat(extra)
+    own_parts(path)
+
+fn own_parts(path str) List[str]
+    p := split_name(path) else return []
+    if p.2 < 2
+        return []
+    ["{p.0}-{part_no(k)}-of-{part_no(p.2)}.gguf" for k in 1..p.2 + 1]
+
+## The table of per-layer embeddings (Gemma 4, Gemma 3n), which may come in
+## a file of its own.
+PLE_TABLE := "per_layer_token_embd.weight"
+
+## Whether the file at `path` holds that table and no other tensor.
+fn is_table(path str) bool
+    d := fs.map(path) else return false
+    g := read_gguf(d) else return false
+    g.names == [PLE_TABLE]
+
+## `args` without llama.cpp's `--shard FILE,...` and `--ple FILE,...` (the
+## same option, any number of times): the files go after the first GGUF file
+## that `args` name, a comma before each, as `split_parts` reads them.
+pub fn with_shards(args List[str]) List[str] ! Fail
+    mut out := List[str]()
+    mut more := List[str]()
+    mut i := 0
+    while i < args.len()
+        if args[i] == "--ple" or args[i] == "--shard"
+            if i + 1 >= args.len()
+                return Fail(msg: "{args[i]} takes a GGUF file, or more with commas between them")
+            for p in args[i + 1].split(",")
+                if not is_gguf(p) or not fs.exists(p)
+                    return Fail(msg: "{args[i]}: {p} is not a GGUF file")
+                more.push(p)
+            i += 2
+        else
+            out.push(args[i])
+            i += 1
+    if more.is_empty()
+        return out
+    for k in 0..out.len()
+        if is_gguf(out[k])
+            out[k] = "{out[k]},{more.join(",")}"
+            return out
+    Fail(msg: "--shard adds files to a model that is a GGUF file")
+
+## The GGUF file at `path`, or every part of the model it is a part of as one
+## view (`read_gguf` finds the parts in it).
+pub fn map_model(path str) bytes ! Fail
+    parts := split_parts(path)
+    if parts.is_empty()
+        return fs.map(path) else return Fail(msg: "cannot map {path}")
+    for p in parts
+        if not fs.exists(p)
+            return Fail(msg: "{p} is missing: the model comes in {parts.len()} files, and a split model's parts must lie side by side")
+    fs.map_all(parts) else return Fail(msg: "cannot map the {parts.len()} files of {path}")
+
+## The file at `path`, or the first part of the model it is a part of, for a
+## look at its metadata.
+fn map_head(path str) bytes ! fs.IoError
+    fs.map(first_file(path))
+
+## The file of the model at `path` that has its metadata.
+fn first_file(path str) str
+    parts := split_parts(path)
+    if parts.is_empty() then path else parts[0]
+
+## Why the model at `path` can't be loaded from the header `g`: a part under
+## another name, so the others weren't found; "" for a whole model.
+fn split_why(path str, g Gguf) str
+    n := if v := g.meta.get("split.count") then v.i else 0
+    if n < 2
+        return ""
+    "{path} is one of a model's {n} parts: put them side by side under the names they came with (NAME-00001-of-{part_no(n)}.gguf)"
+
+## What `join_head` takes of one part.
+struct JoinPart
+    ## Its metadata as the file has it, without the `split.*` keys, and how
+    ## many keys that is.
+    meta bytes
+    keys int
+    ## Each tensor's name, shape and type as the file has them, and its
+    ## offset in the part's data.
+    infos List[bytes]
+    offs List[int]
+    ## Where the data starts.
+    base int
+    align int
+
+fn join_part(d bytes) JoinPart ! Fail
+    g := read_gguf(d)?
+    mut r := Rd(d: d, at: 8)
+    nt := r.i64()?
+    nkv := r.i64()?
+    mut meta := List[u8]()
+    mut keys := 0
+    for _k in 0..nkv
+        a := r.at
+        key := r.text()?
+        t := r.u32()?
+        _v := r.value(t)?
+        if not key.starts_with("split.")
+            meta.push_bytes(d[a..r.at])
+            keys += 1
+    mut infos := List[bytes]()
+    mut offs := List[int]()
+    for _t in 0..nt
+        a := r.at
+        r.skip_text()?
+        nd := r.u32()?
+        for _d in 0..nd
+            _n := r.i64()?
+        _ty := r.u32()?
+        infos.push(d[a..r.at])
+        offs.push(r.i64()?)
+    align := if v := g.meta.get("general.alignment") then v.i else 32
+    JoinPart(
+        meta: bytes.from_list(meta),
+        keys: keys,
+        infos: infos,
+        offs: offs,
+        base: (r.at + align - 1) / align * align,
+        align: align,
+    )
+
+## The header of the joined file, up to its data.
+fn join_head(parts List[JoinPart], lens List[int]) bytes ! Fail
+    align := parts[0].align
+    mut nt := 0
+    for p in parts
+        if p.align != align
+            return Fail(msg: "the parts have different alignments ({align} and {p.align})")
+        nt += p.infos.len()
+    mut h := List[u8]()
+    h.push_bytes(b"GGUF")
+    h.push_u32_le(3)
+    h.push_i64_le(nt)
+    h.push_i64_le(parts[0].keys)
+    h.push_bytes(parts[0].meta)
+    mut at := 0
+    for i in 0..parts.len()
+        for j in 0..parts[i].infos.len()
+            h.push_bytes(parts[i].infos[j])
+            h.push_i64_le(at + parts[i].offs[j])
+        at += join_pad(lens[i] - parts[i].base, align)
+    while h.len() % align != 0
+        h.push_u8(0)
+    bytes.from_list(h)
+
+fn join_pad(n int, align int) int
+    (n.max(0) + align - 1) / align * align
+
+## Joins the parts of the model whose first part is `first` into the new
+## file `out`; returns what it wrote, for a person.
+pub fn gguf_join(first str, out str) str ! Fail
+    pre, i, of := split_name(first) else return Fail(msg: "{first}: not the first part of a split model (NAME-00001-of-0000N.gguf)")
+    if i != 1
+        return Fail(msg: "{first} is part {i}: give the first part")
+    if fs.exists(out)
+        return Fail(msg: "{out} exists already")
+    mut ds := List[bytes]()
+    for k in 1..of + 1
+        p := "{pre}-{part_no(k)}-of-{part_no(of)}.gguf"
+        ds.push(fs.map(p) else return Fail(msg: "cannot read {p}, part {k} of {of}"))
+    mut parts := List[JoinPart]()
+    for d in ds
+        parts.push(join_part(d)?)
+    want := if v := read_gguf(ds[0])?.meta.get("split.tensors.count") then v.i else 0
+    mut nt := 0
+    for p in parts
+        nt += p.infos.len()
+    if want > 0 and want != nt
+        return Fail(msg: "{first}: the parts hold {nt} tensors, the model has {want}")
+    head := join_head(parts, [d.len() for d in ds])?
+    tmp := "{out}.{proc.pid()}.tmp"
+    join_write(tmp, head, ds, parts) else err
+        fs.remove(tmp) else return Fail(msg: "cannot write {tmp}: {err}")
+        return Fail(msg: "cannot write {tmp}: {err}")
+    fs.rename(tmp, out) else err
+        return Fail(msg: "cannot write {out}: {err}")
+    "{out}: {of} parts, {nt} tensors"
+
+fn join_write(tmp str, head bytes, ds List[bytes], parts List[JoinPart]) ! fs.IoError
+    mut w := file.create(tmp)?
+    w.write_bytes(head)?
+    for i in 0..ds.len()
+        n := ds[i].len()
+        mut at := parts[i].base
+        while at < n
+            to := (at + JOIN_STEP).min(n)
+            w.write_bytes(ds[i][at..to])?
+            at = to
+        pad := join_pad(n - parts[i].base, parts[i].align) - (n - parts[i].base).max(0)
+        w.write_bytes(bytes.from_list([0.to_u8() for _j in 0..pad]))?
+    w.close()?
+
+@test fn a_parts_name_is_taken_apart()
+    a := split_name("/m/x-00002-of-00013.gguf") else ("", 0, 0)
+    assert_eq(a, ("/m/x", 2, 13))
+    assert(split_name("/m/x.gguf") == none)
+    assert(split_name("x-of-3.gguf") == none)
+    assert_eq(part_no(13), "00013")
+
+@test fn joined_parts_read_as_one_file()
+    d := test_gguf()
+    p := join_part(d) else err
+        unreachable(err.msg)
+    # The same part again as the second, its tensors `w` and `n` named `x` and
+    # `o`: they come after the first part's data.
+    mut q := p
+    q.infos = [b[0..8].concat(bytes.from_list([(b.u8(8) + 1).to_u8()])).concat(b[9..]) for b in p.infos]
+    h := join_head([p, q], [d.len(), d.len()]) else err
+        unreachable(err.msg)
+    body := d[p.base..]
+    n := join_pad(body.len(), p.align)
+    mut x := List[u8]()
+    x.push_bytes(h)
+    x.push_bytes(body)
+    while x.len() < h.len() + n
+        x.push_u8(0)
+    x.push_bytes(body)
+    j := join_part(bytes.from_list(x)) else err
+        unreachable(err.msg)
+    assert_eq(j.keys, p.keys)
+    assert_eq(j.base, h.len())
+    assert_eq(j.offs, p.offs.concat([o + n for o in p.offs]))
+
+## A file of `d`'s tensors with `keys` more metadata pairs, `kv`.
+fn part_with(d bytes, kv List[u8], keys int, rename int) bytes ! Fail
+    mut p := join_part(d)?
+    for i in 0..p.infos.len()
+        b := p.infos[i]
+        p.infos[i] = b[0..8].concat(bytes.from_list([(b.u8(8) + rename).to_u8()])).concat(b[9..])
+    p.meta = bytes.from_list(kv).concat(p.meta)
+    p.keys += keys
+    join_head([p], [d.len()])?.concat(d[p.base..])
+
+@test fn mapped_parts_read_as_one_model() !
+    d := test_gguf()
+    mut kv := List[u8]()
+    # split.count, a u16 of 2.
+    kv.push_i64_le(11)
+    kv.push_bytes(b"split.count")
+    kv.push_u32_le(2)
+    kv.push_bytes(bytes.from_list([2.to_u8(), 0.to_u8()]))
+    a := part_with(d, kv, 1, 0)?
+    b := part_with(d, [], 0, 1)?
+    mut x := List[u8]()
+    x.push_bytes(a)
+    while x.len() < PART_STEP
+        x.push_u8(0)
+    x.push_bytes(b)
+    v := bytes.from_list(x)
+    one := read_gguf(d)?
+    both := read_gguf(v)?
+    assert_eq(both.names.len(), 2 * one.names.len())
+    assert(not both.meta.contains("split.count"))
+    for n in one.names
+        t := one.tensors[n]
+        u := both.tensors[n]
+        assert(v[u.off..u.off + u.nbytes] == d[t.off..t.off + t.nbytes])
+    pb := read_gguf(b)?
+    for n in pb.names
+        assert_eq(both.tensors[n].off, PART_STEP + pb.tensors[n].off)
+    # The first part alone keeps the count that says others are missing.
+    assert_eq(read_gguf(a)?.meta["split.count"].i, 2)
+
+## A file of one tensor, the table of per-layer embeddings: `x`, an f32.
+fn table_file(x float) bytes
+    mut b := List[u8]()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    for n in [1, 0, PLE_TABLE.len()]
+        b.push_i64_le(n)
+    b.push_bytes(PLE_TABLE.to_bytes())
+    b.push_u32_le(1)
+    b.push_i64_le(1)
+    b.push_u32_le(0)
+    b.push_i64_le(0)
+    while b.len() % 32 != 0
+        b.push_u8(0)
+    b.push_f32_le(x)
+    bytes.from_list(b)
+
+## Files one after the other as `fs.map_all` maps them.
+fn mapped(ds List[bytes]) bytes
+    mut x := List[u8]()
+    for d in ds
+        while x.len() % PART_STEP != 0
+            x.push_u8(0)
+        x.push_bytes(d)
+    bytes.from_list(x)
+
+@test fn a_table_in_its_own_file_takes_the_models_place() !
+    d := test_gguf()
+    n := read_gguf(d)?.names.len()
+    one := read_gguf(mapped([d, table_file(1.0)]))?
+    assert_eq(one.names.len(), n + 1)
+    v := mapped([table_file(1.0), d, table_file(2.0)])
+    two := read_gguf(v)?
+    assert_eq(two.names.len(), n + 1)
+    assert(v.f32_le(two.tensors[PLE_TABLE].off) == 2.0)
+    # Two tables, or any other tensor twice, are a mistake.
+    for bad in [mapped([d, table_file(1.0), table_file(2.0)]), mapped([d, d])]
+        g := read_gguf(bad) else err
+            assert(err.msg.contains("in two of the model's files"))
+            continue
+        assert(false, "{g.names}")
+
+@needs(fs) @test fn shards_go_after_the_model()
+    assert_eq(split_parts("a.gguf,/x/b.gguf"), ["a.gguf", "/x/b.gguf"])
+    assert_eq(split_parts("a-00001-of-00002.gguf,b.gguf"), ["a-00001-of-00002.gguf", "a-00002-of-00002.gguf", "b.gguf"])
+    same := with_shards(["m.gguf", "Hi", "--chat"]) else []
+    assert_eq(same, ["m.gguf", "Hi", "--chat"])
+    lost := with_shards(["m.gguf", "--ple", "no/such.gguf"]) else err
+        assert_eq(err.msg, "--ple: no/such.gguf is not a GGUF file")
+        return
+    assert(false, "{lost}")

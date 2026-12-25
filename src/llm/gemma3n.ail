@@ -267,19 +267,30 @@ fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[f
     mut nt := n0
     p0 := c.pos
     mut ps := [p0 + t for t in 0..nt]
-    mut cs := [[(p.to_float() * f).cos() for f in m.inv_freq] for p in ps]
-    mut sn := [[(p.to_float() * f).sin() for f in m.inv_freq] for p in ps]
+    mut cs := [g4_cos(ps[t], m.inv_freq) par for t in 0..nt]
+    mut sn := [g4_sin(ps[t], m.inv_freq) par for t in 0..nt]
+    cut := last and nt > 1
     es := [embed_row(m, tok) par for tok in toks]
-    projs := mv1(m, g.pl_proj, es)
-    mut pli := [g3n_pl(m, g, toks[t], projs[t]) par for t in 0..nt]
+    # The layers from `KV_LAYERS` run the last token alone or not at all
+    # (`cut`): the other tokens' inputs for those layers are not made.
+    nl := if cut and g3n_pl_part_ok(m, g) then KV_LAYERS else cfg.n_layers
+    mut projs := mv1(m, if nl < cfg.n_layers then g4_first_rows(g.pl_proj, nl * g.pl) else g.pl_proj, es)
+    full := if nl < cfg.n_layers and not c.tail_off then nt - 1 else nt
+    if full < nt
+        projs[full] = mv1(m, g.pl_proj, [es[full]])[0]
+    mut pli := [g3n_pl(m, g, toks[t], projs[t], if t == full then cfg.n_layers else nl) par for t in 0..nt]
     ups := [mv1(m, g.up[k], es) for k in 0..ALTUP - 1]
     mut xs := [g3n_streams(es[t], [ups[k][t] for k in 0..ALTUP - 1]) par for t in 0..nt]
     is2 := 1.0 / 2.0.sqrt()
     nh := cfg.n_heads
     nkv := cfg.n_kv
     hd := cfg.hd
-    cut := last and nt > 1
     for li in 0..cfg.n_layers
+        if cut and li == KV_LAYERS and c.tail_off
+            # No layer from here writes the cache, and this pass's state is
+            # not wanted (`Cache.tail_off`).
+            c.pos += n0
+            return [xs[nt - 1][ALTUP_ACT]]
         if cut and li == KV_LAYERS and nt > 1
             # From here no layer writes the cache: the other tokens' states
             # are not wanted.
@@ -293,8 +304,12 @@ fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[f
         gl := g.layers[li]
         # Predict each stream from all of them.
         rr := mv1(m, gl.router, [g3n_router_in(m, gl, xs[t][ALTUP_ACT]) par for t in 0..nt])
-        pre := [g3n_predict(gl, xs[t], rr[t], l.ln1, eps) par for t in 0..nt]
-        hs := [p.1 for p in pre]
+        mut pre := [g3n_predict(gl, xs[t], rr[t], l.ln1, eps) par for t in 0..nt]
+        # Moved out of `pre`: no token's list is copied on this thread.
+        mut hs := List[List[float]]()
+        hs.reserve(nt)
+        for t in 0..nt
+            hs.push(pre[t].pop() else [])
         # LAuReL.
         lr := mv1(m, gl.laurel_r, mv1(m, gl.laurel_l, hs))
         src := g3n_kv_layer(m, li)
@@ -306,7 +321,7 @@ fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[f
             vs0 = kvs.pop() else []
             ks0 = kvs.pop() else []
         qs0 := kvs.pop() else []
-        qkv := [
+        mut qkv := [
             g3n_qkv(
                 m,
                 l,
@@ -319,13 +334,15 @@ fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[f
             ) par
             for t in 0..nt
         ]
-        qs := [p.0 for p in qkv]
+        mut qs := List[List[float]]()
+        mut kn := List[List[float]]()
+        mut vn := List[List[float]]()
+        g4_unzip(mut qkv, mut qs, mut kn, mut vn)
         if own
-            glue_kv_add(mut c.kv[li], [p.1 for p in qkv], [p.2 for p in qkv], m)
+            glue_kv_add(mut c.kv[li], kn, vn, m)
         aol := att_opt(cfg, l, ps[nt - 1] + 1)
         att := if nt >= PASS_TILES and pf_att_ok(c.kv[src], aol, nh / nkv, nh, nkv)
-            heads := pf_att(qs, c.kv[src], ps[0], nh, nkv, hd, aol)
-            [heads[t * nkv..(t + 1) * nkv].flatten() for t in 0..nt]
+            pf_att_flat(qs, c.kv[src], ps[0], nh, nkv, hd, aol)
         else
             tk := att_tasks(c.kv[src], nh, nkv, PASS_TASK_HEADS)
             heads := [
@@ -347,7 +364,7 @@ fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[f
         als := [
             g3n_al(
                 rms(os[t], l.post1, eps),
-                pre[t].0[ALTUP_ACT],
+                pre[t][ALTUP_ACT],
                 hs[t],
                 rms(lr[t], gl.laurel_norm, eps),
                 is2,
@@ -355,13 +372,22 @@ fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[f
             for t in 0..nt
         ]
         # The MLP, sparse in the first layers.
-        gu := matvecs_k(m.d, [l.gate, l.up], m.bf, [rms(als[t], l.ln2, eps) par for t in 0..nt])
-        gates := if li < SPARSE_LAYERS then [gaussian_topk(gt) par for gt in gu[0]] else gu[0]
-        dns := mv1(m, l.down, g4_gelu(gates, gu[1], geglu_mode(m.cfg)))
+        h2 := [rms(als[t], l.ln2, eps) par for t in 0..nt]
+        mut dns := List[List[float]]()
+        if li >= SPARSE_LAYERS and gmlp_glu_ok(l.gate, l.up, l.down, nt) and l.gate.rows == l.up.rows
+            # Gated and packed for down where gate and up are made
+            # (`gmlp_glu_runs`): no list a token for either.
+            mut ns := List[int]()
+            dns = gmlp_glu_runs(m.d, l.gate, l.up, l.down, m.bf, h2, geglu_mode(m.cfg), mut ns)
+        else
+            mut gu := matvecs_k(m.d, [l.gate, l.up], m.bf, h2)
+            us := gu.pop() else []
+            g0 := gu.pop() else []
+            dns = if li < SPARSE_LAYERS then mv1(m, l.down, g3n_sparse(g0, us, geglu_mode(m.cfg))) else mv1(m, l.down, g4_gelu(g0, us, geglu_mode(m.cfg)))
         outs := [g4_add(rms(dns[t], l.post2, eps), als[t]) par for t in 0..nt]
         # Correct every stream from the layer's output.
         mr := mv1(m, gl.router, [g3n_router_in(m, gl, outs[t]) par for t in 0..nt])
-        nxs := [g3n_correct(gl, pre[t].0, outs[t], mr[t], dim) par for t in 0..nt]
+        nxs := [g3n_correct(gl, pre[t], outs[t], mr[t], dim) par for t in 0..nt]
         # The per-layer input, gated by the corrected active stream, into the
         # other streams.
         gts := mv1(m, gl.inp_gate, [[nxs[t][ALTUP_ACT][i] * gl.correct_scale[i] for i in 0..dim] par for t in 0..nt])
@@ -379,19 +405,32 @@ fn g3n_steps(m Model, g G3n, mut c Cache, toks List[int], last bool) List[List[f
     [g3n_mean(xs[t], [u[t] for u in us], dim) par for t in 0..nt]
 
 ## A token's per-layer inputs from the projection `proj0` of its embedding
-## (`g3n_inputs`).
-fn g3n_pl(m Model, g G3n, tok int, proj0 List[float]) List[List[float]]
+## (`g3n_inputs`), those of the first `nl` layers.
+fn g3n_pl(m Model, g G3n, tok int, proj0 List[float], nl int) List[List[float]]
     pl := g.pl
     rs := pl.to_float().sqrt()
-    row := dequant_row(m.d, g.pl_embd, m.bf, tok)
+    row := if nl < m.cfg.n_layers then g4_row_start(m, g.pl_embd, tok, nl * pl) else dequant_row(m.d, g.pl_embd, m.bf, tok)
     ps := 1.0 / m.cfg.dim.to_float().sqrt()
     proj := [v * ps for v in proj0]
     is2 := 1.0 / 2.0.sqrt()
     mut out := List[List[float]]()
-    for li in 0..m.cfg.n_layers
+    for li in 0..nl
         pn := rms(proj[li * pl..(li + 1) * pl], g.pl_norm, m.cfg.eps)
         out.push([(pn[j] + row[li * pl + j] * rs) * is2 for j in 0..pl])
     out
+
+## `g4_pl_part_ok` for the layers below `KV_LAYERS`.
+fn g3n_pl_part_ok(m Model, g G3n) bool
+    m.cfg.n_layers > KV_LAYERS
+        and is_kfmt(g.pl_embd.fmt)
+        and KV_LAYERS * g.pl % 256 == 0
+        and half32_on(g.pl_proj, 1)
+        and g.pl_proj.bias.is_empty()
+
+## `gelu_mul_part` of each token's sparse gate (`gaussian_topk`) and up, both
+## steps in the token's own task.
+fn g3n_sparse(gs List[List[float]], us List[List[float]], gm int) List[List[float]]
+    [gelu_mul_part(gaussian_topk(gs[t]), us[t], 0, us[t].len(), gm) par for t in 0..us.len()]
 
 ## A token's streams from its embedding `e` and `altup_proj` of it (`ps`).
 fn g3n_streams(e List[float], ps List[List[float]]) List[List[float]]
@@ -408,8 +447,8 @@ fn g3n_router_in(m Model, gl G3nLayer, x List[float]) List[float]
     [v * s for v in rms(x, gl.router_norm, m.cfg.eps)]
 
 ## Each stream predicted from all of them (`g3n_step`), the router's output
-## `rr`; and the active prediction through the layer's norm `ln1`.
-fn g3n_predict(gl G3nLayer, xs List[List[float]], rr List[float], ln1 List[float], eps float)(List[List[float]], List[float])
+## `rr`; then, last, the active prediction through the layer's norm `ln1`.
+fn g3n_predict(gl G3nLayer, xs List[List[float]], rr List[float], ln1 List[float], eps float) List[List[float]]
     md := [v.tanh() for v in rr]
     co := coefs(gl.predict, md)
     dim := xs[0].len()
@@ -422,10 +461,11 @@ fn g3n_predict(gl G3nLayer, xs List[List[float]], rr List[float], ln1 List[float
                 y[i] += cf * xs[k][i]
         pred.push(y)
     h := rms(pred[ALTUP_ACT], ln1, eps)
-    (pred, h)
+    pred.push(h)
+    pred
 
 ## A token's queries, keys and values of layer `l` as `g3n_step` makes them
-## (the keys and values empty where `k0` is).
+## (the query alone where `k0` is empty).
 fn g3n_qkv(
     m Model,
     l Layer,
@@ -435,18 +475,18 @@ fn g3n_qkv(
     pos int,
     cs List[float],
     sn List[float],
-)(List[float], List[float], List[float])
+) List[List[float]]
     cfg := m.cfg
     lc, ls := layer_rot(m, l, pos, cs, sn)
     mut q := q0
     qk_ready(m, l, mut q, cfg.n_heads, l.qn, l.qnb, lc, ls)
     if k0.is_empty()
-        return (q, [], [])
+        return [q]
     mut k := k0
     qk_ready(m, l, mut k, cfg.n_kv, l.kn, l.knb, lc, ls)
     hd := cfg.hd
     v := [rms_plain(v0[j * hd..(j + 1) * hd], cfg.eps) for j in 0..cfg.n_kv].flatten()
-    (q, k, v)
+    [q, k, v]
 
 ## The attention's output `o` with the active stream, LAuReL's `h + ln`, over
 ## the root of 2.
@@ -491,12 +531,6 @@ fn g3n_mean(xs List[List[float]], us List[List[float]], dim int) List[float]
 ## Gemma 3n's own tensors of a GGUF file (`load_gguf` reads the rest as for
 ## other models).
 fn gload_g3n(d bytes, g Gguf, n_layers int, dim int) G3n ! Fail
-    up0 := glin(d, g, "altup_proj")?
-    un0 := glin(d, g, "altup_unembd_proj")?
-    upt := need(g.tensors, "altup_proj.weight")?.dtype
-    unt := need(g.tensors, "altup_unembd_proj.weight")?.dtype
-    if up0.rows != (ALTUP - 1) * dim or un0.rows != (ALTUP - 1) * dim
-        return Fail(msg: "altup_proj: {up0.rows} rows, expected {(ALTUP - 1) * dim}")
     pl_norm := gvec(d, g, "per_layer_proj_norm.weight")?
     mut ls := List[G3nLayer]()
     for i in 0..n_layers
@@ -520,13 +554,32 @@ fn gload_g3n(d bytes, g Gguf, n_layers int, dim int) G3n ! Fail
         ))
     G3n(
         layers: ls,
-        up: [glin_rows(up0, upt, k * dim, (k + 1) * dim) for k in 0..ALTUP - 1],
-        unembd: [glin_rows(un0, unt, k * dim, (k + 1) * dim) for k in 0..ALTUP - 1],
+        up: g3n_projs(d, g, "altup_proj", dim)?,
+        unembd: g3n_projs(d, g, "altup_unembd_proj", dim)?,
         pl_embd: glin_table(d, g, "per_layer_token_embd")?,
         pl_proj: glin(d, g, "per_layer_model_proj")?,
         pl_norm: pl_norm,
         pl: pl_norm.len(),
     )
+
+## The `ALTUP - 1` matrices `name`: cut from one tensor of all of them, or a
+## tensor each (`altup_proj.0`, an MLX directory's).
+fn g3n_projs(d bytes, g Gguf, name str, dim int) List[QLin] ! Fail
+    mut out := List[QLin]()
+    if g.tensors.contains("{name}.0.weight")
+        for k in 0..ALTUP - 1
+            out.push(glin(d, g, "{name}.{k}")?)
+    else
+        all := glin(d, g, name)?
+        if all.rows != (ALTUP - 1) * dim
+            return Fail(msg: "{name}: {all.rows} rows, expected {(ALTUP - 1) * dim}")
+        dt := need(g.tensors, "{name}.weight")?.dtype
+        for k in 0..ALTUP - 1
+            out.push(glin_rows(all, dt, k * dim, (k + 1) * dim))
+    for q in out
+        if q.rows != dim or q.cols != dim
+            return Fail(msg: "{name}: {q.rows} by {q.cols}, expected {dim} by {dim}")
+    out
 
 ## `gaussian_topk` keeps what passes the mean plus 1.645 standard deviations,
 ## less the cutoff.

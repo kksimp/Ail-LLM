@@ -3,12 +3,19 @@
 # std.gpu's Q8_0 batched product on the matrices mapped in place (ace_dit_gpu.ail); the adaptive RMS
 # norms, per-head norms with the half-split rotation, gated residuals and SwiGLU are std.gpu.dit's; the
 # attention is std.gpu's flash attention (`attn_flash_mx`, Metal) where every position is seen, and
-# `dit.attn` for the windowed layers (and everywhere on a device without the flash kernel). The
-# timestep embedding, proj_in, the final norm and proj_out (small) stay on the CPU, as does the sampler.
+# `dit.attn` for the windowed layers (and everywhere on a device without the flash kernel). On an NVIDIA card
+# `AIL_ACE_GPU_COOP="mm attn"` runs the products and the attention (ace_dit_gpu_attn.ail) on the tensor cores.
+# On Metal the products are the MLX-shaped one (`gemm_x`, `AIL_ACE_GPU_GEMM`: a shape ending in `q8`,
+# or `k` for `gemm_k`) and one windowed flash kernel serves every attention (`AIL_ACE_GPU_FLASH`: a
+# `FlashMx` text ending in `win`, or `old` for the unwindowed kernel with `dit.attn` on the windowed
+# layers). proj_in and proj_out (bf16) are std.gpu.dense's product, so a pass takes the latents up and brings a velocity
+# back; the timestep embeddings (made once a song), the guidance and the sampler stay on the CPU.
 use std.env
+use std.time
 use std.gpu
 use std.gpu.quant
 use std.gpu.dit
+use std.gpu.dense
 use llm
 
 ## A layer's norm weights on the device.
@@ -27,11 +34,28 @@ pub struct AditGFull
     flash bool
     fp gpu.Pipeline?
     fm quant.FlashMx
+    mx quant.GemmX
+    mp gpu.Pipeline?
+    ## The attention on tensor cores (ace_dit_gpu_attn.ail), where the device has them.
+    coop gpu.Pipeline?
+    ## Whether the attention reads the keys and values as halves.
+    halves bool
     norms List[AditGNorms]
+    ## proj_in, the final norm and proj_out: a bf16 product, its weights a row after the other, and biases.
+    io dense.Product
+    pin gpu.Buffer
+    pin_b gpu.Buffer
+    norm_out gpu.Buffer
+    pout gpu.Buffer
+    pout_b gpu.Buffer
 
 ## The buffers of one forward pass over `s` tokens, shared by the runs of a generation.
 pub struct AditGStep
     s int
+    ## The latents and context, their projection (what every pass of a step starts from), and a pass's velocity.
+    xin gpu.Buffer
+    h0 gpu.Buffer
+    vel gpu.Buffer
     h gpu.Buffer
     n gpu.Buffer
     qkv gpu.Buffer
@@ -74,6 +98,30 @@ fn adit_gvec(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
     b.write_f32(xs)
     b
 
+## Rows of weights on the device as bf16, which they are in the file.
+fn adit_gbf16(dev gpu.Device, rows List[List[float]]) gpu.Buffer ! Fail
+    dev.upload(adit_bf16_bytes(rows)) else err
+        return adit_gerr(err)
+
+## The upper two bytes of each number's f32.
+fn adit_bf16_bytes(rows List[List[float]]) bytes
+    mut l := List[u8]()
+    l.reserve(4 * rows.len() * rows[0].len())
+    for r in rows
+        for x in r
+            l.push_f32_le(x)
+    bytes.from_list([l[i / 2 * 4 + 2 + i % 2] for i in 0..l.len() / 2])
+
+## The bf16 product of proj_in and proj_out; with `AIL_ACE_GPU_CPUMM=1` a plain one of the same shape, for a software Vulkan
+## that gets SIMD-group matrices wrong.
+fn adit_gio(dev gpu.Device) dense.Product ! Fail
+    if (env.get("AIL_ACE_GPU_CPUMM") else "") == "1"
+        p := dev.pipeline(ADIT_IO_MSL, "adit_io") else err
+            return adit_gerr(err)
+        return dense.Product(tiles: [dense.Tile(p: p, bm: 32, bn: 64, threads: 128, upto: 1 << 30)], one: p)
+    dense.open(dev, dense.Kind(bf16: true)) else err
+        return adit_gerr(err)
+
 fn adit_gfbits(x float) int
     mut l := List[u8]()
     l.push_f32_le(x)
@@ -100,18 +148,28 @@ pub fn adit_gpu_full(m AditModel) AditModel
         return out
     gg.full = f
     out.gpu = gg
-    io.eprint("[ace-dit] whole step on the GPU ({if f.flash then "flash attention" else "plain attention"})")
+    io.eprint("[ace-dit] whole step on the GPU ({if f.flash then "flash attention" elif f.halves then "tensor cores" else "plain attention"})")
     out
 
 fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
     dk := dit.open(dev) else err
         return adit_gerr(err)
     flash := dev.msl() and not dev.spirv() and quant.flash_mx_on() and m.hd % 8 == 0 and m.hd <= 128
-    fm := quant.flash_mx_knob(1)
+    want := env.get("AIL_ACE_GPU_FLASH") else "16 1 8 kf qt win"
+    fm := if want == "old" then quant.flash_mx_knob(1) else quant.flash_mx_of(want)
     mut fp := none
     if flash
         fp = quant.attn_flash_mx_pipeline(dev, m.hd, fm) else err
             return adit_gerr(err)
+    shape := env.get("AIL_ACE_GPU_GEMM") else "64 64 32 hmma nopf q8"
+    mx := quant.gemm_x_parse(shape)
+    mut mp := none
+    if dev.msl() and not dev.spirv() and shape != "k" and mx.fmt == 8
+        mp = quant.gemm_x_pipeline(dev, mx) else err
+            return adit_gerr(err)
+    mut coop := none
+    if m.hd == ADIT_COOP_HD and adit_coop_on(dev, "attn")
+        coop = adit_coop(dev)?
     mut norms := List[AditGNorms]()
     for l in m.layers
         norms.push(AditGNorms(
@@ -123,7 +181,24 @@ fn adit_gfull_open(dev gpu.Device, m AditModel) AditGFull ! Fail
             ckn: adit_gvec(dev, l.ckn)?,
             mln: adit_gvec(dev, l.mlp_norm)?,
         ))
-    AditGFull(dk: dk, flash: flash, fp: fp, fm: fm, norms: norms)
+    io := adit_gio(dev)?
+    AditGFull(
+        dk: dk,
+        flash: flash,
+        fp: fp,
+        fm: fm,
+        mx: mx,
+        mp: mp,
+        coop: coop,
+        halves: flash or coop != none,
+        norms: norms,
+        io: io,
+        pin: adit_gbf16(dev, m.pin)?,
+        pin_b: adit_gvec(dev, m.pin_b)?,
+        norm_out: adit_gvec(dev, m.norm_out)?,
+        pout: adit_gbf16(dev, m.pout)?,
+        pout_b: adit_gvec(dev, [m.pout_b[k % m.out_ch] for k in 0..m.out_ch * m.patch])?,
+    )
 
 ## The width of the stacked q, k and v product.
 fn adit_gqw(m AditModel) int
@@ -133,6 +208,9 @@ fn adit_gstep(dev gpu.Device, m AditModel, s int, cos List[List[float]], sin Lis
     half := m.hd / 2
     AditGStep(
         s: s,
+        xin: adit_gbuf(dev, s * m.patch * m.in_ch)?,
+        h0: adit_gbuf(dev, s * m.dim)?,
+        vel: adit_gbuf(dev, s * m.patch * m.out_ch)?,
         h: adit_gbuf(dev, s * m.dim)?,
         n: adit_gbuf(dev, s * m.dim)?,
         qkv: adit_gbuf(dev, s * adit_gqw(m))?,
@@ -144,7 +222,7 @@ fn adit_gstep(dev gpu.Device, m AditModel, s int, cos List[List[float]], sin Lis
         y: adit_gbuf(dev, s * m.dim)?,
         gu: adit_gbuf(dev, s * 2 * m.ffn)?,
         f: adit_gbuf(dev, s * m.ffn)?,
-        md: adit_gbuf(dev, m.layers.len() * 6 * m.dim)?,
+        md: adit_gbuf(dev, (m.layers.len() * 6 + 2) * m.dim)?,
         cs: adit_gvec(dev, if cos.is_empty() then [] else cos.flatten())?,
         sn: adit_gvec(dev, if sin.is_empty() then [] else sin.flatten())?,
         ones: adit_gvec(dev, [1.0 for _i in 0..(s * m.dim).max(half * s)])?,
@@ -160,7 +238,12 @@ fn adit_gprods(g AditGpu, qs List[llm.QLin], x gpu.Buffer, out gpu.Buffer, ntok 
         i := g.woffs.index_of(q.woff) else
             return Fail(msg: "ace-dit --gpu: a matrix that was not mapped")
         hasb := not q.bias.is_empty()
-        js.push(quant.gemm_k_job(g.pipe, g.ws[i], x, if hasb then g.bs[i] else g.zero, out, q.rows, q.cols, ntok, hasb, g.bt, os, ob, []))
+        b := if hasb then g.bs[i] else g.zero
+        mut job := none
+        if f := g.full
+            if p := f.mp
+                job = quant.gemm_x_job_q8(p, f.mx, g.ws[i], x, b, out, q.rows, q.cols, ntok, hasb, os, ob, [])
+        js.push(job else quant.gemm_k_job(g.pipe, g.ws[i], x, b, out, q.rows, q.cols, ntok, hasb, g.bt, os, ob, []))
         ob += q.rows
     js
 
@@ -257,7 +340,7 @@ pub fn adit_gx_prepare(
         adit_gmm(m, g, mut js, [l.ck, l.cv], e, kv, ne, 2 * kw, 0)?
         js.push(f.dk.norm_rope_h(kv, f.norms[li].ckn, one, zer, k, 2 * kw, 0, m.nkv, m.hd, m.eps, 0, ne, []))
         js.push(f.dk.cols(kv, v, 2 * kw, kw, kw, kw, 0, ne))
-        if f.flash
+        if f.halves
             kh := adit_gbuf(dev, (ne * kw + 1) / 2)?
             vh := adit_gbuf(dev, (ne * kw + 1) / 2)?
             js.push(f.dk.half(k, kh, kw, 0, kw, ne))
@@ -284,7 +367,7 @@ pub fn adit_gx_release(x AditGX)
 
 ## Releases the step buffers the runs of one generation share.
 pub fn adit_gstep_release(b AditGStep)
-    for x in [b.h, b.n, b.qkv, b.qf, b.kf, b.kh, b.vh, b.att, b.y, b.gu, b.f, b.md, b.cs, b.sn, b.ones, b.zeros]
+    for x in [b.xin, b.h0, b.vel, b.h, b.n, b.qkv, b.qf, b.kf, b.kh, b.vh, b.att, b.y, b.gu, b.f, b.md, b.cs, b.sn, b.ones, b.zeros]
         x.release()
 
 ## Releases the model's buffers (mapped matrices, biases, norms) once the song's steps are done.
@@ -293,6 +376,8 @@ pub fn adit_gpu_close(g AditGpu)
         for n in f.norms
             for x in [n.san, n.qn, n.kn, n.can, n.cqn, n.ckn, n.mln]
                 x.release()
+        for x in [f.pin, f.pin_b, f.norm_out, f.pout, f.pout_b]
+            x.release()
     for b in g.bs
         if not b.same(g.zero)
             b.release()
@@ -323,48 +408,99 @@ fn adit_gattn(
     windowed := win > 0 and nk > win
     if (env.get("AIL_ACE_GPU_SKIP") else "").contains("attn")
         return []
-    if f.flash and not windowed
+    if p := f.coop
+        return [adit_coop_job(p, b.qf, kh, vh, b.att, m.nh, rep, s, nk, adit_gfbits(scale), if windowed then win else 0)]
+    if f.flash and (f.fm.win or not windowed)
         if p := f.fp
+            mut consts := [nk - 1, s, m.nkv, rep, adit_gfbits(scale), m.nh * m.hd, 1, nk]
+            if f.fm.win
+                consts.push(if windowed then win else 0)
             return [gpu.Job(
                 p: p,
                 bufs: [b.qf, kh, vh, b.att, b.zeros],
-                consts: [nk - 1, s, m.nkv, rep, adit_gfbits(scale), m.nh * m.hd, 1, nk],
+                consts: consts,
                 n: quant.attn_flash_mx_tgs(f.fm, s, m.nkv, rep, 1) * 32 * f.fm.nsg,
                 tg: 32 * f.fm.nsg,
             )]
     [f.dk.attn(b.qf, k, v, b.att, s, nk, m.nkv, rep, m.hd, scale, if windowed then win else 0, m.nh * m.hd, 0, kw, 0, vs, vc0)]
 
-## One forward pass of the layers on the device from the hidden states `h0` (`s` tokens) with the
-## modulation `tproj`: the hidden states after the last layer.
-pub fn adit_gforward(m AditModel, g AditGpu, f AditGFull, x AditGX, h0 List[List[float]], tproj List[float]) List[List[float]] ! Fail
+## Adds the product of `q` and `x`, times the gate of `md` from `go` on, to the hidden states.
+fn adit_gadd(
+    m AditModel,
+    g AditGpu,
+    f AditGFull,
+    mut js List[gpu.Job],
+    q llm.QLin,
+    x gpu.Buffer,
+    b AditGStep,
+    md gpu.Buffer,
+    go int,
+) ! Fail
+    adit_gmm(m, g, mut js, [q], x, b.y, b.s, m.dim, 0)?
+    js.push(f.dk.add_gated(b.h, b.y, md, m.dim, go, b.s, []))
+
+## A step's velocities on the device from the latents and context `xin` (as `adit_velocities`), one for each of `xs`.
+fn adit_gvelocities(m AditModel, g AditGpu, f AditGFull, xs List[AditGX], xin List[float], te AditTime) List[List[float]] ! Fail
+    b := xs[0].b
+    dim := m.dim
+    # `AIL_ACE_GPU_SPLIT=1`: the step's time before the submissions, in them and after them.
+    split := (env.get("AIL_ACE_GPU_SPLIT") else "") == "1"
+    t0 := time.mono_ns()
+    b.xin.write_f32(xin)
+    mut md := List[float]()
+    md.reserve((m.layers.len() * 6 + 2) * dim)
+    for l in m.layers
+        md.extend([l.sst[i] + te.tproj[i] for i in 0..6 * dim])
+    md.extend(adit_out_mod(m, te))
+    b.md.write_f32(md)
+    mut before := time.mono_ns() - t0
+    mut run := 0
+    mut out := List[List[float]]()
+    for i in 0..xs.len()
+        t1 := time.mono_ns()
+        js := adit_gpass(m, g, f, xs[i], i == 0)?
+        t2 := time.mono_ns()
+        g.dev.run_all(js) else err
+            return adit_gerr(err)
+        before += t2 - t1
+        run += time.mono_ns() - t2
+        out.push(b.vel.read_f32(b.s * m.patch * m.out_ch))
+    if split
+        all := time.mono_ns() - t0
+        io.eprint("[ace-dit] step split: before {adit_gms(before)} ms, run_all {adit_gms(run)} ms, after {adit_gms(all - before - run)} ms")
+    out
+
+fn adit_gms(ns int) str
+    "{ns.to_float() / 1000000.0:.1}"
+
+## The jobs of one forward pass, from the latents and context in `xin` (projected into `h0` by the `first` pass of a step)
+## to the velocity in `vel`.
+fn adit_gpass(m AditModel, g AditGpu, f AditGFull, x AditGX, first bool) List[gpu.Job] ! Fail
     b := x.b
     s := b.s
     dim := m.dim
     qw := adit_gqw(m)
     kw := m.nkv * m.hd
-    b.h.write_f32(h0.flatten())
-    mut md := List[float]()
-    md.reserve(m.layers.len() * 6 * dim)
-    for l in m.layers
-        md.extend([l.sst[i] + tproj[i] for i in 0..6 * dim])
-    b.md.write_f32(md)
     mut js := List[gpu.Job]()
+    if first
+        js.push(f.io.job(f.pin, b.xin, f.pin_b, b.h0, dense.Shape(rows: dim, cols: m.in_ch * m.patch, ntok: s)))
+    js.push(f.dk.cols(b.h0, b.h, dim, 0, dim, dim, 0, s))
     for li in 0..adit_nlayers(m)
         l := m.layers[li]
         nr := f.norms[li]
         mo := li * 6 * dim
         # self-attention
         js.push(f.dk.rms_mod(b.h, nr.san, b.md, b.n, dim, m.eps, mo + dim, mo, s, []))
+        win := if l.sliding then m.win else 0
+        halves := f.coop != none or f.flash and (f.fm.win or not (win > 0 and s > win))
         adit_gmm(m, g, mut js, [l.q, l.k, l.v], b.n, b.qkv, s, qw, 0)?
         js.push(f.dk.norm_rope_h(b.qkv, nr.qn, b.cs, b.sn, b.qf, qw, 0, m.nh, m.hd, m.eps, 0, s, []))
         js.push(f.dk.norm_rope_h(b.qkv, nr.kn, b.cs, b.sn, b.kf, qw, m.nh * m.hd, m.nkv, m.hd, m.eps, 0, s, []))
-        win := if l.sliding then m.win else 0
-        if f.flash and not (win > 0 and s > win)
+        if halves
             js.push(f.dk.half(b.kf, b.kh, kw, 0, kw, s))
             js.push(f.dk.half(b.qkv, b.vh, qw, m.nh * m.hd + kw, kw, s))
         js.extend(adit_gattn(m, f, b, b.kf, b.qkv, qw, m.nh * m.hd + kw, b.kh, b.vh, s, win))
-        adit_gmm(m, g, mut js, [l.o], b.att, b.y, s, dim, 0)?
-        js.push(f.dk.add_gated(b.h, b.y, b.md, dim, mo + 2 * dim, s, []))
+        adit_gadd(m, g, f, mut js, l.o, b.att, b, b.md, mo + 2 * dim)?
         # cross-attention (no gate)
         if x.cst
             js.push(f.dk.add_gated(b.h, b.ones, x.cbuf, dim, li * dim, s, []))
@@ -372,18 +508,42 @@ pub fn adit_gforward(m AditModel, g AditGpu, f AditGFull, x AditGX, h0 List[List
             js.push(f.dk.rms_mod(b.h, nr.can, b.zeros, b.n, dim, m.eps, 0, 0, s, []))
             adit_gmm(m, g, mut js, [l.cq], b.n, b.qkv, s, m.nh * m.hd, 0)?
             js.push(f.dk.norm_rope_h(b.qkv, nr.cqn, b.ones, b.zeros, b.qf, m.nh * m.hd, 0, m.nh, m.hd, m.eps, 0, s, []))
-            kh := if f.flash then x.ckh[li] else b.kh
-            vh := if f.flash then x.cvh[li] else b.vh
+            kh := if f.halves then x.ckh[li] else b.kh
+            vh := if f.halves then x.cvh[li] else b.vh
             js.extend(adit_gattn(m, f, b, x.ck[li], x.cv[li], kw, 0, kh, vh, x.enc_n, 0))
-            adit_gmm(m, g, mut js, [l.co], b.att, b.y, s, dim, 0)?
-            js.push(f.dk.add_gated(b.h, b.y, b.ones, dim, 0, s, []))
+            adit_gadd(m, g, f, mut js, l.co, b.att, b, b.ones, 0)?
         # MLP
         js.push(f.dk.rms_mod(b.h, nr.mln, b.md, b.n, dim, m.eps, mo + 4 * dim, mo + 3 * dim, s, []))
         adit_gmm(m, g, mut js, [l.gate, l.up], b.n, b.gu, s, 2 * m.ffn, 0)?
         js.push(f.dk.swiglu(b.gu, b.f, 2 * m.ffn, 0, m.ffn, m.ffn, 0, s))
-        adit_gmm(m, g, mut js, [l.down], b.f, b.y, s, dim, 0)?
-        js.push(f.dk.add_gated(b.h, b.y, b.md, dim, mo + 5 * dim, s, []))
-    g.dev.run_all(js) else err
-        return adit_gerr(err)
-    flat := b.h.read_f32(s * dim)
-    [flat[t * dim..(t + 1) * dim] for t in 0..s]
+        adit_gadd(m, g, f, mut js, l.down, b.f, b, b.md, mo + 5 * dim)?
+    # The final norm (its shift and scale after the layers' in `md`) and proj_out.
+    mo := m.layers.len() * 6 * dim
+    js.push(f.dk.rms_mod(b.h, f.norm_out, b.md, b.n, dim, m.eps, mo + dim, mo, s, []))
+    js.push(f.io.job(f.pout, b.n, f.pout_b, b.vel, dense.Shape(rows: m.out_ch * m.patch, cols: dim, ntok: s)))
+    js
+
+@test fn adit_bf16_of_floats()
+    assert(adit_bf16_bytes([[1.0, -2.0], [0.0, 0.5]]) == b"\x80\x3f\x00\xc0\x00\x00\x00\x3f")
+
+## `dense.Product`'s job (tiles of 32 tokens by 64 rows, threadgroups of 128) number by number, for `adit_gio`.
+ADIT_IO_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void adit_io(device const ushort *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &ntok [[buffer(6)]],
+        constant int &wat [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &ostride [[buffer(9)]], constant int &obase [[buffer(10)]],
+        constant int &add [[buffer(11)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + 63) / 64;
+        for (int e = int(tid); e < 2048; e += 128) \{
+            int t = (int(tg) / nrt) * 32 + e / 64;
+            int r = (int(tg) % nrt) * 64 + e % 64;
+            if (t >= ntok || r >= rows) continue;
+            float s = 0.0f;
+            for (int k = 0; k < cols; k++) s += as_type<float>(uint(w[wat + r * cols + k]) << 16u) * x[t * cols + k];
+            if (hasb != 0) s += bias[r];
+            if (add != 0) s += out[t * ostride + obase + r];
+            out[t * ostride + obase + r] = s;
+        }
+    }
+"""

@@ -1,0 +1,158 @@
+# The speech recognizer's attention on tensor cores (`whisper --gpu` on an NVIDIA card, CUDA or Vulkan).
+#
+# Every one of `nq` queries over the first `nt` keys, on tensor cores (16 x 16 cooperative matrices: CUDA and Vulkan). Rows of
+# `q` (f32), `k`, `v` (half) and `out` (f32) are a position's `nh` heads of 64 numbers. A threadgroup of 256 threads (8 SIMD
+# groups) makes 32 queries of a head, 64 keys at a time: the scores, their exponentials against the largest score so far, and
+# the exponentials times the values; a query's sums so far are scaled when its largest score grows. Queries and exponentials
+# are multiplied as two halves each (std.gpu.dense's `split`), keys and values are halves as they are; sums are f32.
+# Thread `tid` has query `tid / 8` and, of a block, keys `8 e ..` and columns `8 e ..`, `e = tid % 8`; SIMD group `s` has the
+# queries `16 (s / 4) ..` and the keys or columns `16 (s % 4) ..`.
+use std.gpu
+
+## The attention of `nq` queries over the first `nt` keys, `nh` heads of 64 numbers, scores times the f32 with the bits `scb`.
+fn whg_coop_job(p gpu.Pipeline, q gpu.Buffer, k gpu.Buffer, v gpu.Buffer, out gpu.Buffer, nh int, nq int, nt int, scb int) gpu.Job
+    gpu.Job(p: p, bufs: [q, k, v, out], consts: [nh, nq, nt, scb], n: nh * ((nq + 31) / 32) * 256, tg: 256)
+
+fn whg_coop(dev gpu.Device) gpu.Pipeline ! Fail
+    dev.pipeline(WHG_COOP_MSL, "coop_attn") else e
+        return whg_err(e)
+
+## What `whg_coop` compiles, where the device runs it.
+fn whg_coop_kernels(dev gpu.Device) List[(str, str)]
+    if dev.coop_matrix() then [(WHG_COOP_MSL, "coop_attn")] else []
+
+WHG_COOP_MSL := """
+    #define CA_LOAD(p) \\
+        for (int j = 0; j < 4; j++) \{ \\
+            kr[j] = half4(half(0.0f)); \\
+            vr[j] = half4(half(0.0f)); \\
+            if ((p) + lr + 16 * j < nt) \{ \\
+                long at = long((p) + lr + 16 * j) * long(nh * 64) + long(h * 64 + lc); \\
+                kr[j] = *(device const half4 *)(k + at); \\
+                vr[j] = *(device const half4 *)(v + at); \\
+            } \\
+        }
+    #define CA_PUT4(arr, i, h4) \\
+        arr[(i)] = h4.x; \\
+        arr[(i) + 1] = h4.y; \\
+        arr[(i) + 2] = h4.z; \\
+        arr[(i) + 3] = h4.w;
+    #define CA_SPLIT(at4, val) \\
+        \{ \\
+            float4 top11 = as_type<float4>(as_type<uint4>(val) & uint4(0xFFFFE000u)); \\
+            half4 h0 = half4(top11); \\
+            half4 h1 = half4(val - top11); \\
+            CA_PUT4(hi, at4, h0) \\
+            CA_PUT4(lo, at4, h1) \\
+        }
+
+    kernel void coop_attn(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &nq [[buffer(5)]], constant int &nt [[buffer(6)]],
+        constant int &scb [[buffer(7)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup half ks[4096];
+        threadgroup half vs[4096];
+        threadgroup half hi[2048];
+        threadgroup half lo[2048];
+        threadgroup float ss[2048];
+        int nqt = (nq + 31) / 32;
+        int h = int(tg) / nqt;
+        int t0 = int(tg) % nqt * 32;
+        int t = t0 + int(tid / 8u);
+        int e = int(tid % 8u);
+        int cell = int(tid) * 8;
+        float sc = as_type<float>(scb);
+        int sr = int(sg / 4u) * 16;
+        int sn = int(sg % 4u) * 16;
+        int lr = int(tid / 16u);
+        int lc = int(tid % 16u) * 4;
+        float4 qa = float4(0.0f);
+        float4 qb = float4(0.0f);
+        if (t < nq) \{
+            long at = long(t) * long(nh * 64) + long(h * 64 + 8 * e);
+            qa = *(device const float4 *)(q + at) * sc;
+            qb = *(device const float4 *)(q + (at + 4)) * sc;
+        }
+        CA_SPLIT(cell, qa)
+        CA_SPLIT(cell + 4, qb)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        coop_half16x16_a qh[4];
+        coop_half16x16_a ql[4];
+        for (int c = 0; c < 4; c++) coop_load(qh[c], hi + sr * 64 + 16 * c, 64, 0);
+        for (int c = 0; c < 4; c++) coop_load(ql[c], lo + sr * 64 + 16 * c, 64, 0);
+        float m = -1e30f;
+        float l = 0.0f;
+        float4 oa = float4(0.0f);
+        float4 ob = float4(0.0f);
+        half4 kr[4];
+        half4 vr[4];
+        CA_LOAD(0)
+        for (int p0 = 0; p0 < nt; p0 += 64) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = 0; j < 4; j++) \{
+                CA_PUT4(ks, (lr + 16 * j) * 64 + lc, kr[j])
+                CA_PUT4(vs, (lr + 16 * j) * 64 + lc, vr[j])
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            CA_LOAD(p0 + 64)
+            coop_float16x16_acc s = coop_float16x16_acc(0.0f);
+            for (int c = 0; c < 4; c++) \{
+                coop_half16x16_b b;
+                coop_load(b, ks + sn * 64 + 16 * c, 64, 1);
+                coop_multiply_accumulate(s, qh[c], b, s);
+                coop_multiply_accumulate(s, ql[c], b, s);
+            }
+            coop_store(s, ss + sr * 64 + sn, 64, 0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float4 sa = float4(ss[cell], ss[cell + 1], ss[cell + 2], ss[cell + 3]);
+            float4 sb = float4(ss[cell + 4], ss[cell + 5], ss[cell + 6], ss[cell + 7]);
+            int left = nt - p0 - 8 * e;
+            if (left < 8) \{
+                if (left <= 0) sa.x = -1e30f;
+                if (left <= 1) sa.y = -1e30f;
+                if (left <= 2) sa.z = -1e30f;
+                if (left <= 3) sa.w = -1e30f;
+                if (left <= 4) sb.x = -1e30f;
+                if (left <= 5) sb.y = -1e30f;
+                if (left <= 6) sb.z = -1e30f;
+                if (left <= 7) sb.w = -1e30f;
+            }
+            float4 big = max(sa, sb);
+            float top = max(max(big.x, big.y), max(big.z, big.w));
+            top = max(top, simd_shuffle_xor(top, 1u));
+            top = max(top, simd_shuffle_xor(top, 2u));
+            top = max(max(top, simd_shuffle_xor(top, 4u)), m);
+            float f = exp(m - top);
+            m = top;
+            sa = exp(sa - top);
+            sb = exp(sb - top);
+            l = l * f + (sa.x + sa.y + sa.z + sa.w) + (sb.x + sb.y + sb.z + sb.w);
+            CA_SPLIT(cell, sa)
+            CA_SPLIT(cell + 4, sb)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            coop_float16x16_acc o = coop_float16x16_acc(0.0f);
+            for (int c = 0; c < 4; c++) \{
+                coop_half16x16_a a;
+                coop_half16x16_a al;
+                coop_half16x16_b b;
+                coop_load(a, hi + sr * 64 + 16 * c, 64, 0);
+                coop_load(al, lo + sr * 64 + 16 * c, 64, 0);
+                coop_load(b, vs + 16 * c * 64 + sn, 64, 0);
+                coop_multiply_accumulate(o, a, b, o);
+                coop_multiply_accumulate(o, al, b, o);
+            }
+            coop_store(o, ss + sr * 64 + sn, 64, 0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            oa = oa * f + float4(ss[cell], ss[cell + 1], ss[cell + 2], ss[cell + 3]);
+            ob = ob * f + float4(ss[cell + 4], ss[cell + 5], ss[cell + 6], ss[cell + 7]);
+        }
+        l += simd_shuffle_xor(l, 1u);
+        l += simd_shuffle_xor(l, 2u);
+        l += simd_shuffle_xor(l, 4u);
+        if (t < nq) \{
+            long at = long(t) * long(nh * 64) + long(h * 64 + 8 * e);
+            *(device float4 *)(out + at) = oa / l;
+            *(device float4 *)(out + (at + 4)) = ob / l;
+        }
+    }
+"""

@@ -1,0 +1,163 @@
+# The music DiT's attention on tensor cores (`ace-dit --gpu`, `ace-synth` on an NVIDIA card, CUDA or Vulkan): self-attention over
+# the whole song or a symmetric window, and cross-attention over the encoder states.
+#
+# Rows of `q` and `out` (f32) are a token's `nh` heads of 128 numbers, rows of `k` and `v` (half) a position's `nh / rep` heads.
+# A threadgroup of 256 threads (8 SIMD groups) makes 32 queries of a head, 64 keys at a time with 16 x 16 cooperative matrices:
+# the scores (half times half, summed in f32), their exponentials against the largest score so far, and the exponentials times
+# the values; a query's sums so far are scaled when its largest score grows. Queries and exponentials are rounded to half
+# precision, as in the flash attention on Metal. With a window, a tile only walks the keys one of its queries sees.
+# Threadgroup memory is 32 KB, Vulkan's limit on these cards: the block's keys and then its values (`kv`), the queries and then
+# the exponentials (`qe`), and the scores and then half of the sums' columns at a time (`ss`).
+# Thread `tid` has query `tid / 8` and, of a block, keys `8 e ..` and columns `8 e ..` and `64 + 8 e ..`, `e = tid % 8`; SIMD
+# group `s` has the queries `16 (s / 4) ..` and the keys or columns `16 (s % 4) ..`.
+use std.gpu
+
+ADIT_COOP_HD := 128
+
+## The attention of `nq` queries over the first `nk` keys, scores times the f32 with the bits `scb`; with `win` above 0 query `t`
+## sees the keys `t - win` to `t + win`.
+fn adit_coop_job(p gpu.Pipeline, q gpu.Buffer, k gpu.Buffer, v gpu.Buffer, out gpu.Buffer, nh int, rep int, nq int, nk int, scb int, win int) gpu.Job
+    gpu.Job(p: p, bufs: [q, k, v, out], consts: [nh, rep, nq, nk, scb, win], n: nh * ((nq + 31) / 32) * 256, tg: 256)
+
+fn adit_coop(dev gpu.Device) gpu.Pipeline ! Fail
+    dev.pipeline(ADIT_COOP_MSL, "adit_coop") else e
+        return adit_gerr(e)
+
+ADIT_COOP_MSL := """
+    #define AC_LOAD(dst, src, p) \\
+        for (int j = 0; j < 8; j++) \{ \\
+            dst[j] = half4(half(0.0f)); \\
+            int row = (p) + lr + 16 * (j / 2); \\
+            if (row < nk) dst[j] = *(device const half4 *)(src + (long(row) * kw + long(kh * 128 + 64 * (j % 2) + lc))); \\
+        }
+    #define AC_PUT4(arr, i, h4) \\
+        arr[(i)] = h4.x; \\
+        arr[(i) + 1] = h4.y; \\
+        arr[(i) + 2] = h4.z; \\
+        arr[(i) + 3] = h4.w;
+    #define AC_FILL(src) \\
+        for (int j = 0; j < 8; j++) \{ AC_PUT4(kv, (lr + 16 * (j / 2)) * 128 + 64 * (j % 2) + lc, src[j]) }
+    #define AC_SEEN(x, i) if (key + (i) >= nk || (win > 0 && (key + (i) < t - win || key + (i) > t + win))) x = -1e30f;
+    #define AC_SUMS(col, oa, ob) \\
+        \{ \\
+            coop_float16x16_acc o = coop_float16x16_acc(0.0f); \\
+            for (int c = 0; c < 4; c++) \{ \\
+                coop_half16x16_a a; \\
+                coop_half16x16_b b; \\
+                coop_load(a, qe + sr * 64 + 16 * c, 64, 0); \\
+                coop_load(b, kv + 16 * c * 128 + (col) + sn, 128, 0); \\
+                coop_multiply_accumulate(o, a, b, o); \\
+            } \\
+            coop_store(o, ss + sr * 64 + sn, 64, 0); \\
+            threadgroup_barrier(mem_flags::mem_threadgroup); \\
+            oa = oa * f + float4(ss[cell], ss[cell + 1], ss[cell + 2], ss[cell + 3]); \\
+            ob = ob * f + float4(ss[cell + 4], ss[cell + 5], ss[cell + 6], ss[cell + 7]); \\
+            threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        }
+
+    kernel void adit_coop(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &rep [[buffer(5)]], constant int &nq [[buffer(6)]],
+        constant int &nk [[buffer(7)]], constant int &scb [[buffer(8)]], constant int &win [[buffer(9)]],
+        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup half kv[8192];
+        threadgroup half qe[4096];
+        threadgroup float ss[2048];
+        int nqt = (nq + 31) / 32;
+        int h = int(tg) / nqt;
+        int t0 = int(tg) % nqt * 32;
+        int t = t0 + int(tid / 8u);
+        int e = int(tid % 8u);
+        int cell = int(tid) * 8;
+        long kw = long(nh / rep * 128);
+        int kh = h / rep;
+        float sc = as_type<float>(scb);
+        int sr = int(sg / 4u) * 16;
+        int sn = int(sg % 4u) * 16;
+        int lr = int(tid / 16u);
+        int lc = int(tid % 16u) * 4;
+        for (int j = 0; j < 2; j++) \{
+            half4 q0 = half4(half(0.0f));
+            half4 q1 = half4(half(0.0f));
+            if (t < nq) \{
+                long at = long(t) * long(nh * 128) + long(h * 128 + 64 * j + 8 * e);
+                q0 = half4(*(device const float4 *)(q + at) * sc);
+                q1 = half4(*(device const float4 *)(q + (at + 4)) * sc);
+            }
+            int to = (int(tid) / 8) * 128 + 64 * j + 8 * e;
+            AC_PUT4(qe, to, q0)
+            AC_PUT4(qe, to + 4, q1)
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        coop_half16x16_a qm[8];
+        for (int c = 0; c < 8; c++) coop_load(qm[c], qe + sr * 128 + 16 * c, 128, 0);
+        float m = -1e30f;
+        float l = 0.0f;
+        float4 oa = float4(0.0f);
+        float4 ob = float4(0.0f);
+        float4 oc = float4(0.0f);
+        float4 od = float4(0.0f);
+        int first = 0;
+        int last = nk;
+        if (win > 0) \{
+            first = max(0, t0 - win);
+            last = min(nk, t0 + 32 + win);
+        }
+        half4 kr[8];
+        half4 vr[8];
+        AC_LOAD(kr, k, first)
+        for (int p0 = first; p0 < last; p0 += 64) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            AC_FILL(kr)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            AC_LOAD(vr, v, p0)
+            coop_float16x16_acc s = coop_float16x16_acc(0.0f);
+            for (int c = 0; c < 8; c++) \{
+                coop_half16x16_b b;
+                coop_load(b, kv + sn * 128 + 16 * c, 128, 1);
+                coop_multiply_accumulate(s, qm[c], b, s);
+            }
+            coop_store(s, ss + sr * 64 + sn, 64, 0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            AC_FILL(vr)
+            float4 sa = float4(ss[cell], ss[cell + 1], ss[cell + 2], ss[cell + 3]);
+            float4 sb = float4(ss[cell + 4], ss[cell + 5], ss[cell + 6], ss[cell + 7]);
+            int key = p0 + 8 * e;
+            AC_SEEN(sa.x, 0)
+            AC_SEEN(sa.y, 1)
+            AC_SEEN(sa.z, 2)
+            AC_SEEN(sa.w, 3)
+            AC_SEEN(sb.x, 4)
+            AC_SEEN(sb.y, 5)
+            AC_SEEN(sb.z, 6)
+            AC_SEEN(sb.w, 7)
+            float4 big = max(sa, sb);
+            float top = max(max(big.x, big.y), max(big.z, big.w));
+            top = max(top, simd_shuffle_xor(top, 1u));
+            top = max(top, simd_shuffle_xor(top, 2u));
+            top = max(max(top, simd_shuffle_xor(top, 4u)), m);
+            float f = exp(m - top);
+            m = top;
+            sa = exp(sa - top);
+            sb = exp(sb - top);
+            l = l * f + (sa.x + sa.y + sa.z + sa.w) + (sb.x + sb.y + sb.z + sb.w);
+            half4 e0 = half4(sa);
+            half4 e1 = half4(sb);
+            AC_PUT4(qe, cell, e0)
+            AC_PUT4(qe, cell + 4, e1)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            AC_LOAD(kr, k, p0 + 64)
+            AC_SUMS(0, oa, ob)
+            AC_SUMS(64, oc, od)
+        }
+        l += simd_shuffle_xor(l, 1u);
+        l += simd_shuffle_xor(l, 2u);
+        l += simd_shuffle_xor(l, 4u);
+        if (t < nq) \{
+            long at = long(t) * long(nh * 128) + long(h * 128 + 8 * e);
+            *(device float4 *)(out + at) = oa / l;
+            *(device float4 *)(out + (at + 4)) = ob / l;
+            *(device float4 *)(out + (at + 64)) = oc / l;
+            *(device float4 *)(out + (at + 68)) = od / l;
+        }
+    }
+"""

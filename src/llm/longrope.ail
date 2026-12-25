@@ -1,0 +1,127 @@
+# LongRoPE (Phi 3's and 4's long-context files): two sets of factors that
+# divide the rotation's frequencies, the short ones for a text of up to the
+# original context (4,096 tokens) and the long ones for a longer text, every
+# position of it. A text that grows past the original context is so read
+# again from its start with the long factors, as Hugging Face's generation
+# drops its cache there: a kept cache or a prompt read in parts gives the
+# numbers of the whole text read at once. llama.cpp picks the set once, by the
+# context it was opened with.
+#
+# A cache keeps its text for that (`Cache.lr_toks`) and which factors its keys
+# have (`lr_long`). Every pass asks `lr_fit` first and rotates by `lr_inv`.
+
+pub struct LongRope
+    ## The original context: a longer text takes the long factors.
+    orig int
+    ## `Model.inv_freq` by the long factors.
+    inv List[float]
+
+## The long factors of the GGUF metadata and tensors `g`, for the frequencies
+## `inv` before any factor; none where the file has none.
+fn gload_longrope(d bytes, g Gguf, arch str, inv List[float], ctx int) LongRope? ! Fail
+    if not g.tensors.contains("rope_factors_long.weight") or not g.tensors.contains("rope_factors_short.weight")
+        return none
+    ff := gvec(d, g, "rope_factors_long.weight")?
+    if ff.len() != inv.len()
+        return Fail(msg: "rope_factors_long has {ff.len()} factors for {inv.len()} frequencies")
+    LongRope(
+        orig: mint(g, "{arch}.rope.scaling.original_context_length", ctx),
+        inv: [inv[i] / ff[i] for i in 0..inv.len()],
+    )
+
+## The rotation's frequencies for a pass over `c`.
+fn lr_inv(m Model, c Cache) List[float]
+    if r := m.long
+        if c.lr_long
+            return r.inv
+    m.inv_freq
+
+## Says that `c` will hold a text of `n` tokens, fed in several passes: the
+## first of them then takes the factors of the whole.
+pub fn lr_aim(mut c Cache, n int)
+    c.lr_aim = n
+
+## A cache read from a file (`save_prefix`) that holds `ids`.
+fn lr_loaded(m Model, mut c Cache, ids List[int])
+    r := m.long else return
+    c.lr_long = ids.len() > r.orig
+    c.lr_orig = r.orig
+    c.lr_toks = ids
+
+## Before a pass feeds `toks` to `c`: reads the text again where this pass
+## needs the other factors than the cache's keys have.
+fn lr_fit(m Model, mut c Cache, toks List[int])
+    r := m.long else return
+    long := (c.pos + toks.len()).max(c.lr_aim) > r.orig
+    old := c.lr_toks[..c.pos]
+    if long != c.lr_long
+        mut f := new_cache(m)
+        f.lr_long = long
+        f.lr_orig = r.orig
+        if c.pos > 0
+            f.lr_aim = if long then r.orig + 1 else 0
+            _x := feed_run(m, mut f, old, false)
+        f.lr_aim = c.lr_aim
+        f.tail_off = c.tail_off
+        c = f
+    c.lr_toks = old.concat(toks)
+
+## How many of `n` tokens a pass that may be cut back (a draft's) may feed at
+## `c`: it stays on one side of the original context, for a cut would have the
+## text read again.
+fn lr_room(m Model, c Cache, n int) int
+    r := m.long else return n
+    if c.pos < r.orig then n.min(r.orig - c.pos) else n
+
+## Whether a pass of `n` tokens at `c` crosses the original context though no
+## longer text was announced: its first tokens take the short factors, as
+## they do one at a time.
+fn lr_crosses(m Model, c Cache, n int) bool
+    r := m.long else return false
+    c.pos < r.orig and c.pos + n > r.orig and c.lr_aim <= r.orig
+
+## The hidden state after `toks`, read at once.
+fn lr_last(m Model, toks List[int]) List[float]
+    mut c := new_cache(m)
+    feed_hidden(m, mut c, toks).last() else []
+
+@test fn a_text_past_the_original_context_takes_the_long_factors()
+    short := test_model32(32, 2, 4, 2, 64, 64)
+    mut far := short
+    far.inv_freq = [f / 3.0 for f in short.inv_freq]
+    mut m := short
+    m.long = LongRope(orig: 8, inv: far.inv_freq)
+    toks := [(7 * i + 3) % 64 for i in 0..12]
+    # The hidden states of a text read at once.
+    want := |x Model, n int| lr_last(x, toks[..n])
+    assert(want(short, 9) != want(far, 9))
+    assert_eq(want(m, 8), want(short, 8))
+    assert_eq(want(m, 9), want(far, 9))
+    # One token at a time, over the edge and back.
+    mut c := new_cache(m)
+    for n in 1..13
+        assert_eq(step_hidden(m, mut c, toks[n - 1]), want(if n > 8 then far else short, n))
+    truncate(mut c, 5)
+    assert_eq(step_hidden(m, mut c, toks[5]), want(short, 6))
+    # A pass that crosses gives each token its step's numbers, beside another
+    # stream too.
+    mut one := new_cache(m)
+    _x := feed_hidden(m, mut one, toks[..6])
+    mut pair := [one, new_cache(m)]
+    hs := steps_streams(m, mut pair, [toks[6..10], toks[..2]])
+    assert_eq(hs[..4], [want(short, 7), want(short, 8), want(far, 9), want(far, 10)])
+    assert_eq(hs[5], want(short, 2))
+    # A longer text announced: its start has the long factors, and no file
+    # takes it.
+    mut a := new_cache(m)
+    lr_aim(mut a, 10)
+    assert_eq(step_hidden(m, mut a, toks[0]), want(far, 1))
+    assert(state_refusal(a) != "" and state_refusal(pair[0]) == "")
+    # Nor a long text's start.
+    mut cut := new_cache(m)
+    _y := feed_hidden(m, mut cut, toks)
+    assert(state_refusal(cut) == "")
+    truncate(mut cut, 6)
+    assert(state_refusal(cut) != "")
+    # A draft stays on one side.
+    assert_eq([lr_room(m, pair[1], 9), lr_room(m, pair[0], 9), lr_room(short, pair[1], 9)], [6, 9, 9])

@@ -3,7 +3,7 @@
 # start maps the cache file and reads it in place (no parse, no maps to fill).
 #
 # Layout (offsets in bytes; numbers are u32 unless noted):
-#   0     magic "AILTOK3\n"
+#   0     magic "AILTOK5\n"
 #   8     i64 source size, 16 i64 source modified ms, 24 i64 source sample hash
 #   32    ids, 36 specials, 40 merge-table slots (a power of two), 44 piece bytes,
 #   48    model kind (`KIND_BPE` and the others), 52 text-table slots (a power
@@ -23,7 +23,7 @@
 #         scores share a rank) and its GGUF token type
 #   then  the vocabulary text bytes, then a UGM model's precompiled charsmap
 
-MAGIC := b"AILTOK3\n"
+MAGIC := b"AILTOK5\n"
 HEAD := 128
 BYTE_IDS := 128
 SPECIALS := 1152
@@ -142,7 +142,11 @@ fn raw_piece(text bytes, ty int, mut out List[u8])
         return
     out.push_bytes(text)
 
+## The bytes a byte-level token `key` prints: one for each of its characters,
+## or its text as it is when a character stands for no byte (Hugging Face's
+## ByteLevel decoder).
 fn piece_bytes(key bytes, code_byte List[int], mut out List[u8])
+    start := out.len()
     mut i := 0
     n := key.len()
     while i < n
@@ -164,7 +168,12 @@ fn piece_bytes(key bytes, code_byte List[int], mut out List[u8])
             cp = (cp << 6) | (key[i + k].to_int() & 0x3F)
         i += w
         v := if cp < code_byte.len() then code_byte[cp] else -1
-        out.push((if v >= 0 then v else 63).to_u8())
+        if v < 0
+            while out.len() > start
+                _ := out.pop()
+            out.push_bytes(key)
+            return
+        out.push(v.to_u8())
 
 ## U+2581, SentencePiece's mark for a space.
 SPACE_MARK := b"\xE2\x96\x81"
@@ -231,8 +240,23 @@ fn json_src(tj TokJson, space bool) VocabSrc ! Fail
                 src.types[id] = TT_BYTE
     for sp in tj.specials
         src.texts[sp.1] = sp.0
-        src.types[sp.1] = TT_CONTROL
+        # Gemma lists its runs of spaces (`▁▁`) as added tokens; they print spaces.
+        src.types[sp.1] = if space and all_marks(sp.0) then TT_NORMAL else TT_CONTROL
     src
+
+## Whether `text` is U+2581 marks alone.
+fn all_marks(text bytes) bool
+    if text.len() == 0 or text.len() % 3 != 0
+        return false
+    for i in 0..text.len() / 3
+        if text[3 * i..3 * i + 3] != SPACE_MARK
+            return false
+    true
+
+@test fn runs_of_marks()
+    assert(all_marks("\u{2581}\u{2581}".to_bytes()))
+    assert(not all_marks("\u{2581}a..".to_bytes()))
+    assert(not all_marks(b""))
 
 ## The flat table for `src`, stamped with `key`.
 fn build_table(src VocabSrc, key SourceKey) bytes ! Fail
@@ -283,6 +307,8 @@ fn build_table(src VocabSrc, key SourceKey) bytes ! Fail
         elif src.kind == KIND_BPE
             if ty == TT_UNKNOWN or ty == TT_CONTROL or ty == TT_USER
                 raw.push_bytes(texts[id])
+            elif texts[id].ends_with(DNA_MARK)
+                raw.push_bytes(dna_piece(texts[id]))
             else
                 piece_bytes(texts[id], code_byte, mut raw)
         elif src.kind == KIND_RWKV
@@ -302,10 +328,19 @@ fn build_table(src VocabSrc, key SourceKey) bytes ! Fail
         cap *= 2
     mask := cap - 1
     mut slots := [0 for _s in 0..cap * 4]
+    # A merge may make a text that is no token: it gets an id from `size` on,
+    # so later merges of it are found.
+    mut made := Map[bytes, int]()
     for rank, mg in src.merges.enumerate()
-        a := by_text.get(mg.0) else continue
-        b := by_text.get(mg.1) else continue
-        m := by_text.get(mg.0 + mg.1) else continue
+        a := by_text.get(mg.0) else made.get(mg.0) else continue
+        b := by_text.get(mg.1) else made.get(mg.1) else continue
+        both := mg.0 + mg.1
+        mut m := by_text.get(both) else made.get(both) else -1
+        if m < 0
+            m = size + made.len()
+            if m >= ID_LIMIT
+                continue
+            made[both] = m
         mut s := slot_of(a, b, mask)
         while slots[s * 4] != 0 and not (slots[s * 4] == a + 1 and slots[s * 4 + 1] == b)
             s = (s + 1) & mask
@@ -732,6 +767,8 @@ pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
     kind := match model
         "gpt2" => KIND_BPE
         "gemma4" => KIND_BPE
+        "whitespace" => KIND_BPE
+        "hybriddna" => KIND_BPE
         "llama" => KIND_SPM
         "t5" => KIND_UGM
         "bert" => KIND_WPM
@@ -740,7 +777,7 @@ pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
         "plamo3" => KIND_PLAMO3
         _ => -1
     if kind < 0
-        return Fail(msg: "{path}: tokenizer model {model} is not supported yet (gpt2, llama, t5, bert, rwkv, plamo2 and plamo3 are)")
+        return Fail(msg: "{path}: tokenizer model {model} is not supported yet (gpt2, gemma4, hybriddna, whitespace, llama, t5, bert, rwkv, plamo2 and plamo3 are)")
     # A BPE model's pre-tokenizer from `tokenizer.ggml.pre` ("" is
     # llama.cpp's "default"), with that name's options (pre_data.ail).
     mut pname := "default"
@@ -751,8 +788,6 @@ pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
         pname = "gemma4"
     pre := pre_named(pname) else err
         return Fail(msg: "{path}: {err.msg}")
-    if kind == KIND_BPE and pre.raw and pre.kind != "GEMMA4"
-        return Fail(msg: "{path}: pre-tokenizer {pname} works on raw UTF-8 tokens, not byte-level ones; not supported yet")
     pflags := if kind == KIND_BPE then pre.flags else 0
     mut t := gguf_table(path, d, g, kind, kind == KIND_BPE and pre.raw)?
     if kind == KIND_BPE
@@ -779,8 +814,22 @@ pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
         eos = 2
     t.unk = if kind == KIND_SPM or plamo then 0 else if kind == KIND_UGM then 2 else -1
     t.add_space = kind == KIND_SPM
+    t.prepend_always = (pflags & PF_METASPACE_ALWAYS) != 0
+    if model == "whitespace"
+        t.ws_drop = true
+        t.ws_lower = if a := g.meta.get("tokenizer.ggml.normalizer.lowercase") then a.i
+            != 0 else false
+    if model == "hybriddna"
+        dna := [t.find(x, 0, x.len()) for x in [b"<dna>", b"</dna>", b"<oov>"]]
+        if not dna.contains(-1)
+            t.dna_ids = dna
+        if a := g.meta.get("tokenizer.ggml.dna_auto_tags")
+            t.dna_tags = a.i != 0
     if a := g.meta.get("tokenizer.ggml.add_bos_token")
         add_bos = a.i != 0
+    # llama.cpp puts the BOS first for Gemma 4 whatever the file says.
+    if pre.kind == "GEMMA4" and kind == KIND_BPE
+        add_bos = true
     if a := g.meta.get("tokenizer.ggml.add_eos_token")
         add_eos = a.i != 0
     if a := g.meta.get("tokenizer.ggml.add_space_prefix")
@@ -792,6 +841,12 @@ pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
         t.nfc = kind == KIND_UGM and a.i != 0
     if a := g.meta.get("tokenizer.ggml.metaspace.prepend_scheme")
         t.prepend_first = a.s == "first"
+        t.prepend_always = a.s == "always"
+    auto := gguf_auto_control(g, [t.text_of(sp.1) for sp in t.specials])
+    t.ctl = [
+        sp.1
+        for sp in t.specials if t.type_of(sp.1) == TT_USER and auto.contains(t.text_of(sp.1))
+    ]
     # An id out of range keeps the default, as llama.cpp does.
     if v := g.meta.get("tokenizer.ggml.bos_token_id")
         if v.i >= 0 and v.i < t.size
@@ -808,31 +863,89 @@ pub fn load_gguf_tokenizer(path str, d bytes, g Gguf) Tokenizer ! Fail
         t.eos_add = eos
     if kind == KIND_UGM
         t.unk_score = ugm_unknown_score(t)
+        t.ugm_bytes = ugm_byte_tokens(t)
     if kind == KIND_WPM
         wpm_setup(mut t, g)
     # llama.cpp's per-model token attributes: a Phi-3 model's special tokens
     # (and `</s>`) take the spaces after them, except `<unk>`, `<s>` and
     # `<|endoftext|>`.
     gname := if v := g.meta.get("general.name") then v.s.to_lower() else ""
-    if gname.contains("phi-3") or gname.contains("phi3")
+    arch := if v := g.meta.get("general.architecture") then v.s.to_lower() else ""
+    if pname.starts_with("jina-v2-")
+        or pname == "mmbert"
+        or arch == "nomic-bert-moe"
+        or arch == "jina-bert-v3"
+        for sp in t.specials
+            if sp.0 == "<mask>"
+                t.lstrip.push(sp.1)
+    elif arch == "aion"
+        for sp in t.specials
+            if AION_RSTRIP.contains(sp.0)
+                t.rstrip.push(sp.1)
+    elif gname.contains("modern-bert")
+        and not gname.contains("phi-3")
+        and not gname.contains("phi3")
+        for sp in t.specials
+            if sp.0 == "[MASK]"
+                t.lstrip.push(sp.1)
+    elif gname.contains("phi-3") or gname.contains("phi3")
         for sp in t.specials
             if not ["<unk>", "<s>", "<|endoftext|>"].contains(sp.0)
                 t.rstrip.push(sp.1)
         for sp in t.specials
             if sp.0 == "</s>" and not t.rstrip.contains(sp.1)
                 t.rstrip.push(sp.1)
-    for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
-        if e := g.meta.get(key)
-            if e.i >= 0 and not t.eog.contains(e.i)
-                t.eog.push(e.i)
-    if eos >= 0 and kind != KIND_BPE and not t.eog.contains(eos)
+    # The tokens that end an answer: the metadata's EOS, EOT and EOM, and the
+    # padding, repository and file separators of fill-in-the-middle, by the
+    # metadata or by their texts (`ROLE_CONTROL`).
+    for role in ROLE_CONTROL
+        if not EOG_ROLES.contains(role.0)
+            continue
+        mut id := -1
+        if e := g.meta.get(role.0)
+            if e.i >= 0 and e.i < t.size
+                id = e.i
+        for sp in t.specials
+            if id < 0 and role.1.contains(sp.0)
+                id = sp.1
+        if id >= 0 and not t.eog.contains(id)
+            t.eog.push(id)
+    if pre.kind == "FLINT" and kind == KIND_BPE
+        for sp in t.specials
+            if sp.0 == "<|user|>" or sp.0 == "<|observation|>"
+                t.eog.push(sp.1)
+    if eos >= 0 and not t.eog.contains(eos)
         t.eog.push(eos)
     set_eog(mut t)
     t
 
+## The roles of `ROLE_CONTROL` whose token ends an answer.
+EOG_ROLES := [
+    "tokenizer.ggml.eot_token_id",
+    "tokenizer.ggml.eom_token_id",
+    "tokenizer.ggml.fim_pad_token_id",
+    "tokenizer.ggml.fim_rep_token_id",
+    "tokenizer.ggml.fim_sep_token_id",
+]
+
+## Aion's chat and tool tokens, which take the white space after them
+## (llama.cpp's RSTRIP attribute for the architecture; its files carry none).
+AION_RSTRIP := [
+    "<|assistant|>",
+    "<|end|>",
+    "<|user|>",
+    "<|system|>",
+    "<|tool|>",
+    "<|/tool|>",
+    "<|tool_call|>",
+    "<|/tool_call|>",
+    "<|tool_response|>",
+    "<|tag|>",
+]
+
 ## The flat table of a GGUF file's tokenizer (`kind`), from the cache or built.
 fn gguf_table(path str, d bytes, g Gguf, kind int, raw bool) Tokenizer ! Fail
-    meta := fs.metadata(path) else return Fail(msg: "cannot read {path}")
+    meta := fs.metadata(first_file(path)) else return Fail(msg: "cannot read {path}")
     key := SourceKey(size: meta.size, modified: meta.modified_ms, hash: sample_hash(d))
     name := "tok-{key.size}-{(key.hash & 0xFFFFFFFFFFFF).to_hex()}.bin"
     for dir in cache_dirs()
@@ -859,21 +972,38 @@ fn gguf_table(path str, d bytes, g Gguf, kind int, raw bool) Tokenizer ! Fail
         types := gguf_ints(d, tt)?
         if types.len() < n
             return Fail(msg: "{path}: fewer token types than tokens")
-        src.types = types[..n]
+        # llama.cpp reads a type it does not know as a token with none.
+        src.types = [if t >= 0 and t <= TT_BYTE then t else 0 for t in types[..n]]
     if sv := g.meta.get("tokenizer.ggml.scores")
         scores := gguf_floats(d, sv)?
         if scores.len() < n
             return Fail(msg: "{path}: fewer token scores than tokens")
         src.scores = scores[..n]
+    elif kind == KIND_SPM
+        # A file without scores (ergo_logits.ail).
+        src.scores = rank_scores(src.types)
     if kind == KIND_BPE
-        mv := g.meta.get("tokenizer.ggml.merges") else return Fail(msg: "{path}: no tokenizer.ggml.merges")
+        # Kimi K2 files may have no merges (llama.cpp).
+        kimi := if p := g.meta.get("tokenizer.ggml.pre") then p.s == "kimi-k2" else false
+        mut merges := List[bytes]()
+        if mv := g.meta.get("tokenizer.ggml.merges")
+            merges = gguf_byte_strings(d, mv)?
+        elif not kimi
+            return Fail(msg: "{path}: no tokenizer.ggml.merges")
         # A space from the second byte on splits a merge; one without
         # never matches (llama.cpp reads it as an empty pair: src/llama-vocab.cpp).
-        for mb in gguf_byte_strings(d, mv)?
+        for mb in merges
             if mb.len() < 2
                 continue
             sp := mb[1..].find(b" ") else continue
             src.merges.push((mb[..sp + 1], mb[sp + 2..]))
+        # Files with tekken's tokens alone (mistral5.ail): control tokens, then
+        # the others in the order they were learned.
+        if sc := g.meta.get("tokenizer.ggml.tekken_special_count")
+            if merges.is_empty()
+                src.merges = rank_merges(toks, sc.i)
+            if g.meta.get("tokenizer.ggml.token_type") == none
+                src.types = [if i < sc.i then TT_CONTROL else TT_NORMAL for i in 0..n]
     src.auto_control = gguf_auto_control(g, toks)
     if kind == KIND_UGM
         if cv := g.meta.get("tokenizer.ggml.precompiled_charsmap")
@@ -882,3 +1012,52 @@ fn gguf_table(path str, d bytes, g Gguf, kind int, raw bool) Tokenizer ! Fail
         return Fail(msg: "{path}: {err.msg}")
     save_cache(name, table)
     open_table(table, key) else return Fail(msg: "{path}: bad table")
+
+## A tokenizer of the byte-level tokens `texts` (types `types`) and `merges`.
+fn tiny_bpe(texts List[bytes], types List[int], merges List[(bytes, bytes)]) Tokenizer ! Fail
+    key := SourceKey(size: 0, modified: 0, hash: 0)
+    src := VocabSrc(
+        kind: KIND_BPE,
+        texts: texts,
+        types: types,
+        scores: [0.0 for _t in texts],
+        merges: merges,
+        cmap: b"",
+    )
+    data := build_table(src, key)?
+    open_table(data, key) else return Fail(msg: "the table does not open")
+
+@test fn bpe_merges_one_pair_at_a_time()
+    # Joining the first two of "aaaa" makes a pair of lower rank: it goes
+    # before the other two.
+    t := tiny_bpe([b"a", b"aa", b"aaa"], [1, 1, 1], [(b"aa", b"a"), (b"a", b"a")])?
+    assert_eq(encode(t, "aaaa"), [2, 0])
+    # "bb" is no token but merges on; left over, it is its bytes.
+    u := tiny_bpe([b"b", b"bbb"], [1, 1], [(b"b", b"b"), (b"bb", b"b")])?
+    assert_eq(encode(u, "bbb"), [1])
+    assert_eq(encode(u, "bb"), [0, 0])
+    assert_eq(encode(u, "bbbbb"), [0, 0, 1])
+
+@test fn end_of_answer_tokens_as_llama_cpp_has_them()
+    # gpt-oss: `<|end|>` ends a message, not the answer.
+    mut t := tiny_bpe([b"a", b"<|end|>", b"<|return|>", b"<|call|>"], [1, 3, 3, 3], [])?
+    set_eog(mut t)
+    assert_eq(t.eog, [2, 3])
+    mut u := tiny_bpe([b"a", b"<|end|>", b"</s>"], [1, 3, 3], [])?
+    set_eog(mut u)
+    assert_eq(u.eog, [1, 2])
+    mut v := tiny_bpe([b"a", b"<|tool_response>", b"</s>"], [1, 3, 3], [])?
+    set_eog(mut v)
+    assert_eq(v.eog, [1])
+
+@test fn a_token_with_no_byte_prints_its_text()
+    t := tiny_bpe(["Ġa".to_bytes(), "Ġ\u{200D}".to_bytes()], [1, 1], [])?
+    assert_eq(decode(t, [0]), " a")
+    assert_eq(decode(t, [1]), "Ġ\u{200D}")
+
+@test fn control_texts_are_text_without_parse_special()
+    # 3 is a control token, 4 a user-defined one, which is cut out either way.
+    t := tiny_bpe([b"<", b"c", b">", b"<c>", b"<<"], [1, 1, 1, 3, 4], [])?
+    assert_eq(encode(t, "<c><<"), [3, 4])
+    assert_eq(encode_as(t, "<c><<", false), [0, 1, 2, 4])
+    assert_eq(with_ends(t, [0]), [0])

@@ -6,17 +6,18 @@
 #
 # Every product with weights (convolutions of any kernel, stride, padding and dilation, the transposed convolutions as
 # products over two input steps whose heads are the four output phases, the linear layers) is one kernel with a 2-D key
-# (output row, column) whose taps are read with zero padding from a channels-last input: on Metal `dmg_mm` of
+# (output row, column) whose taps are read with zero padding from a channels-last input: on Metal `dmp_cv` and, for the
+# linear layers, `dmp_mm` of demucs_gpu_pack.ail over packed weights, or for few filters or odd channels `dmg_mm` of
 # demucs_gpu_simd.ail, 8 x 8 SIMD-group fragments over a tile as wide as the layer asks for, elsewhere `dmg_conv`, a 64 x
-# 64 tile of keys by heads, 16 numbers a step. Attention is `dmg_fl` of demucs_gpu_simd.ail on Metal, elsewhere
+# 64 tile of keys by heads, 16 numbers a step. Attention is `dmp_attn` of demucs_gpu_pack.ail on Metal, elsewhere
 # `dmg_conv` twice a head with a softmax between. The rest are plain kernels: a line's mean and deviation, the norm with
 # its affine and GELU, GLU, the residual branch's norm + GLU + scale, layer norm, a transpose and adds, four numbers a
 # thread where the channels allow. Weights are the file's halves, activations f32; the GPU's sums are in another order
 # than the CPU's, so the stems differ in the last bits.
 #
 # `AIL_DEMUCS_GPU` holds words that change the kernels, to compare them: `plain` (the kernels of a device without SIMD
-# groups), `half` (the keys' tile in half precision), `nopf` (no loads ahead), `ftr2`, `fbk16` and `fbk64` (attention's
-# tile). `DM_PROF=1` prints each segment's times, `DM_PROF=kernels` one segment's device time by kernel,
+# groups), `half` (the keys' tile in half precision), `pf` (a step's loads ahead of the step before's products), `ftr1`, `fbk16` and `fbk64` (attention's
+# tile), and those of demucs_gpu_pack.ail (`dmp_open`; `loose`, `fl`, `nocv` and `wide` turn its kernels off). `DM_PROF=1` prints each segment's times, `DM_PROF=kernels` one segment's device time by kernel,
 # `DM_GPU_TIME` where each segment's time goes (`dmg_finish`).
 use std.env
 use std.gpu
@@ -39,6 +40,10 @@ struct DmgConv
     pw int
     dh int
     dw int
+    ## `w` is packed for demucs_gpu_pack.ail's products.
+    packed bool = false
+    ## The rows are in pairs of strips and the product writes the gated unit's `heads / 2` channels (`dmg_paired`).
+    glu bool = false
 
 struct DmgDLayer
     c1 DmgConv
@@ -134,6 +139,11 @@ struct DmgProd
     phase_y bool = false
     ## The weights are halves (a layer's own), not f32 (attention's keys and values).
     half bool = true
+    ## The weights are packed (`DmgConv.packed`, `glu`).
+    packed bool = false
+    glu bool = false
+    ## Packed: the results are added to what is there.
+    add bool = false
 
 ## The kernels by entry name, the device and the jobs being built.
 struct DmgB
@@ -142,32 +152,95 @@ struct DmgB
     ## The kernels of demucs_gpu_simd.ail are there.
     simd bool
     ftr int
+    ## demucs_gpu_pack.ail's attention, and its convolutions, with its products.
+    flash bool
+    cv bool
+    ## The residual branches' widest layer is made twice, not stored.
+    thin bool
     jobs List[gpu.Job]
     names List[str]
     ## A label a job (`DmGpu.tags`) and the branch being built: `spec`, `wave` or `tr`.
     tags List[str]
     part str
-    ## Buffers of values that die inside a layer, by role, reused by every later layer they are big enough for
-    ## (the jobs run in order); a bigger one replaces it for the jobs after.
-    scr Map[str, gpu.Buffer]
-    scr_n Map[str, int]
-    bytes int
+    ## The activations: a stand-in each and the numbers it holds. `dmg_place` gives them their memory once every job
+    ## that uses them is known.
+    acts List[gpu.Buffer]
+    sizes List[int]
+    ## The packed products and attention of demucs_gpu_pack.ail, else empty; the jobs that pack the weights, and the
+    ## weights they read, given back after.
+    dp List[DmpKernels]
+    packs List[gpu.Job]
+    loose List[gpu.Buffer]
 
-## A scratch buffer for role `name` of at least `n` numbers.
-fn DmgB.scratch(mut self, name str, n int) gpu.Buffer ! Fail
-    if have := self.scr.get(name)
-        if (self.scr_n.get(name) else 0) >= n
-            return have
-    b := dmg_buf(self.dev, n)?
-    self.bytes += 4 * n
-    self.scr[name] = b
-    self.scr_n[name] = n
+## An activation of `n` numbers.
+fn DmgB.act(mut self, n int) gpu.Buffer ! Fail
+    b := dmg_buf(self.dev, 1)?
+    self.acts.push(b)
+    self.sizes.push(n.max(1))
     b
 
-## A buffer that outlives its layer.
-fn DmgB.keep(mut self, n int) gpu.Buffer ! Fail
-    self.bytes += 4 * n
-    dmg_buf(self.dev, n)
+## The first and the last job that uses each activation, then the activations laid into as few buffers as their
+## lifetimes allow (a buffer is taken again by the next activation that starts after its last use, the closest in size
+## first) and the jobs turned to those. `last` is read by the CPU afterwards and gets a buffer of its own, which is
+## returned with the bytes of all of them.
+fn dmg_place(dev gpu.Device, mut jobs List[gpu.Job], acts List[gpu.Buffer], sizes List[int], last gpu.Buffer)(
+    gpu.Buffer,
+    int,
+) ! Fail
+    na := acts.len()
+    mut first := [-1 for _ in 0..na]
+    mut end := [-1 for _ in 0..na]
+    mut uses := [[-1 for _ in 0..j.bufs.len()] for j in jobs]
+    for t, j in jobs.enumerate()
+        for i in 0..j.bufs.len()
+            for a in 0..na
+                if j.bufs[i].same(acts[a])
+                    uses[t][i] = a
+                    if first[a] < 0
+                        first[a] = t
+                    end[a] = t
+    # Activations in the order of their first job (several start at one job), each into a place.
+    mut starts := [List[int]() for _ in 0..jobs.len()]
+    mut place := [-1 for _ in 0..na]
+    mut room := List[int]()
+    mut free_at := List[int]()
+    for a in 0..na
+        if first[a] >= 0
+            starts[first[a]].push(a)
+    for t in 0..jobs.len()
+        for a in starts[t]
+            n := sizes[a]
+            mut best := -1
+            if not acts[a].same(last)
+                for p in 0..room.len()
+                    if free_at[p] < t
+                        if best < 0
+                            best = p
+                        elif room[p] >= n and (room[best] < n or room[p] < room[best])
+                            best = p
+                        elif room[best] < n and room[p] > room[best]
+                            best = p
+            if best < 0
+                best = room.len()
+                room.push(0)
+                free_at.push(0)
+            room[best] = room[best].max(n)
+            free_at[best] = if acts[a].same(last) then jobs.len() else end[a]
+            place[a] = best
+    mut bufs := List[gpu.Buffer]()
+    mut total := 0
+    for n in room
+        bufs.push(dmg_buf(dev, n)?)
+        total += 4 * n
+    mut out := last
+    for a in 0..na
+        if acts[a].same(last) and place[a] >= 0
+            out = bufs[place[a]]
+    for t in 0..jobs.len()
+        for i in 0..uses[t].len()
+            if uses[t][i] >= 0
+                jobs[t].bufs[i] = bufs[place[uses[t][i]]]
+    (out, total)
 
 fn dmg_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
     dev.buffer(n.max(1) * 4) else err
@@ -184,6 +257,8 @@ fn dmg_wst(kk int) int
     (kk + 15) / 16 * 16
 
 ## A device buffer of the halves of `d` at the byte ranges `rows` (each `n` bytes), one row every `dmg_wst` numbers.
+## Ranges that already lie so in the file go in one copy. Off Metal each copy is a command to the driver, so the rest is
+## laid out in the host's memory first, a few MB at a time.
 fn dmg_rows(dev gpu.Device, d bytes, rows List[int], n int, kk int) gpu.Buffer ! Fail
     wst := 2 * dmg_wst(kk)
     per := 2 * kk / n
@@ -191,6 +266,16 @@ fn dmg_rows(dev gpu.Device, d bytes, rows List[int], n int, kk int) gpu.Buffer !
     b := dev.buffer(nr * wst) else err
         return Fail(msg: "GPU buffer of {nr * wst} bytes: {err.why}")
     pad := wst - 2 * kk
+    if pad == 0 and dmg_in_line(rows, n)
+        if rows.len() > 0
+            b.put_range(0, d, rows[0], rows.len() * n)
+        return b
+    if dev.spirv()
+        step := (DMG_UP_BYTES / wst).max(1)
+        for k in 0..(nr + step - 1) / step
+            part := dmg_packed(d, rows, n, per, pad, k * step, nr.min((k + 1) * step))
+            b.put_range(k * step * wst, part, 0, part.len())
+        return b
     zeros := bytes.from_list([0.to_u8() for _ in 0..pad])
     for r in 0..nr
         for i in 0..per
@@ -199,11 +284,62 @@ fn dmg_rows(dev gpu.Device, d bytes, rows List[int], n int, kk int) gpu.Buffer !
             b.put_range(r * wst + 2 * kk, zeros, 0, pad)
     b
 
-fn dmg_conv_of(dev gpu.Device, cv DmConv) DmgConv ! Fail
+## Bytes of a weight laid out in the host's memory for one copy to the device.
+DMG_UP_BYTES := 4194304
+
+## True where each range of `n` bytes starts where the one before it ends.
+fn dmg_in_line(rows List[int], n int) bool
+    for i in 1..rows.len()
+        if rows[i] != rows[i - 1] + n
+            return false
+    true
+
+## Rows `r0..r1` as they lie on the device: each `per` ranges of `n` bytes, then `pad` zeros.
+fn dmg_packed(d bytes, rows List[int], n int, per int, pad int, r0 int, r1 int) bytes
+    mut out := List[u8]()
+    out.reserve((r1 - r0) * (per * n + pad))
+    for r in r0..r1
+        for i in 0..per
+            at := rows[r * per + i]
+            out.push_bytes(d[at..at + n])
+        for _ in 0..pad
+            out.push(0)
+    bytes.from_list(out)
+
+@test fn dmg_rows_lie_as_on_the_device()
+    d := bytes.from_list([(i * 7 + 1).bit_and(255).to_u8() for i in 0..64])
+    assert(dmg_in_line([4, 10, 16], 6), "one range")
+    assert(not dmg_in_line([4, 10, 17], 6), "a gap")
+    # rows of two ranges of 4 bytes, the second range first in the file, and 8 bytes of zeros
+    rows := [20, 4, 24, 8, 28, 12]
+    got := dmg_packed(d, rows, 4, 2, 8, 1, 3)
+    mut want := List[u8]()
+    for r in 1..3
+        for i in 0..2
+            for k in 0..4
+                want.push(d[rows[2 * r + i] + k])
+        for _ in 0..8
+            want.push(0)
+    assert_eq(got, bytes.from_list(want))
+
+## Row `r` of a gated unit's matrix of `rows` rows in the order its joined product takes: 16 rows of the first half, then the
+## 16 that gate them.
+fn dmg_paired(r int, rows int) int
+    r / 32 * 16 + r % 16 + r % 32 / 16 * (rows / 2)
+
+@test fn dmg_paired_takes_each_row_once()
+    got := [dmg_paired(r, 96) for r in 0..96]
+    assert_eq(got[14..18], [14, 15, 48, 49])
+    assert_eq(got[31..34], [63, 16, 17])
+    assert_eq(got.sorted(), [r for r in 0..96])
+
+fn dmg_conv_of(dev gpu.Device, cv DmConv, glu bool) DmgConv ! Fail
     w := cv.w
+    at := [if glu then dmg_paired(r, w.rows) else r for r in 0..w.rows]
     DmgConv(
-        w: dmg_rows(dev, w.d, [w.off + 2 * r * w.cols for r in 0..w.rows], 2 * w.cols, w.cols)?,
-        b: dmg_up(dev, w.bias)?,
+        w: dmg_rows(dev, w.d, [w.off + 2 * r * w.cols for r in at], 2 * w.cols, w.cols)?,
+        b: dmg_up(dev, if glu and w.bias.len() > 0 then [w.bias[r] for r in at] else w.bias)?,
+        glu: glu,
         hasb: w.bias.len() > 0,
         heads: w.rows,
         cin: w.cols / (cv.kh * cv.kw),
@@ -218,7 +354,62 @@ fn dmg_conv_of(dev gpu.Device, cv DmConv) DmgConv ! Fail
     )
 
 fn dmg_lin_of(dev gpu.Device, w DmW) DmgConv ! Fail
-    dmg_conv_of(dev, DmConv(w: w, kh: 1, kw: 1))
+    dmg_conv_of(dev, DmConv(w: w, kh: 1, kw: 1), false)
+
+## `c` with its weights packed, a row's zeros up to `dmg_wst` with it.
+fn DmgB.packed(mut self, c DmgConv) DmgConv ! Fail
+    cols := dmg_wst(c.kh * c.kw * c.cin)
+    pw := self.dev.buffer(2 * pk_len(c.heads, cols)) else err
+        return Fail(msg: "GPU buffer of packed weights: {err.why}")
+    self.packs.push(self.dp[0].pack.pack_job(c.w, 0, pw, 0, c.heads, cols))
+    self.loose.push(c.w)
+    mut o := c
+    o.w = pw
+    o.packed = true
+    o
+
+## A linear layer's weights, packed where the products over packed weights run (rows that have no zeros after them on
+## the device).
+fn DmgB.lin_of(mut self, w DmW) DmgConv ! Fail
+    c := dmg_lin_of(self.dev, w)?
+    if self.dp.is_empty() or c.cin % 16 != 0 then c else self.packed(c)?
+
+## The widening layer of a residual branch, in the form `DmpKernels.thin_job` takes where that runs (`DmgConv.glu`). The
+## kernels read the bias in the file's order.
+fn DmgB.thin_of(mut self, w DmW) DmgConv ! Fail
+    if self.dp.is_empty() or not self.thin or w.rows % 32 != 0 or w.cols % 2 != 0 or w.bias.is_empty()
+        return self.lin_of(w)
+    c := dmg_conv_of(self.dev, DmConv(w: w, kh: 1, kw: 1), true)?
+    mut o := self.packed(c)?
+    o.b = dmg_up(self.dev, w.bias)?
+    o
+
+## Whether a convolution of `rows` filters, `cin` channels and `cols` weights a filter runs packed. Few filters would leave
+## most of a strip empty.
+fn DmgB.conv_packs(self, rows int, cin int, cols int) bool
+    self.cv and not self.dp.is_empty() and cin % 8 == 0 and cols % 16 == 0 and (rows % 32 == 0 or rows >= 48)
+
+## A convolution's weights; `glu`: a gated unit follows, which the packed product writes itself (`DmgConv.glu`).
+fn DmgB.conv_of(mut self, cv DmConv, glu bool) DmgConv ! Fail
+    w := cv.w
+    p := self.conv_packs(w.rows, w.cols / (cv.kh * cv.kw), w.cols)
+    c := dmg_conv_of(self.dev, cv, glu and p and w.rows % 32 == 0)?
+    if p then self.packed(c)? else c
+
+fn DmgB.convtr_of(mut self, dd DmDec, freq bool) DmgConv ! Fail
+    c := dmg_convtr_of(self.dev, dd, freq)?
+    if self.conv_packs(c.heads, c.cin, 2 * c.cin) then self.packed(c)? else c
+
+## Packs the weights `packed` asked for and gives the unpacked ones back.
+fn DmgB.pack(mut self) ! Fail
+    if self.packs.is_empty()
+        return
+    self.dev.run_all(self.packs) else err
+        return Fail(msg: "packing the weights: {err.why}")
+    for w in self.loose
+        w.release()
+    self.packs.clear()
+    self.loose.clear()
 
 ## A transposed convolution (kernel 8, stride 4, cut 2) as a product over two input steps (`i0 - 1`, `i0`) whose
 ## `4 co` heads are the output phases: head `(r, o)` holds kernel taps `r + 4` (step `i0 - 1`) then `r` (step `i0`).
@@ -249,39 +440,39 @@ fn dmg_convtr_of(dev gpu.Device, dd DmDec, freq bool) DmgConv ! Fail
         dw: 1,
     )
 
-fn dmg_dlayers(dev gpu.Device, ls List[DmDLayer]) List[DmgDLayer] ! Fail
+fn DmgB.dlayers(mut self, ls List[DmDLayer]) List[DmgDLayer] ! Fail
     mut out := List[DmgDLayer]()
     for l in ls
         out.push(DmgDLayer(
-            c1: dmg_conv_of(dev, l.conv1)?,
-            g1: dmg_up(dev, l.g1)?,
-            b1: dmg_up(dev, l.b1)?,
-            c2: dmg_lin_of(dev, l.w2)?,
-            g2: dmg_up(dev, l.g2)?,
-            b2: dmg_up(dev, l.b2)?,
-            s: dmg_up(dev, l.scale)?,
+            c1: self.conv_of(l.conv1, false)?,
+            g1: dmg_up(self.dev, l.g1)?,
+            b1: dmg_up(self.dev, l.b1)?,
+            c2: self.thin_of(l.w2)?,
+            g2: dmg_up(self.dev, l.g2)?,
+            b2: dmg_up(self.dev, l.b2)?,
+            s: dmg_up(self.dev, l.scale)?,
         ))
     out
 
-fn dmg_tlayer(dev gpu.Device, l DmTLayer) DmgTLayer ! Fail
+fn DmgB.tlayer_of(mut self, l DmTLayer) DmgTLayer ! Fail
     DmgTLayer(
         cross: l.cross,
-        q: dmg_lin_of(dev, l.q)?,
-        k: dmg_lin_of(dev, l.k)?,
-        v: dmg_lin_of(dev, l.v)?,
-        o: dmg_lin_of(dev, l.out)?,
-        l1: dmg_lin_of(dev, l.lin1)?,
-        l2: dmg_lin_of(dev, l.lin2)?,
-        n1g: dmg_up(dev, l.n1g)?,
-        n1b: dmg_up(dev, l.n1b)?,
-        n2g: dmg_up(dev, l.n2g)?,
-        n2b: dmg_up(dev, l.n2b)?,
-        n3g: dmg_up(dev, l.n3g)?,
-        n3b: dmg_up(dev, l.n3b)?,
-        nog: dmg_up(dev, l.nog)?,
-        nob: dmg_up(dev, l.nob)?,
-        g1: dmg_up(dev, l.gamma1)?,
-        g2: dmg_up(dev, l.gamma2)?,
+        q: self.lin_of(l.q)?,
+        k: self.lin_of(l.k)?,
+        v: self.lin_of(l.v)?,
+        o: self.lin_of(l.out)?,
+        l1: self.lin_of(l.lin1)?,
+        l2: self.lin_of(l.lin2)?,
+        n1g: dmg_up(self.dev, l.n1g)?,
+        n1b: dmg_up(self.dev, l.n1b)?,
+        n2g: dmg_up(self.dev, l.n2g)?,
+        n2b: dmg_up(self.dev, l.n2b)?,
+        n3g: dmg_up(self.dev, l.n3g)?,
+        n3b: dmg_up(self.dev, l.n3b)?,
+        nog: dmg_up(self.dev, l.nog)?,
+        nob: dmg_up(self.dev, l.nob)?,
+        g1: dmg_up(self.dev, l.gamma1)?,
+        g2: dmg_up(self.dev, l.gamma2)?,
     )
 
 # ---------------------------------------------------------------- jobs
@@ -294,6 +485,40 @@ fn DmgB.push(mut self, name str, kind str, j gpu.Job)
 
 ## `kind` names the product in the timing.
 fn DmgB.prod(mut self, kind str, s DmgProd, w gpu.Buffer, woff int, x gpu.Buffer, xoff int, b gpu.Buffer, out gpu.Buffer, ooff int)
+    if s.packed
+        shape := "in {s.hin}x{s.win}x{s.cin}, {s.heads} heads, kernel {s.kk / s.cin / s.kw}x{s.kw}, stride {s.sh}x{s.sw}, dilation {s.dh}x{s.dw}, packed"
+        flags := (if s.bias then 1 else 0) + (if s.gelu then 4 else 0) + (if s.phase_y then 8 else 0) + (if s.glu then 64 else 0) + (if s.add then 32 else 0)
+        self.push("dmp_cv", "{kind}|{shape}", gpu.Job(
+            p: self.dp[0].cv,
+            bufs: [w, x, b, out],
+            consts: [
+                s.n,
+                s.heads,
+                s.cin,
+                s.kk / s.cin / s.kw,
+                s.kw,
+                s.wo,
+                s.hin,
+                s.win,
+                s.sh,
+                s.sw,
+                s.ph,
+                s.pw,
+                s.dh,
+                s.dw,
+                s.pwid,
+                s.omy,
+                s.oay,
+                s.omx,
+                s.oax,
+                s.oh,
+                s.ow,
+                flags,
+            ],
+            n: ((s.n + 31) / 32) * ((s.heads + 31) / 32) * 32,
+            tg: 32,
+        ))
+        return
     # The widest tile the heads fill.
     bn := if not self.simd or s.heads % 64 == 0 then 64 elif s.heads % 32 == 0 or s.heads == 24 then 32 else 16
     tiles := ((s.n + 63) / 64) * ((s.heads + bn - 1) / bn)
@@ -338,11 +563,10 @@ fn DmgB.prod(mut self, kind str, s DmgProd, w gpu.Buffer, woff int, x gpu.Buffer
 
 ## Convolution `c` over `x` (`h` by `w` positions of `c.cin`; `wpad` the width the output size comes from, past
 ## `w` zeros) into a new buffer; its height and width.
-## `scr` names the scratch role of the result ("" for a buffer of its own).
-fn DmgB.conv(mut self, c DmgConv, x gpu.Buffer, h int, w int, wpad int, gelu bool, scr str)(gpu.Buffer, int, int) ! Fail
+fn DmgB.conv(mut self, c DmgConv, x gpu.Buffer, h int, w int, wpad int, gelu bool)(gpu.Buffer, int, int) ! Fail
     ho := (h + 2 * c.ph - c.dh * (c.kh - 1) - 1) / c.sh + 1
     wo := (wpad + 2 * c.pw - c.dw * (c.kw - 1) - 1) / c.sw + 1
-    out := if scr == "" then self.keep(ho * wo * c.heads)? else self.scratch(scr, ho * wo * c.heads)?
+    out := self.act(ho * wo * (if c.glu then c.heads / 2 else c.heads))?
     kind := if c.kh * c.kw == 1 then "1x1 product" elif c.kh > 1 then "2-D conv" else "1-D conv"
     self.prod(kind, DmgProd(
         n: ho * wo,
@@ -367,13 +591,36 @@ fn DmgB.conv(mut self, c DmgConv, x gpu.Buffer, h int, w int, wpad int, gelu boo
         ow: wo,
         bias: c.hasb,
         gelu: gelu,
+        packed: c.packed,
+        glu: c.glu,
     ), c.w, 0, x, 0, c.b, out, 0)
     (out, ho, wo)
 
 ## A linear layer over `n` positions.
-fn DmgB.lin(mut self, c DmgConv, x gpu.Buffer, n int, gelu bool, scr str) gpu.Buffer ! Fail
-    r := self.conv(c, x, 1, n, n, gelu, scr)?
+fn DmgB.lin(mut self, c DmgConv, x gpu.Buffer, n int, gelu bool) gpu.Buffer ! Fail
+    if c.packed
+        out := self.act(n * c.heads)?
+        self.pack_mm(c, x, 0, false, n, gelu, c.b, out, 0, DmpOut.Rows)
+        return out
+    r := self.conv(c, x, 1, n, n, gelu)?
     r.0
+
+## A product over packed weights (`DmpKernels.job`).
+fn DmgB.pack_mm(
+    mut self,
+    c DmgConv,
+    x gpu.Buffer,
+    xoff int,
+    from_hid bool,
+    n int,
+    gelu bool,
+    sc gpu.Buffer,
+    out gpu.Buffer,
+    ooff int,
+    to DmpOut,
+)
+    j := self.dp[0].job(c.w, x, xoff, from_hid, c.b, c.hasb, sc, out, ooff, to, gelu, c.heads, c.cin, n)
+    self.push("dmp_mm", "1x1 product|in {n}x{c.cin}, {c.heads} heads, packed", j)
 
 fn DmgB.ew(mut self, entry str, bufs List[gpu.Buffer], consts List[int], n int)
     self.push(entry, entry, gpu.Job(p: self.ps[entry], bufs: bufs, consts: consts, n: n, tg: 256))
@@ -391,9 +638,9 @@ fn DmgB.rows(mut self, entry str, bufs List[gpu.Buffer], consts List[int], rows 
 
 ## The mean and 1 / deviation of each of `nl` lines of `len` numbers, in parts of `DMG_PART` put together after.
 fn DmgB.stats(mut self, x gpu.Buffer, nl int, len int) gpu.Buffer ! Fail
-    st := self.scratch("stats", 2 * nl)?
+    st := self.act(2 * nl)?
     np := (len + DMG_PART - 1) / DMG_PART
-    parts := self.scratch("parts", 2 * nl * np)?
+    parts := self.act(2 * nl * np)?
     self.rows("dmg_lpart", [x, parts], [len, DMG_PART], nl * np)
     self.ew("dmg_lstats", [parts, st], [nl, len, DMG_PART], nl)
     st
@@ -410,44 +657,60 @@ fn DmgB.add(mut self, x gpu.Buffer, t gpu.Buffer, n int)
 ## The residual branches on `y` (`h` lines of `w` positions of `c`), in place.
 fn DmgB.dconv(mut self, y gpu.Buffer, h int, w int, c int, ls List[DmgDLayer]) ! Fail
     for l in ls
-        a, _, _ := self.conv(l.c1, y, h, w, w, false, "dc.a")?
+        a, _, _ := self.conv(l.c1, y, h, w, w, false)?
         hid := l.c1.heads
         self.gnorm(a, h, w * hid, hid, l.g1, l.b1, true)?
-        z := self.lin(l.c2, a, h * w, false, "dc.z")?
+        if l.c2.packed and l.c2.glu
+            dp := self.dp[0]
+            hid2 := l.c2.cin
+            parts := self.act(2 * h * ((w + 31) / 32))?
+            self.push("dmp_zs", "1x1 product|{hid2} to {2 * c}, statistics", dp.thin_stats_job(l.c2.w, a, l.c2.b, parts, h, w, hid2, c))
+            st := self.act(2 * h)?
+            self.ew("dmg_lstats", [parts, st], [h, w * 2 * c, 64 * c], h)
+            self.push("dmp_zr", "1x1 product|{hid2} to {2 * c}, gated sum", dp.thin_job(l.c2.w, a, l.c2.b, y, st, l.g2, l.b2, l.s, h, w, hid2, c))
+            continue
+        z := self.lin(l.c2, a, h * w, false)?
         st := self.stats(z, h, w * 2 * c)?
         self.ew4("dmg_glures", [y, z, st, l.g2, l.b2, l.s], [h * w * c, c, w], h * w * c, c)
 
-fn DmgB.glu(mut self, y gpu.Buffer, n int, c int, scr str) gpu.Buffer ! Fail
-    out := if scr == "" then self.keep(n * c)? else self.scratch(scr, n * c)?
+fn DmgB.glu(mut self, y gpu.Buffer, n int, c int) gpu.Buffer ! Fail
+    out := self.act(n * c)?
     self.ew4("dmg_glu", [y, out], [n * c, c], n * c, c)
     out
 
 ## An encoder layer on `x` (`h` by `w` positions of `c`, `wpad` as `conv`).
 fn DmgB.enc(mut self, e DmEnc, x gpu.Buffer, h int, w int, wpad int)(gpu.Buffer, int, int) ! Fail
-    cv := dmg_conv_of(self.dev, e.conv)?
-    y, ho, wo := self.conv(cv, x, h, w, wpad, true, "enc.y")?
+    cv := self.conv_of(e.conv, false)?
+    y, ho, wo := self.conv(cv, x, h, w, wpad, true)?
     co := cv.heads
-    self.dconv(y, ho, wo, co, dmg_dlayers(self.dev, e.dconv)?)?
-    z := self.lin(dmg_lin_of(self.dev, e.rewrite)?, y, ho * wo, false, "rw")?
-    (self.glu(z, ho * wo, co, "")?, ho, wo)
+    self.dconv(y, ho, wo, co, self.dlayers(e.dconv)?)?
+    rw := if self.cv then self.conv_of(DmConv(w: e.rewrite, kh: 1, kw: 1), true)? else self.lin_of(e.rewrite)?
+    if rw.glu
+        z, _, _ := self.conv(rw, y, 1, ho * wo, ho * wo, false)?
+        return (z, ho, wo)
+    z := self.lin(rw, y, ho * wo, false)?
+    (self.glu(z, ho * wo, co)?, ho, wo)
 
 ## A decoder layer: `x += skip`, the rewrite and GLU, the residual branches, the transposed convolution along
-## the rows (`freq`, to `4 h` rows) or the columns (to `out_len`).
-fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c int, freq bool, out_len int)(
+## the rows (`freq`, to `4 h` rows) or the columns (to `out_len`). Packed, that one goes straight onto the skip of the next
+## layer (the last of `next`), which is then that layer's `x` and `skip` in one.
+fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c int, freq bool, out_len int, next List[gpu.Buffer])(
     gpu.Buffer,
     int,
     int,
 ) ! Fail
-    self.add(x, skip, h * w * c)
-    rw := dmg_conv_of(self.dev, dd.rewrite)?
-    z, _, _ := self.conv(rw, x, h, w, w, false, "rw")?
-    y := self.glu(z, h * w, c, "dec.y")?
-    self.dconv(y, h, w, c, dmg_dlayers(self.dev, dd.dconv)?)?
-    ct := dmg_convtr_of(self.dev, dd, freq)?
+    if not x.same(skip)
+        self.add(x, skip, h * w * c)
+    rw := self.conv_of(dd.rewrite, true)?
+    z, _, _ := self.conv(rw, x, h, w, w, false)?
+    y := if rw.glu then z else self.glu(z, h * w, c)?
+    self.dconv(y, h, w, c, self.dlayers(dd.dconv)?)?
+    ct := self.convtr_of(dd, freq)?
     co := dd.cout
     oh := if freq then 4 * h else 1
     ow := if freq then w else out_len
-    out := self.keep(oh * ow * co)?
+    onto := ct.packed and not next.is_empty()
+    out := if onto then next[next.len() - 1] else self.act(oh * ow * co)?
     self.prod("transposed conv", DmgProd(
         n: (if freq then h + 1 else 1) * (if freq then w else w + 1),
         heads: 4 * co,
@@ -472,24 +735,43 @@ fn DmgB.dec(mut self, dd DmDec, x gpu.Buffer, skip gpu.Buffer, h int, w int, c i
         bias: true,
         gelu: not dd.last,
         phase_y: freq,
+        packed: ct.packed,
+        add: onto,
     ), ct.w, 0, y, 0, ct.b, out, 0)
     (out, oh, ow)
 
 ## Layer norm of `n` rows of `c` into a new buffer.
-fn DmgB.ln(mut self, x gpu.Buffer, n int, c int, g gpu.Buffer, b gpu.Buffer, scr str) gpu.Buffer ! Fail
-    out := if scr == "" then self.keep(n * c)? else self.scratch(scr, n * c)?
+fn DmgB.ln(mut self, x gpu.Buffer, n int, c int, g gpu.Buffer, b gpu.Buffer) gpu.Buffer ! Fail
+    out := self.act(n * c)?
     self.ew("dmg_ln", [x, out, g, b], [n, c], n)
     out
 
-## Multi-head attention (8 heads) of the `nq` normed tokens `qx` over the `nk` normed tokens `kx`.
+## `attn` over keys and values that their products write in the attention's fragments; before the output product.
+fn DmgB.attn_packed(mut self, l DmgTLayer, qx gpu.Buffer, nq int, kx gpu.Buffer, nk int) gpu.Buffer ! Fail
+    c := l.q.heads
+    dp := self.dp[0]
+    room := dmp_kv_len(nk) * c / (if dp.kv_half then 2 else 1)
+    q := self.lin(l.q, qx, nq, false)?
+    k := self.act(room)?
+    v := self.act(room)?
+    self.pack_mm(l.k, kx, 0, false, nk, false, l.k.b, k, 0, DmpOut.Keys)
+    self.pack_mm(l.v, kx, 0, false, nk, false, l.v.b, v, 0, DmpOut.Values)
+    o := self.act(nq * c)?
+    self.push("dmp_attn", "attention product|{nq} over {nk} tokens, {c / 64} heads of 64, packed", dp.attn_job(q, k, v, o, nq, nk, c / 64, dmg_f32_bits(0.125)))
+    o
+
+## Multi-head attention (8 heads) of the `nq` normed tokens `qx` over the `nk` normed tokens `kx`, before the output
+## product.
 fn DmgB.attn(mut self, l DmgTLayer, qx gpu.Buffer, nq int, kx gpu.Buffer, nk int) gpu.Buffer ! Fail
     c := l.q.heads
     heads := 8
     hd := c / heads
-    q := self.lin(l.q, qx, nq, false, "at.q")?
-    k := self.lin(l.k, kx, nk, false, "at.k")?
-    v := self.lin(l.v, kx, nk, false, "at.v")?
-    o := self.scratch("at.o", nq * c)?
+    if l.k.packed and l.v.packed and hd == 64 and self.flash
+        return self.attn_packed(l, qx, nq, kx, nk)
+    q := self.lin(l.q, qx, nq, false)?
+    k := self.lin(l.k, kx, nk, false)?
+    v := self.lin(l.v, kx, nk, false)?
+    o := self.act(nq * c)?
     scale := dmg_f32_bits(1.0 / hd.to_float().sqrt())
     if self.simd
         rpt := 32 * self.ftr
@@ -500,10 +782,10 @@ fn DmgB.attn(mut self, l DmgTLayer, qx gpu.Buffer, nq int, kx gpu.Buffer, nk int
             n: (nq + rpt - 1) / rpt * heads * 128,
             tg: 128,
         ))
-        return self.lin(l.o, o, nq, false, "at.out")
-    vt := self.scratch("at.vt", nk * c)?
+        return o
+    vt := self.act(nk * c)?
     self.ew("dmg_transpose", [v, vt], [nk * c, nk, c], nk * c)
-    s := self.scratch("at.s", nq * nk)?
+    s := self.act(nq * nk)?
     for h in 0..heads
         self.prod("attention product", DmgProd(
             n: nq,
@@ -540,18 +822,44 @@ fn DmgB.attn(mut self, l DmgTLayer, qx gpu.Buffer, nq int, kx gpu.Buffer, nk int
             ow: nq,
             half: false,
         ), vt, 4 * h * hd * nk, s, 0, vt, o, 4 * h * hd)
-    self.lin(l.o, o, nq, false, "at.out")
+    o
+
+## `x += sc * (c times the n tokens of y)`.
+fn DmgB.onto(mut self, c DmgConv, y gpu.Buffer, n int, sc gpu.Buffer, x gpu.Buffer) ! Fail
+    if c.packed
+        self.pack_mm(c, y, 0, false, n, false, sc, x, 0, DmpOut.Onto)
+        return
+    f := self.lin(c, y, n, false)?
+    self.ew4("dmg_addsc", [x, f, sc], [n * c.heads, c.heads], n * c.heads, c.heads)
+
+## The feed-forward step of the normed tokens `y` onto `x`. Packed, it may go a window of tokens at a time through both
+## products, so that the hidden numbers, four times as wide, stay in the GPU's cache.
+fn DmgB.feed(mut self, l DmgTLayer, y gpu.Buffer, n int, x gpu.Buffer) ! Fail
+    if not (l.l1.packed and l.l2.packed)
+        f := self.lin(l.l1, y, n, true)?
+        self.onto(l.l2, f, n, l.g2, x)?
+        return
+    dp := self.dp[0]
+    c := l.l2.heads
+    w := if dp.win > 0 then dp.win.min(n) else n
+    f := self.act(w * l.l1.heads / (if dp.hid_half then 2 else 1))?
+    at := self.jobs.len()
+    for i in 0..(n + w - 1) / w
+        nt := w.min(n - i * w)
+        self.pack_mm(l.l1, y, 4 * i * w * c, false, nt, true, l.l1.b, f, 0, DmpOut.Hidden)
+        self.pack_mm(l.l2, f, 0, true, nt, false, l.g2, x, 4 * i * w * c, DmpOut.Onto)
+    # One label, so that `DM_GPU_TIME=2` times the windows together.
+    for i in at..self.jobs.len()
+        self.tags[i] = "{self.part} 1x1 product|feed-forward, {n} tokens, {c} to {l.l1.heads}, packed"
 
 ## A transformer layer on `x` (`n` tokens of `c`), in place; a cross layer attends to `kv` (`nk` tokens).
 fn DmgB.tlayer(mut self, l DmgTLayer, x gpu.Buffer, n int, kv gpu.Buffer, nk int) ! Fail
     c := l.q.heads
-    y := self.ln(x, n, c, l.n1g, l.n1b, "tl.y")?
-    a := if l.cross then self.attn(l, y, n, self.ln(kv, nk, c, l.n2g, l.n2b, "tl.kv")?, nk)? else self.attn(l, y, n, y, n)?
-    self.ew4("dmg_addsc", [x, a, l.g1], [n * c, c], n * c, c)
-    y2 := self.ln(x, n, c, l.n3g, l.n3b, "tl.y")?
-    f1 := self.lin(l.l1, y2, n, true, "tl.f1")?
-    f := self.lin(l.l2, f1, n, false, "tl.f")?
-    self.ew4("dmg_addsc", [x, f, l.g2], [n * c, c], n * c, c)
+    y := self.ln(x, n, c, l.n1g, l.n1b)?
+    a := if l.cross then self.attn(l, y, n, self.ln(kv, nk, c, l.n2g, l.n2b)?, nk)? else self.attn(l, y, n, y, n)?
+    self.onto(l.o, a, n, l.g1, x)?
+    y2 := self.ln(x, n, c, l.n3g, l.n3b)?
+    self.feed(l, y2, n, x)?
     self.gnorm(x, 1, n * c, c, l.nog, l.nob, false)?
 
 ## The f32 bits of `v` (a kernel constant).
@@ -561,7 +869,7 @@ fn dmg_f32_bits(v float) int
     bytes.from_list(o).u32_le(0)
 
 fn dmg_copy(mut b DmgB, x gpu.Buffer, n int) gpu.Buffer ! Fail
-    out := b.scratch("tr.old", n)?
+    out := b.act(n)?
     b.ew("dmg_copy", [x, out], [n], n)
     out
 
@@ -584,13 +892,31 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
             Map[str, gpu.Pipeline]()
         for e, pl in fast
             ps[e] = pl
-    mut b := DmgB(dev: dev, ps: ps, simd: simd, ftr: if knob.contains("ftr2") then 2 else 1, jobs: [], names: [], tags: [], part: "spec", scr: Map[str, gpu.Buffer](), scr_n: Map[str, int](), bytes: 0)
+    dp := if simd and pk_ok(dev) and not knob.contains("loose") then dmg_dp(dev, knob) else List[DmpKernels]()
+    mut b := DmgB(
+        dev: dev,
+        ps: ps,
+        simd: simd,
+        ftr: if knob.contains("ftr1") then 1 else 2,
+        flash: not knob.contains("fl"),
+        cv: not knob.contains("nocv"),
+        thin: not knob.contains("wide"),
+        jobs: [],
+        names: [],
+        tags: [],
+        part: "spec",
+        acts: [],
+        sizes: [],
+        dp: dp,
+        packs: [],
+        loose: [],
+    )
     n := DM_SEG
     le := (n + DM_HOP - 1) / DM_HOP
     nb := DM_NFFT / 2
     xin := dmg_buf(dev, nb * le * 4)?
     xtin := dmg_buf(dev, n * 2)?
-    mut x := b.keep(nb * le * 4)?
+    mut x := b.act(nb * le * 4)?
     b.ew("dmg_frames", [xin, x], [nb * le * 4, nb, le, 4, 0], nb * le * 4)
     mut xt := xtin
     mut fh := nb
@@ -621,17 +947,17 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
     # The cross-domain transformer.
     ntok := fh * le
     b.part = "tr"
-    up := dmg_lin_of(dev, m.up)?
+    up := b.lin_of(m.up)?
     cz := up.heads
-    z0 := b.lin(up, x, ntok, false, "tr.in")?
-    z := b.ln(z0, ntok, cz, dmg_up(dev, m.nig)?, dmg_up(dev, m.nib)?, "")?
+    z0 := b.lin(up, x, ntok, false)?
+    z := b.ln(z0, ntok, cz, dmg_up(dev, m.nig)?, dmg_up(dev, m.nib)?)?
     b.add(z, dmg_up(dev, dm_pos2d(cz, fh, le))?, ntok * cz)
-    zt0 := b.lin(dmg_lin_of(dev, m.up_t)?, xt, tl, false, "tr.in")?
-    zt := b.ln(zt0, tl, cz, dmg_up(dev, m.nitg)?, dmg_up(dev, m.nitb)?, "")?
+    zt0 := b.lin(b.lin_of(m.up_t)?, xt, tl, false)?
+    zt := b.ln(zt0, tl, cz, dmg_up(dev, m.nitg)?, dmg_up(dev, m.nitb)?)?
     b.add(zt, dmg_up(dev, dm_pos1d(cz, tl))?, tl * cz)
     for i in 0..5
-        l := dmg_tlayer(dev, m.layers[i])?
-        lt := dmg_tlayer(dev, m.layers_t[i])?
+        l := b.tlayer_of(m.layers[i])?
+        lt := b.tlayer_of(m.layers_t[i])?
         if i % 2 == 0
             b.tlayer(l, z, ntok, z, 0)?
             b.tlayer(lt, zt, tl, zt, 0)?
@@ -639,37 +965,47 @@ pub fn dmg_load(m Demucs) DmGpu ! Fail
             old := dmg_copy(mut b, z, ntok * cz)?
             b.tlayer(l, z, ntok, zt, tl)?
             b.tlayer(lt, zt, tl, old, ntok)?
-    x = b.lin(dmg_lin_of(dev, m.down)?, z, ntok, false, "")?
-    xt = b.lin(dmg_lin_of(dev, m.down_t)?, zt, tl, false, "")?
+    x = b.lin(b.lin_of(m.down)?, z, ntok, false)?
+    xt = b.lin(b.lin_of(m.down_t)?, zt, tl, false)?
     for i in 0..4
         skip := saved.pop() else return Fail(msg: "demucs GPU: skips")
         b.part = "spec"
-        y, ho, _ := b.dec(m.dec[i], x, skip, fh, le, c, true, 0)?
+        y, ho, _ := b.dec(m.dec[i], x, skip, fh, le, c, true, 0, saved)?
         x = y
         fh = ho
         c = m.dec[i].cout
         skt := saved_t.pop() else return Fail(msg: "demucs GPU: skips")
         lt := lens_t.pop() else 0
         b.part = "wave"
-        yt, _, wt := b.dec(m.tdec[i], xt, skt, 1, tl, ct, false, lt)?
+        yt, _, wt := b.dec(m.tdec[i], xt, skt, 1, tl, ct, false, lt, saved_t)?
         xt = yt
         tl = wt
         ct = m.tdec[i].cout
-    if env.get("DM_PROF") != none
-        io.eprint("demucs GPU: {b.jobs.len()} jobs, {b.bytes / 1048576} MB of activations")
     b.part = "spec"
     xout := dmg_buf(dev, nb * le * 16)?
     b.ew("dmg_frames", [x, xout], [nb * le * 16, nb, le, 16, 1], nb * le * 16)
-    a := DmgSlot(jobs: b.jobs, xin: xin, xtin: xtin, xout: xout, xtout: xt)
+    b.pack()?
+    xtout, room := dmg_place(dev, mut b.jobs, b.acts, b.sizes, xt)?
+    if env.get("DM_PROF") != none
+        all := b.sizes.sum()
+        io.eprint("demucs GPU: {b.jobs.len()} jobs, {room / 1048576} MB of activations in place of {all * 4 / 1048576} MB")
+    a := DmgSlot(jobs: b.jobs, xin: xin, xtin: xtin, xout: xout, xtout: xtout)
     g := DmGpu(dev: dev, slots: [a, dmg_twin(dev, a, le)?], names: b.names, tags: b.tags, le: le)
     if (env.get("DM_PROF") else "") == "kernels"
         dmg_prof(g)?
     g
 
+## The kernels of demucs_gpu_pack.ail; empty where they don't compile.
+fn dmg_dp(dev gpu.Device, knob List[str]) List[DmpKernels]
+    k := dmp_open(dev, knob) else err
+        io.eprint("demucs GPU packed kernels: {err.why}; the splitter runs its other kernels")
+        return []
+    [k]
+
 ## The kernels of demucs_gpu_simd.ail under the names of `DmgB.prod` and `DmgB.attn`.
 fn dmg_simd(dev gpu.Device, knob List[str]) Map[str, gpu.Pipeline] ! Fail
     fbk := if knob.contains("fbk16") then 16 elif knob.contains("fbk64") then 64 else 32
-    opts := "#define DM_XH {if knob.contains("half") then 1 else 0}\n#define DM_PF {if knob.contains("nopf") then 0 else 1}\n#define DM_FBK {fbk}\n#define DM_FTR {if knob.contains("ftr2") then 2 else 1}\n"
+    opts := "#define DM_XH {if knob.contains("half") then 1 else 0}\n#define DM_PF {if knob.contains("pf") then 1 else 0}\n#define DM_FBK {fbk}\n#define DM_FTR {if knob.contains("ftr1") then 1 else 2}\n"
     mut ps := Map[str, gpu.Pipeline]()
     for bn in [64, 32, 16]
         lib := dev.library("#define DM_BN {bn}\n#define DM_WM {if bn == 16 then 4 else 2}\n{opts}{DMG_SIMD_MSL}") else err

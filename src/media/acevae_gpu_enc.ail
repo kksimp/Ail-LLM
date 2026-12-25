@@ -1,0 +1,205 @@
+# The music VAE encoder on the GPU (`ace vae encode --gpu`; `ace-synth --device MTL0` for covers, repaint and a reference
+# recording): the network of acevae_enc.ail with the layers, weights and products of acevae_gpu.ail. A window's
+# activations stay on the device from the audio to the latents, at most two layers of a block's size at a time.
+use llm
+use std.env
+use std.fs
+use std.gpu
+use std.time
+
+pub struct AvaeGpuEncBlock
+    pub ru List[AvaeGpuRes]
+    pub s AvaeGpuSnake
+    pub cv AvaeGpuConv
+    pub stride int
+    pub ic int
+
+pub struct AvaeGpuEnc
+    pub kit AvaeGpuKit
+    pub c1 AvaeGpuConv
+    pub blocks List[AvaeGpuEncBlock]
+    pub s AvaeGpuSnake
+    ## conv2, of which the first 64 heads (the mean) are computed.
+    pub c2 AvaeGpuConv
+
+## The encoder of the VAE GGUF file `path` on the system's GPU, read straight into device buffers.
+pub fn vae_gpu_enc_open(path str) AvaeGpuEnc ! Fail
+    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    g := llm.read_gguf(d)?
+    kit := avae_gpu_pk_kit(g, "encoder.")?
+    dev := kit.dev
+    raw := kit.mm != none or kit.pk != none
+    strides := [2, 4, 4, 6, 10]
+    dils := [1, 3, 9]
+    mut blocks := List[AvaeGpuEncBlock]()
+    mut ic := 128
+    for i in 0..5
+        p := "encoder.block.{i}"
+        mut ru := List[AvaeGpuRes]()
+        for r in 0..3
+            ru.push(avae_gpu_res_file(kit, d, g, "{p}.res_unit{r + 1}", dils[r])?)
+        cv := avae_gpu_conv_file(dev, raw, d, g, "{p}.conv1", true)?
+        if cv.hd != 2 * strides[i] * ic
+            return Fail(msg: "{p}.conv1: {cv.hd} numbers a channel, not {2 * strides[i]} taps of {ic}")
+        blocks.push(AvaeGpuEncBlock(
+            ru: ru,
+            s: avae_gpu_snake_file(dev, d, g, "{p}.snake1")?,
+            cv: avae_gpu_packed(kit, cv)?,
+            stride: strides[i],
+            ic: ic,
+        ))
+        ic = cv.heads
+    mut c1 := avae_gpu_conv_file(dev, raw, d, g, "encoder.conv1", true)?
+    mut c2 := avae_gpu_conv_file(dev, raw, d, g, "encoder.conv2", true)?
+    if kit.pk != none
+        # Seven taps of two channels and the zeros after them, 16 numbers; and only the mean's heads.
+        c1.hd = c1.wst
+        c2.heads = 64
+    AvaeGpuEnc(
+        kit: kit,
+        c1: avae_gpu_packed(kit, c1)?,
+        blocks: blocks,
+        s: avae_gpu_snake_file(dev, d, g, "encoder.snake1")?,
+        c2: avae_gpu_packed(kit, c2)?,
+    )
+
+## Releases the encoder's weights.
+pub fn vae_gpu_enc_close(g AvaeGpuEnc)
+    mut convs := [g.c1, g.c2]
+    mut snakes := [g.s]
+    for bl in g.blocks
+        convs.push(bl.cv)
+        snakes.push(bl.s)
+        for u in bl.ru
+            convs.extend([u.c1, u.c2])
+            snakes.extend([u.s1, u.s2])
+    avae_gpu_free(convs, snakes)
+
+## The job of a conv of `k` taps by stride `st` with `pad` zeros a side over layer `x` (`ch` channels), into `n` rows of
+## `heads` numbers of `out`, past its pad rows if `padded`.
+fn avae_gpu_sconv(
+    g AvaeGpuKit,
+    c AvaeGpuConv,
+    sn AvaeGpuSnake,
+    snake bool,
+    x gpu.Buffer,
+    ch int,
+    st int,
+    pad int,
+    n int,
+    out gpu.Buffer,
+    padded bool,
+) gpu.Job
+    avae_gpu_job(
+        g,
+        c,
+        sn,
+        snake,
+        x,
+        (AVAE_GPU_PAD - pad) * ch,
+        ch,
+        st * ch,
+        1,
+        n,
+        out,
+        c.heads,
+        1,
+        0,
+        n,
+        c.heads,
+        false,
+        true,
+        padded,
+    )
+
+fn avae_gpu_enc_run(dev gpu.Device, jobs List[gpu.Job]) ! Fail
+    dev.run_all(jobs) else err
+        return Fail(msg: "GPU encode: {err.why}")
+
+## As `vae_encode`: `nt` samples of stereo audio (`[t * 2 + c]`) to latents, time-major, 64 a frame, and their count.
+pub fn vae_gpu_encode(g AvaeGpuEnc, au List[f32], nt int)(List[f32], int) ! Fail
+    if pk := g.kit.pk
+        return avae_gpu_encode_packed(g, pk, au, nt)
+    show := env.get("AIL_VAE_TIME") != none
+    tm := time.mono_ns()
+    p := AVAE_GPU_PAD
+    dev := g.kit.dev
+    xin := avae_gpu_layer(dev, nt, 2)?
+    avae_gpu_put(xin, p * 2, au[0..nt * 2])
+    mut x := avae_gpu_layer(dev, nt, 128)?
+    none_ := AvaeGpuSnake(a: xin, ib: xin)
+    mut jobs := [avae_gpu_sconv(g.kit, g.c1, none_, false, xin, 2, 1, 3, nt, x, true)]
+    mut rows := nt
+    for bl in g.blocks
+        z := avae_gpu_layer(dev, rows, bl.ic)?
+        for u in bl.ru
+            jobs.extend(avae_gpu_res_jobs(g.kit, u, x, z, rows, bl.ic))
+        avae_gpu_enc_run(dev, jobs)?
+        jobs = []
+        z.release()
+        s := bl.stride
+        n := avae_conv_len(rows, s, (s + 1) / 2, 2 * s)
+        y := avae_gpu_layer(dev, n, bl.cv.heads)?
+        avae_gpu_enc_run(dev, [avae_gpu_sconv(
+            g.kit,
+            bl.cv,
+            bl.s,
+            true,
+            x,
+            bl.ic,
+            s,
+            (s + 1) / 2,
+            n,
+            y,
+            true,
+        )])?
+        x.release()
+        x = y
+        rows = n
+    xin.release()
+    out := dev.buffer(rows * 64 * 4) else err
+        return Fail(msg: "GPU buffer: {err.why}")
+    mut mean := g.c2
+    mean.heads = 64
+    avae_gpu_enc_run(dev, [avae_gpu_sconv(
+        g.kit,
+        mean,
+        g.s,
+        true,
+        x,
+        2048,
+        1,
+        1,
+        rows,
+        out,
+        false,
+    )])?
+    lat := [v.to_f32() for v in out.read_f32(rows * 64)]
+    x.release()
+    out.release()
+    if show
+        io.eprint("gpu encode window {nt} samples: {time.since_ms(tm)} ms")
+    (lat, rows)
+
+## As `vae_encode_tiled`, on the GPU: windows of at least `AIL_VAE_GPU_ECHUNK` frames (default 256; past the reach the
+## output does not depend on the window), context capped at `AVAE_ENC_REACH`.
+pub fn vae_gpu_encode_tiled(
+    g AvaeGpuEnc,
+    au List[f32],
+    nt int,
+    chunk0 int,
+    overlap int,
+)(List[f32], int) ! Fail
+    chunk := chunk0.max((env.get("AIL_VAE_GPU_ECHUNK") else "").to_int() else 256)
+    mut out := List[f32]()
+    mut nf := 0
+    mut f := 0.0.to_f32()
+    for w in avae_enc_windows(nt, chunk, overlap)
+        lat, tt := vae_gpu_encode(g, au[w.ws * 2..w.we * 2], w.we - w.ws)?
+        if w.cs == 0
+            f = tt.to_float().to_f32() / (w.we - w.ws).to_float().to_f32()
+        ts, e := w.keep(tt, f)
+        if e > ts
+            out.extend(lat[ts * 64..e * 64])
+            nf += e - ts
+    (out, nf)

@@ -73,6 +73,8 @@ pub struct Ds4
     inv_main List[float]
     inv_comp List[float]
     rd int
+    ## The width of a head (`attention.key_length`).
+    hd int
     win int
     groups int
     orank int
@@ -89,8 +91,8 @@ fn is_ds4(m Model) bool
 ## The numbers a position of each layer's history: key, compressor outputs
 ## and gates (two halves each), compressed key; the same at the indexer's
 ## width.
-fn ds4_row(d4 Ds4, hd int) int
-    6 * hd + 5 * d4.ihd
+fn ds4_row(d4 Ds4) int
+    6 * d4.hd + 5 * d4.ihd
 
 ## Feeds token `tok` at position `c.pos` through DeepSeek V4 and returns
 ## what the final norm reads.
@@ -106,7 +108,7 @@ fn ds4_step(m Model, d4 Ds4, mut c Cache, tok int) List[float]
         gl := g5.layers[li]
         dl := d4.layers[li]
         cur, post, mix := g5_pre(m, g5, gl.afn, gl.ab, gl.asc, xs)
-        a := ds4_att(m, d4, dl, l, rms(cur, l.ln1, eps), c.conv[li], c.f16, pos)
+        a := ds4_att(m, d4, dl, l, rms(cur, l.ln1, eps), c.conv[li], hist_form(c), pos)
         xs = g5_post(a, xs, post, mix)
         cur2, post2, mix2 := g5_pre(m, g5, gl.ffn, gl.fb, gl.fsc, xs)
         h2 := rms(cur2, l.ln2, eps)
@@ -136,7 +138,7 @@ fn ds4_att(
     l Layer,
     h List[float],
     hc ref ConvHist,
-    f16 bool,
+    hf int,
     pos int,
 ) List[float]
     cfg := m.cfg
@@ -163,11 +165,11 @@ fn ds4_att(
     nc := if dl.comp != none then 2 else 0
     cps := if dl.comp != none then [[ps[2]], [ps[3]]] else List[List[List[float]]]()
     ics := if dl.icomp != none then [[ps[2 + nc]], [ps[3 + nc]]] else List[List[List[float]]]()
-    row := ds4_row_of(m, d4, dl, ps[1], cs, sn, cps, ics, 0, r, pos, f16)
+    row := ds4_row_of(m, d4, dl, ps[1], cs, sn, cps, ics, 0, r, pos, hf)
     iq := if qps.len() > 1 then qps[1] else List[float]()
     iw := if dl.ip != none then ps[ps.len() - 1] else List[float]()
-    q := ds4_q(qps[0], cfg.n_heads, cfg.hd, d4.rd, cs, sn, eps)
-    out := ds4_attend(m, d4, dl, l, q, row, iq, iw, hc, f16, pos, cs, sn)
+    q := ds4_q(qps[0], cfg.n_heads, d4.hd, d4.rd, cs, sn, eps)
+    out := ds4_attend(m, d4, dl, l, q, row, iq, iw, hc, hf, pos, cs, sn)
     ds4_out_k(m, d4, dl, [out])[0]
 
 ## `ds4_head` of each of the `nh` heads of `q`, joined (the sink of head
@@ -214,7 +216,7 @@ fn ds4_block(
     d int,
     r int,
     pos int,
-    f16 bool,
+    hf int,
     eps float,
     wht int,
 )
@@ -236,11 +238,11 @@ fn ds4_block(
             halves.push(0)
     mut pooled := List[float]()
     for f in 0..d
-        lg := [hc.v[rows[i] * w + at + 2 * d + halves[i] + f] for i in 0..rows.len()]
+        lg := [hc.v[(rows[i] - hc.h0) * w + at + 2 * d + halves[i] + f] for i in 0..rows.len()]
         pr := softmax_of(lg)
         mut s := 0.0
         for i in 0..rows.len()
-            s += pr[i] * hc.v[rows[i] * w + at + halves[i] + f]
+            s += pr[i] * hc.v[(rows[i] - hc.h0) * w + at + halves[i] + f]
         pooled.push(s)
     mut key := rms(pooled, cp.norm, eps)
     cs, sn := ds4_angles(d4.inv_comp, j * r)
@@ -248,8 +250,8 @@ fn ds4_block(
     if wht > 0
         for b in 0..d / wht
             wht_in(mut key, b * wht, wht)
-    kk := if f16 then f16_vals(key, 0, d) else key
-    o := pos * w + at + 4 * d
+    kk := hist_vals(key, d, hf)
+    o := (pos - hc.h0) * w + at + 4 * d
     for i in 0..d
         hc.v[o + i] = kk[i]
 
@@ -268,8 +270,6 @@ fn gload_ds4(d bytes, g Gguf, arch str, n_layers int, hd int, n_rot int) Ds4 ! F
     ratios := meta_layers(d, g, "{arch}.attention.compress_ratios", n_layers, [])?
     if ratios.len() != n_layers
         return Fail(msg: "{arch}.attention.compress_ratios: {ratios.len()} entries for {n_layers} layers")
-    hc := meta_int(g, "{arch}.hyper_connection.count")?
-    heps := meta_float(g, "{arch}.hyper_connection.epsilon", 0.000001)
     nhash := if v := g.meta.get("{arch}.hash_layer_count") then v.i else 0
     used := meta_int(g, "{arch}.expert_used_count")?
     ihd := if v := g.meta.get("{arch}.attention.indexer.key_length") then v.i else 0
@@ -280,7 +280,6 @@ fn gload_ds4(d bytes, g Gguf, arch str, n_layers int, hd int, n_rot int) Ds4 ! F
         r := ratios[i]
         if r < 0 or (r > 0 and r != 4 and r < 2)
             return Fail(msg: "{p}: a compression ratio of {r}")
-        ix := r == 4
         mut tid := List[int]()
         if i < nhash
             t := need(g.tensors, "{p}.ffn_gate_tid2eid.weight")?
@@ -289,35 +288,73 @@ fn gload_ds4(d bytes, g Gguf, arch str, n_layers int, hd int, n_rot int) Ds4 ! F
             tid = [d.i32_le(t.off + 4 * j) for j in 0..t.nbytes / 4]
             if tid.len() % used != 0
                 return Fail(msg: "{p}.ffn_gate_tid2eid: {tid.len()} entries for {used} experts a token")
-        ls.push(Ds4Layer(
-            qa: glin(d, g, "{p}.attn_q_a")?,
-            qan: gvec(d, g, "{p}.attn_q_a_norm.weight")?,
-            qb: glin(d, g, "{p}.attn_q_b")?,
-            kv: glin(d, g, "{p}.attn_kv")?,
-            kvn: gvec(d, g, "{p}.attn_kv_a_norm.weight")?,
-            oa: glin(d, g, "{p}.attn_output_a")?,
-            oa_dt: need(g.tensors, "{p}.attn_output_a.weight")?.dtype,
-            ob: glin(d, g, "{p}.attn_output_b")?,
-            ratio: r,
-            comp: if r > 0 then gload_ds4_comp(d, g, "{p}.attn_compressor")? else none,
-            iqb: if ix then glin(d, g, "{p}.indexer.attn_q_b")? else none,
-            ip: if ix then glin(d, g, "{p}.indexer.proj")? else none,
-            icomp: if ix then gload_ds4_comp(d, g, "{p}.indexer_compressor")? else none,
-            tid: tid,
-        ))
-        g5l.push(G5Layer(
-            afn: glin(d, g, "{p}.hc_attn_fn")?,
-            ab: gvec(d, g, "{p}.hc_attn_base.weight")?,
-            asc: gvec(d, g, "{p}.hc_attn_scale.weight")?,
-            ffn: glin(d, g, "{p}.hc_ffn_fn")?,
-            fb: gvec(d, g, "{p}.hc_ffn_base.weight")?,
-            fsc: gvec(d, g, "{p}.hc_ffn_scale.weight")?,
-            pg: none,
-            ape: [],
-            lim: 0.0,
-        ))
+        ls.push(gload_ds4_layer(d, g, p, r, tid)?)
+        g5l.push(gload_ds4_streams(d, g, p)?)
     if ratios.any(|r| r == 4) and ihd < n_rot
         return Fail(msg: "{arch}: indexer keys of {ihd} turning {n_rot} features")
+    gload_ds4_nums(d, g, arch, hd, n_rot, ihd, ls, g5l)
+
+## One layer's own matrices (prefix `p`, compression ratio `r`, a hash
+## layer's experts `tid`).
+fn gload_ds4_layer(d bytes, g Gguf, p str, r int, tid List[int]) Ds4Layer ! Fail
+    ix := r == 4
+    Ds4Layer(
+        qa: glin(d, g, "{p}.attn_q_a")?,
+        qan: gvec(d, g, "{p}.attn_q_a_norm.weight")?,
+        qb: glin(d, g, "{p}.attn_q_b")?,
+        kv: glin(d, g, "{p}.attn_kv")?,
+        kvn: gvec(d, g, "{p}.attn_kv_a_norm.weight")?,
+        oa: glin(d, g, "{p}.attn_output_a")?,
+        oa_dt: need(g.tensors, "{p}.attn_output_a.weight")?.dtype,
+        ob: glin(d, g, "{p}.attn_output_b")?,
+        ratio: r,
+        comp: if r > 0 then gload_ds4_comp(d, g, "{p}.attn_compressor")? else none,
+        iqb: if ix then glin(d, g, "{p}.indexer.attn_q_b")? else none,
+        ip: if ix then glin(d, g, "{p}.indexer.proj")? else none,
+        icomp: if ix then gload_ds4_comp(d, g, "{p}.indexer_compressor")? else none,
+        tid: tid,
+    )
+
+## The stream maps of layer prefix `p`.
+fn gload_ds4_streams(d bytes, g Gguf, p str) G5Layer ! Fail
+    G5Layer(
+        afn: glin(d, g, "{p}.hc_attn_fn")?,
+        ab: gvec(d, g, "{p}.hc_attn_base.weight")?,
+        asc: gvec(d, g, "{p}.hc_attn_scale.weight")?,
+        ffn: glin(d, g, "{p}.hc_ffn_fn")?,
+        fb: gvec(d, g, "{p}.hc_ffn_base.weight")?,
+        fsc: gvec(d, g, "{p}.hc_ffn_scale.weight")?,
+        pg: none,
+        ape: [],
+        lim: 0.0,
+    )
+
+## The streams of `arch`'s file with each layer's maps `g5l`.
+fn gload_ds4_hc(d bytes, g Gguf, arch str, g5l List[G5Layer]) G5 ! Fail
+    G5(
+        layers: g5l,
+        hc: meta_int(g, "{arch}.hyper_connection.count")?,
+        iters: meta_int(g, "{arch}.hyper_connection.sinkhorn_iterations")?,
+        heps: meta_float(g, "{arch}.hyper_connection.epsilon", 0.000001),
+        head: glin(d, g, "output_hc_fn")?,
+        hb: gvec(d, g, "output_hc_base.weight")?,
+        hsc: gvec(d, g, "output_hc_scale.weight")?,
+        kpool: 0,
+        tail: false,
+    )
+
+## The layers `ls` and stream maps `g5l` with the file's numbers: heads of
+## `hd` turning `n_rot` features, indexer keys of `ihd` (0 for none).
+fn gload_ds4_nums(
+    d bytes,
+    g Gguf,
+    arch str,
+    hd int,
+    n_rot int,
+    ihd int,
+    ls List[Ds4Layer],
+    g5l List[G5Layer],
+) Ds4 ! Fail
     # The main layers turn plainly; the compressed ones by their own base
     # with YaRN, whose magnitude llama.cpp cancels.
     base := meta_float(g, "{arch}.rope.freq_base", 10000.0)
@@ -337,20 +374,11 @@ fn gload_ds4(d bytes, g Gguf, arch str, n_layers int, hd int, n_rot int) Ds4 ! F
             wht *= 2
     Ds4(
         layers: ls,
-        hc: G5(
-            layers: g5l,
-            hc: hc,
-            iters: meta_int(g, "{arch}.hyper_connection.sinkhorn_iterations")?,
-            heps: heps,
-            head: glin(d, g, "output_hc_fn")?,
-            hb: gvec(d, g, "output_hc_base.weight")?,
-            hsc: gvec(d, g, "output_hc_scale.weight")?,
-            kpool: 0,
-            tail: false,
-        ),
+        hc: gload_ds4_hc(d, g, arch, g5l)?,
         inv_main: inv_main,
         inv_comp: inv_comp,
         rd: n_rot,
+        hd: hd,
         win: meta_int(g, "{arch}.attention.sliding_window")?,
         groups: meta_int(g, "{arch}.attention.output_group_count")?,
         orank: meta_int(g, "{arch}.attention.output_lora_rank")?,
@@ -381,7 +409,7 @@ fn ds4_steps(m Model, d4 Ds4, mut c Cache, toks List[int]) List[List[float]]
         dl := d4.layers[li]
         curs, posts, mixes := g5_pre_k(m, g5, gl.afn, gl.ab, gl.asc, xss)
         hs := [rms(curs[ti], l.ln1, eps) par for ti in 0..curs.len()]
-        atts := ds4_att_k(m, d4, dl, l, hs, c.conv[li], c.f16, p0)
+        atts := ds4_att_k(m, d4, dl, l, hs, c.conv[li], hist_form(c), p0)
         xss = [g5_post(atts[t], xss[t], posts[t], mixes[t]) par for t in 0..nt]
         curs2, posts2, mixes2 := g5_pre_k(m, g5, gl.ffn, gl.fb, gl.fsc, xss)
         h2s := [rms(curs2[ti], l.ln2, eps) par for ti in 0..curs2.len()]
@@ -434,15 +462,30 @@ fn ds4_att_k(
     l Layer,
     hs List[List[float]],
     hc ref ConvHist,
-    f16 bool,
+    hf int,
     p0 int,
 ) List[List[float]]
+    outs, _qrs := ds4_heads_k(m, d4, dl, l, hs, hc, hf, p0)
+    ds4_out_k(m, d4, dl, outs)
+
+## `ds4_att_k` before the output matrices: each token's heads, and its normed
+## query latent (which ERNIE 5.5's output gate reads, ernie5.ail).
+fn ds4_heads_k(
+    m Model,
+    d4 Ds4,
+    dl Ds4Layer,
+    l Layer,
+    hs List[List[float]],
+    hc ref ConvHist,
+    hf int,
+    p0 int,
+)(List[List[float]], List[List[float]])
     cfg := m.cfg
     nh := cfg.n_heads
-    hd := cfg.hd
+    hd := d4.hd
     eps := cfg.eps
     rd := d4.rd
-    w := ds4_row(d4, hd)
+    w := ds4_row(d4)
     r := dl.ratio
     nt := hs.len()
     inv := if r > 0 then d4.inv_comp else d4.inv_main
@@ -456,7 +499,7 @@ fn ds4_att_k(
     qrs := [rms(x, dl.qan, eps) par for x in first[0]]
     q0s := matvecs_k(m.d, [dl.qb], m.bf, qrs)[0]
     qs := [ds4_q(q0s[t], nh, hd, rd, css[t], sns[t], eps) par for t in 0..nt]
-    rows := ds4_rows_k(m, d4, dl, hs, first[1], css, sns, p0, f16)
+    rows := ds4_rows_k(m, d4, dl, hs, first[1], css, sns, p0, hf)
     # The indexer's queries and weights for every token (`ds4_pick`'s).
     mut iqs := List[List[float]]()
     mut iws := List[List[float]]()
@@ -469,8 +512,8 @@ fn ds4_att_k(
     for t in 0..nt
         iq := if iqs.is_empty() then List[float]() else iqs[t]
         iw := if iws.is_empty() then List[float]() else iws[t]
-        outs.push(ds4_attend(m, d4, dl, l, qs[t], rows[t], iq, iw, hc, f16, p0 + t, css[t], sns[t]))
-    ds4_out_k(m, d4, dl, outs)
+        outs.push(ds4_attend(m, d4, dl, l, qs[t], rows[t], iq, iw, hc, hf, p0 + t, css[t], sns[t]))
+    (outs, qrs)
 
 ## A token's attention at `pos` (`ds4_att`'s): its row joins `hc`, the
 ## blocks it completes are written, the indexer picks (from its products
@@ -486,35 +529,34 @@ fn ds4_attend(
     iq0 List[float],
     iw0 List[float],
     hc ref ConvHist,
-    f16 bool,
+    hf int,
     pos int,
     cs List[float],
     sn List[float],
 ) List[float]
     cfg := m.cfg
     nh := cfg.n_heads
-    hd := cfg.hd
+    hd := d4.hd
     eps := cfg.eps
-    w := ds4_row(d4, hd)
+    w := ds4_row(d4)
     r := dl.ratio
     hc.v.extend(row)
     # The keys read: the window's, then the compressed blocks'.
     mut ks := List[float]()
     for u in (pos + 1 - d4.win).max(0)..pos + 1
-        ks.extend(hc.v[u * w..u * w + hd])
+        ks.extend(hist_at(hc, u, w, 0, hd))
     if cp := dl.comp
         if (pos + 1) % r == 0
-            ds4_block(d4, cp, hc, w, hd, hd, r, pos, f16, eps, 0)
+            ds4_block(d4, cp, hc, w, hd, hd, r, pos, hf, eps, 0)
         nb := (pos + 1) / r
         mut picks := [j for j in 0..nb]
         if ic := dl.icomp
             if (pos + 1) % r == 0
-                ds4_block(d4, ic, hc, w, 6 * hd, d4.ihd, r, pos, f16, eps, d4.wht)
-            picks = ds4_pick_of(d4, iq0, iw0, hc, w, 6 * hd, r, nb, pos)
+                ds4_block(d4, ic, hc, w, 6 * hd, d4.ihd, r, pos, hf, eps, d4.wht)
+            picks = ds4_pick_of(d4, iq0, iw0, hc, w, 6 * hd, r, nb, pos, hf)
         at := 5 * hd
         for j in picks
-            b := ((j + 1) * r - 1) * w + at
-            ks.extend(hc.v[b..b + hd])
+            ks.extend(hist_block(hc, j, r, w, at, hd, false, hf))
     n := ks.len() / hd
     sc := 1.0 / hd.to_float().sqrt()
     mut out := ds4_heads(q, ks, n, hd, sc, l.sinks, nh)
@@ -539,18 +581,32 @@ fn out_groups_k(
     orank int,
     outs List[List[float]],
 ) List[List[float]]
+    oas := group_rows_k(m, oa, oa_dt, groups, orank, outs)
+    if outs.len() == 1
+        return [matvec(m.d, ob, m.bf, oas[0])]
+    matvecs_k(m.d, [ob], m.bf, oas)[0]
+
+## `out_groups_k` before `ob`: each token's groups through their rows of
+## `oa`, joined.
+fn group_rows_k(
+    m Model,
+    oa QLin,
+    oa_dt str,
+    groups int,
+    orank int,
+    outs List[List[float]],
+) List[List[float]]
     nt := outs.len()
     gd := outs[0].len() / groups
     parts := [glin_rows(oa, oa_dt, g * orank, (g + 1) * orank) for g in 0..groups]
-    mut oas := [List[float]() for _t in 0..nt]
     if nt == 1
-        ys := matvecs_each(m.d, parts, m.bf, [outs[0][g * gd..(g + 1) * gd] for g in 0..groups])
-        return [matvec(m.d, ob, m.bf, ys.flatten())]
+        return [matvecs_each(m.d, parts, m.bf, [outs[0][g * gd..(g + 1) * gd] for g in 0..groups]).flatten()]
+    mut oas := [List[float]() for _t in 0..nt]
     for g in 0..groups
         ys := matvecs_k(m.d, [parts[g]], m.bf, [o[g * gd..(g + 1) * gd] for o in outs])[0]
         for t in 0..nt
             oas[t].extend(ys[t])
-    matvecs_k(m.d, [ob], m.bf, oas)[0]
+    oas
 
 ## A token's queries (`ds4_att`'s) from their product `q0`: RMS-normed a
 ## head with no weight, then turned.
@@ -579,9 +635,9 @@ fn ds4_rows_k(
     css List[List[float]],
     sns List[List[float]],
     p0 int,
-    f16 bool,
+    hf int,
 ) List[List[float]]
-    hd := m.cfg.hd
+    hd := d4.hd
     nt := hs.len()
     r := dl.ratio
     cps := if cp := dl.comp then matvecs_k(
@@ -596,7 +652,7 @@ fn ds4_rows_k(
         m.bf,
         hs,
     ) else List[List[List[float]]]()
-    [ds4_row_of(m, d4, dl, kvs[t], css[t], sns[t], cps, ics, t, r, p0 + t, f16) par for t in 0..nt]
+    [ds4_row_of(m, d4, dl, kvs[t], css[t], sns[t], cps, ics, t, r, p0 + t, hf) par for t in 0..nt]
 
 ## `ds4_att`'s row for the token `t` of a pass at `pos` (its products in
 ## `kv`, `cps` and `ics`).
@@ -612,12 +668,12 @@ fn ds4_row_of(
     t int,
     r int,
     pos int,
-    f16 bool,
+    hf int,
 ) List[float]
-    hd := m.cfg.hd
+    hd := d4.hd
     mut k := rms(kv, dl.kvn, m.cfg.eps)
     rope_pairs(mut k, 1, hd, d4.rd, cs, sn, hd - d4.rd)
-    mut row := if f16 then f16_vals(k, 0, hd) else k
+    mut row := hist_vals(k, hd, hf)
     if cp := dl.comp
         row.extend(ds4_crow_of(cp, cps[0][t], cps[1][t], r, pos, hd))
     else
@@ -655,6 +711,7 @@ fn ds4_pick_of(
     r int,
     nb int,
     pos int,
+    hf int,
 ) List[int]
     if nb == 0
         return []
@@ -667,9 +724,6 @@ fn ds4_pick_of(
             wht_in(mut iq, b * d4.wht, d4.wht)
     s := 1.0 / (d4.nih * d).to_float().sqrt()
     iw := [x * s for x in iw0]
-    mut keys := List[float]()
-    for j in 0..nb
-        b := ((j + 1) * r - 1) * w + at + 4 * d
-        keys.extend(hc.v[b..b + d])
+    keys := hist_index(hc, nb, r, w, at + 4 * d, d, hf)
     sc := [dsa_score(iq, iw, keys, j * d, d) par for j in 0..nb]
     top_of(sc, d4.top)

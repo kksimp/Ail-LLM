@@ -170,9 +170,27 @@ pub fn adit_load(d bytes, g llm.Gguf, act8 bool) AditModel ! Fail
 fn adit_silu(x float) float
     x / (1.0 + (-x).exp())
 
-## A timestep embedding of `t` (scaled by 1000), and its six modulation
-## vectors: (embedding, projection).
-fn adit_temb_of(m AditModel, te AditTemb, t float)(List[float], List[float])
+## What a timestep gives a forward pass: its embedding, and the six modulation vectors of the layers.
+struct AditTime
+    temb List[float]
+    tproj List[float]
+
+## The `AditTime` of each timestep of `ts`, made at once: they are the same for every pass of a step, and the second
+## embedding (the interval, always 0) for every step.
+fn adit_times(m AditModel, ts List[float]) List[AditTime]
+    e, p := adit_temb_of(m, m.te, ts)
+    er, pr := adit_temb_of(m, m.tr, [0.0])
+    [AditTime(temb: adit_add_vec(e[i], er[0]), tproj: adit_add_vec(p[i], pr[0])) for i in 0..ts.len()]
+
+## The timestep embeddings of `ts` (scaled by 1000), and each one's six modulation
+## vectors: (embeddings, projections).
+fn adit_temb_of(m AditModel, te AditTemb, ts List[float])(List[List[float]], List[List[float]])
+    h := llm.media_mm(m.d, m.bf, te.l1, [adit_sinusoid(t) for t in ts])
+    e := llm.media_mm(m.d, m.bf, te.l2, [x.map(adit_silu) for x in h])
+    p := llm.media_mm(m.d, m.bf, te.tp, [x.map(adit_silu) for x in e])
+    (e, p)
+
+fn adit_sinusoid(t float) List[float]
     half := 128
     mut sin := List[float]()
     mut cs := List[float]()
@@ -182,11 +200,7 @@ fn adit_temb_of(m AditModel, te AditTemb, t float)(List[float], List[float])
         a := (t * 1000.0).to_f32().to_float() * f
         cs.push(a.cos())
         sin.push(a.sin())
-    x := cs.concat(sin)
-    h := llm.media_mm(m.d, m.bf, te.l1, [x])[0]
-    e := llm.media_mm(m.d, m.bf, te.l2, [h.map(adit_silu)])[0]
-    p := llm.media_mm(m.d, m.bf, te.tp, [e.map(adit_silu)])[0]
-    (e, p)
+    cs.concat(sin)
 
 ## `rms(x) * w * (1 + scale) + shift` for each token.
 fn adit_adaln(
@@ -435,8 +449,6 @@ fn adit_prepare_share(m AditModel, enc List[List[float]], s int, share AditRun?)
         cvs.push([adit_kv_blocks(kv[1], g, m.hd, true) for g in 0..m.nkv])
     AditRun(cos: [c.0 for c in rc], sin: [c.1 for c in rc], cks: cks, cvs: cvs, cst: cst, enc_n: enc.len())
 
-## The velocity the DiT predicts for the latent frames `xin` (`in_ch` numbers
-## a frame: context then noisy latents) at timestep `t`: `out_ch` numbers a frame.
 ## `q` times each of `xs`: on the GPU where `m` has one (the CPU if it fails).
 fn adit_mm(m AditModel, q llm.QLin, xs List[List[float]]) List[List[float]]
     adit_mms(m, [q], xs)[0]
@@ -533,41 +545,44 @@ fn adit_mlp(m AditModel, l AditLayer, h List[List[float]], ada List[float], mut 
         c0 = c1
     adit_gated_add(h, dn, ada, 5)
 
-pub fn adit_forward(m AditModel, r AditRun, xin List[List[float]], t float, mut pf List[int]) List[List[float]]
+## The velocities the DiT predicts for the latent frames `xin` (`in_ch` numbers a frame: context then noisy latents, one
+## after the other) at the timestep of `te`, for each run of `rs` (the condition's, then the null condition's with
+## guidance): `out_ch` numbers a frame.
+fn adit_velocities(m AditModel, rs List[AditRun], xin List[float], te AditTime, mut pf List[int]) List[List[float]]
+    if g := m.gpu
+        if f := g.full
+            mut xs := List[AditGX]()
+            for r in rs
+                xs.push(r.gx else continue)
+            mut tk := time.mono_ns()
+            out := adit_gvelocities(m, g, f, xs, xin, te) else err
+                assert(false, "ace-dit --gpu: {err.msg}")
+                return []
+            adit_mark(mut pf, 2, mut tk)
+            return out
+    [adit_forward(m, r, xin, te, mut pf) for r in rs]
+
+fn adit_forward(m AditModel, r AditRun, xin List[float], te AditTime, mut pf List[int]) List[float]
     mut tk := time.mono_ns()
-    nf := xin.len()
-    s := nf / m.patch
-    et, pt := adit_temb_of(m, m.te, t)
-    er, pr := adit_temb_of(m, m.tr, 0.0)
-    temb := [et[i] + er[i] for i in 0..m.dim]
-    tproj := [pt[i] + pr[i] for i in 0..pt.len()]
+    s := xin.len() / (m.in_ch * m.patch)
     # proj_in over patches of frames.
     mut h := [adit_patch_in(m, xin, j) par for j in 0..s]
     adit_mark(mut pf, 0, mut tk)
-    if x := r.gx
-        if g := m.gpu
-            if f := g.full
-                h = adit_gforward(m, g, f, x, h, tproj) else err
-                    assert(false, "ace-dit --gpu: {err.msg}")
-                    return []
-                adit_mark(mut pf, 2, mut tk)
-    if r.gx == none
-        for li in 0..adit_nlayers(m)
-            l := m.layers[li]
-            ada := [l.sst[i] + tproj[i] for i in 0..6 * m.dim]
-            h = adit_sa(m, r, l, h, ada, mut pf, mut tk)
-            h = adit_ca(m, r, l, li, h, mut pf, mut tk)
-            h = adit_mlp(m, l, h, ada, mut pf, mut tk)
+    for li in 0..adit_nlayers(m)
+        l := m.layers[li]
+        ada := [l.sst[i] + te.tproj[i] for i in 0..6 * m.dim]
+        h = adit_sa(m, r, l, h, ada, mut pf, mut tk)
+        h = adit_ca(m, r, l, li, h, mut pf, mut tk)
+        h = adit_mlp(m, l, h, ada, mut pf, mut tk)
     # Output: AdaLN from the embedding, then proj_out back to frames.
-    oss := [m.out_ss[i] + temb[i % m.dim] for i in 0..2 * m.dim]
-    no := adit_adaln(h, m.norm_out, m.eps, oss, 0, 1)
-    outs := [adit_patch_out(m, no[j]) par for j in 0..s]
-    mut frames := List[List[float]]()
-    for j in 0..s
-        for p in 0..m.patch
-            frames.push(outs[j][p * m.out_ch..(p + 1) * m.out_ch])
-            adit_mark(mut pf, 0, mut tk)
-    frames
+    no := adit_adaln(h, m.norm_out, m.eps, adit_out_mod(m, te), 0, 1)
+    out := [adit_patch_out(m, no[j]) par for j in 0..s].flatten()
+    adit_mark(mut pf, 0, mut tk)
+    out
+
+## The final norm's shift and scale.
+fn adit_out_mod(m AditModel, te AditTime) List[float]
+    [m.out_ss[i] + te.temb[i % m.dim] for i in 0..2 * m.dim]
 
 ## The layers a forward pass runs: all, or the first `AIL_ACE_LAYERS` (for checking the GPU path layer by layer).
 fn adit_nlayers(m AditModel) int
@@ -582,10 +597,9 @@ fn adit_mark(mut pf List[int], k int, mut t0 int)
 
 ADIT_PROF_NAMES := ["io", "norm", "qkv", "qk+kv", "attn", "o", "cq", "xattn", "co", "gate+up", "silu", "down"]
 
-fn adit_patch_in(m AditModel, xin List[List[float]], j int) List[float]
-    mut x := List[float]()
-    for p in 0..m.patch
-        x.extend(xin[j * m.patch + p])
+fn adit_patch_in(m AditModel, xin List[float], j int) List[float]
+    w := m.in_ch * m.patch
+    x := xin[j * w..(j + 1) * w]
     [m.pin[h].dot(x) + m.pin_b[h] for h in 0..m.dim]
 
 fn adit_patch_out(m AditModel, x List[float]) List[float]
@@ -675,7 +689,7 @@ pub struct AditSwitch
 ## APG guidance over a null-condition pass where `guidance` is above 1, and
 ## cover mode's switch where `sw` is given. Repaint and lego regions, the
 ## cover noise blend and the latent splice are the caller's (context, noise,
-## a shorter schedule), as in acestep.cpp's pipeline.
+## a shorter schedule), as in acestep.cpp's pipeline. With `predict` part of the steps are predicted (ace_dit_predict.ail).
 pub fn adit_generate(
     m AditModel,
     noise List[List[float]],
@@ -684,6 +698,7 @@ pub fn adit_generate(
     sched List[float],
     guidance float,
     sw AditSwitch?,
+    predict bool,
     verbose bool,
 ) AditTrace
     nf := noise.len()
@@ -699,12 +714,19 @@ pub fn adit_generate(
     mut pf := [0 for _ in 0..ADIT_PROF_NAMES.len()]
     prof := (env.get("AIL_ACE_PROF") else "") == "1"
     oc := m.out_ch
+    times := adit_times(m, sched)
+    plan := if predict then adit_predict_plan(sched.len()) else [true for _ in 0..sched.len()]
+    mut past := AditPast(ts: [], vs: [])
+    mut gap := AditGap(steps: [], xt: [], buf: AditApg.new())
+    mut ran := 0
     for st in 0..sched.len()
         t0 := time.mono_ns()
         tc := sched[st]
         if c := sw
             if not switched and st >= c.step
                 switched = true
+                past.clear()
+                gap.steps.clear()
                 ctx = c.ctx
                 if not c.enc.is_empty()
                     old := r.gx
@@ -713,24 +735,47 @@ pub fn adit_generate(
                         adit_gx_release(o)
                 if verbose
                     io.eprint("[DiT] Cover: switched to non-cover context at step {st}/{sched.len()}")
-        xin := [ctx[f].concat(xt[f * oc..(f + 1) * oc]) for f in 0..nf]
-        mut v := adit_forward(m, r, xin, tc, mut pf).flatten()
-        if cfg
-            vu := adit_forward(m, ru, xin, tc, mut pf).flatten()
-            v = adit_apg(v, vu, guidance, mut buf, oc)
-        if st == sched.len() - 1
-            xt = [adit_f32r(xt[i] - adit_f32r(v[i] * tc)) for i in 0..xt.len()]
+        runs := plan[st] or past.ts.len() < 2
+        mut vs := List[List[float]]()
+        if runs
+            mut xin := List[float]()
+            xin.reserve(nf * m.in_ch)
+            for f in 0..nf
+                xin.extend(ctx[f])
+                xin.extend(xt[f * oc..(f + 1) * oc])
+            vs = adit_velocities(m, if cfg then [r, ru] else [r], xin, times[st], mut pf)
+            ran += 1
+            if predict
+                past.push(tc, vs)
+            if not gap.steps.is_empty()
+                # The steps predicted since the last run again, now between two runs.
+                xt = gap.xt
+                buf = gap.buf
+                for k in gap.steps
+                    ws := past.at(sched[k], 1.0)
+                    w := if cfg then adit_apg(ws[0], ws[1], guidance, mut buf, oc) else ws[0]
+                    xt = adit_euler(xt, w, sched, k)
+                    tr.vs[k] = w
+                    tr.xs[k] = xt
+                gap.steps.clear()
         else
-            dt := adit_f32r(tc - sched[st + 1])
-            xt = [adit_f32r(xt[i] - adit_f32r(v[i] * dt)) for i in 0..xt.len()]
+            if gap.steps.is_empty()
+                gap.xt = xt
+                gap.buf = buf
+            gap.steps.push(st)
+            vs = past.at(tc, ADIT_DELTA_SLOPE)
+        v := if cfg then adit_apg(vs[0], vs[1], guidance, mut buf, oc) else vs[0]
+        xt = adit_euler(xt, v, sched, st)
         tr.vs.push(v)
         tr.xs.push(xt)
         if verbose
-            io.eprint("[DiT] Step {st + 1}/{sched.len()} t={tc:.3} ({time.since_ms(t0)} ms)")
+            io.eprint("[DiT] Step {st + 1}/{sched.len()} t={tc:.3} ({time.since_ms(t0)} ms{if runs then "" else ", predicted"})")
         if prof
             parts := ["{ADIT_PROF_NAMES[k]} {pf[k] / 1000000}" for k in 0..pf.len()].join(", ")
             io.eprint("[ace-dit]   {parts} ms")
             pf = [0 for _ in 0..ADIT_PROF_NAMES.len()]
+    if predict and verbose
+        io.eprint("[DiT] {ran} of {sched.len()} steps ran the model")
     # The runs' device buffers, so a further song starts from the same memory.
     if x := r.gx
         if cfg
@@ -739,6 +784,11 @@ pub fn adit_generate(
         adit_gx_release(x)
         adit_gstep_release(x.b)
     tr
+
+## The latents after step `st` of the schedule along the velocity `v` (the last step goes to 0).
+fn adit_euler(xt List[float], v List[float], sched List[float], st int) List[float]
+    dt := if st == sched.len() - 1 then sched[st] else adit_f32r(sched[st] - sched[st + 1])
+    [adit_f32r(xt[i] - adit_f32r(v[i] * dt)) for i in 0..xt.len()]
 
 fn adit_f32r(x float) float
     x.to_f32().to_float()
@@ -834,7 +884,7 @@ pub fn adit_write_dump(p str, rows int, cols int, xs List[float]) ! Fail
 ## result as `dit_x0.bin`.
 pub fn ace_dit_run(args List[str]) ! Fail
     if args.len() < 4
-        return Fail(msg: "ace-dit takes MODEL.gguf DUMPDIR OUTDIR [--steps N] [--shift S] [--guidance G] [--seed N] [--exact] [--gpu] [--noise-only]")
+        return Fail(msg: "ace-dit takes MODEL.gguf DUMPDIR OUTDIR [--steps N] [--shift S] [--guidance G] [--seed N] [--predict-steps] [--exact] [--gpu] [--noise-only]")
     path := args[1]
     dir := args[2]
     out := args[3]
@@ -845,12 +895,17 @@ pub fn ace_dit_run(args List[str]) ! Fail
     mut act8 := true
     mut noise_only := false
     mut use_gpu := false
+    mut predict := false
     mut cover_steps := -1
     mut i := 4
     while i < args.len()
         f := args[i]
         if f == "--exact"
             act8 = false
+            i += 1
+            continue
+        if f == "--predict-steps"
+            predict = true
             i += 1
             continue
         if f == "--gpu"
@@ -909,7 +964,7 @@ pub fn ace_dit_run(args List[str]) ! Fail
         csw := adit_read_dump("{dir}/context_switch.bin")?
         esw := if fs.exists("{dir}/enc_switch.bin") then adit_read_dump("{dir}/enc_switch.bin")? else List[List[float]]()
         sw = AditSwitch(ctx: csw, enc: esw, step: cover_steps)
-    tr := adit_generate(m, noise, ctx, enc, sched, guidance, sw, true)
+    tr := adit_generate(m, noise, ctx, enc, sched, guidance, sw, predict, true)
     ms := time.since_ms(t1)
     io.eprint("[ace-dit] {nf} frames, {enc.len()} encoder states, {steps} steps, guidance {guidance}: {ms} ms")
     if not fs.exists(out)

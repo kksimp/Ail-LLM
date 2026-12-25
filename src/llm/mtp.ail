@@ -29,7 +29,7 @@ use std.time
 
 ## The architectures whose blocks run here: each a layer the main pass's
 ## `layer_fwd` runs.
-MTP_ARCHS := ["qwen35", "qwen35moe", "glm4", "glm4moe"]
+MTP_ARCHS := ["qwen35", "qwen35moe", "glm4", "glm4moe", "sensenova_loop", "quokka"]
 
 ## One multi-token prediction block: its layer, `eh_proj`, its norms, and
 ## its own embedding and head where the file has them (none: the model's).
@@ -86,7 +86,7 @@ fn gload_mtp(d bytes, g Gguf, arch str, n int, ls List[Layer]) List[MtpBlock] ! 
 ## norm), loaded as a layer of `m`'s last layer's kind.
 pub fn load_mtp_file(path str, m Model) MtpBlock ! Fail
     arch := m.cfg.arch
-    d := fs.map(path) else return Fail(msg: "cannot map {path}")
+    d := map_model(path)?
     g := read_gguf(d)?
     fa := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
     if fa != arch or not MTP_ARCHS.contains(arch)
@@ -138,7 +138,7 @@ pub fn load_mtp_file(path str, m Model) MtpBlock ! Fail
     x := "{p}.nextn"
     on := if g.tensors.contains("{x}.shared_head_norm.weight") then "{x}.shared_head_norm" else out_norm_name(arch)
     mut eh := glin(d, g, "{x}.eh_proj")?
-    eh.act8 = m.act8
+    eh = act8_of(eh, m.act8)
     em := glin(
         d,
         g,
@@ -149,7 +149,7 @@ pub fn load_mtp_file(path str, m Model) MtpBlock ! Fail
         g,
         "{x}.shared_head_head",
     )? else (if g.tensors.contains("output.weight") then glin(d, g, "output")? else em)
-    hd.act8 = m.act8
+    hd = act8_of(hd, m.act8)
     if eh.cols != 2 * dim or em.cols != dim or hd.cols != dim
         return Fail(msg: "{path}: a block of width {em.cols} for a model of {dim}")
     MtpBlock(
@@ -179,9 +179,10 @@ pub struct MtpState
     ## `MTP_EXTRA`), which the head scores too, and the set of them.
     extra List[int] = []
     seen Map[int, bool] = Map[int, bool]()
-    ## The prefix's tokens counted by `note`, and those past the first rows.
-    noted int = 0
-    past int = 0
+    ## Of the prefix's last tokens (each `MTP_WINDOW`th of the weight of all
+    ## before it), those the cut head could not have given, in 1/1000ths
+    ## (`note`).
+    missed int = 0
     ns int
     fed int
     passes int
@@ -200,9 +201,19 @@ pub struct MtpDrafter
 ## tokens past them are scored too (`MtpState.extra`).
 pub MTP_ROWS := 32768
 
-## The whole head is scored where more than one token of the prefix in
-## `MTP_PAST` is past the first rows.
-MTP_PAST := 10
+## The whole head is scored where more of the prefix's last tokens than this
+## (in 1/1000ths, `MtpState.missed`) were neither among the first rows nor
+## seen before: about where the drafts lost cost what the rows save (Qwen 3.5
+## 4B: a whole head reads 8 times the bytes, about a tenth of a pass and its
+## draft more). A chat prompt's few markers past the rows do not reach it.
+MTP_MISSED := 160
+MTP_WINDOW := 32
+
+## A proposal ends once the chance that all of it is chosen is under this (in
+## 1/1000ths): the next token would be chosen less often still, and has to
+## pay for its draft (about a seventh of a one-token pass) and its lane of
+## the main model's pass (about a third).
+MTP_ALL := 600
 
 ## Tokens past the first rows `MtpState.extra` keeps at most.
 MTP_EXTRA := 512
@@ -214,6 +225,9 @@ pub fn mtp_drafter(m Model, b MtpBlock, rows int) MtpDrafter
     mut mv := m
     if bd := b.d
         mv.d = bd
+    # A block that a folded file leaves as it is takes its inputs plain.
+    if b.layer.sub1.is_empty()
+        mv.fold = none
     MtpDrafter(st: ref MtpState(
         m: m,
         mv: mv,
@@ -249,7 +263,7 @@ fn mtp_h(m Model, p int) List[float]
         return [0.0 for _i in 0..m.cfg.dim]
     if p >= m.taps.f.len() or m.taps.f[p].len() != m.cfg.dim
         return []
-    final_norm(m, m.taps.f[p])
+    state_norm(m, m.taps.f[p])
 
 ## The block at the cache's next position for token `tok` and state `h`:
 ## appends its key and value, and returns the block's state after its norm.
@@ -337,12 +351,11 @@ fn MtpState.catch_up(mut self, seq List[int], upto int) List[float]
             return []
     if last.is_empty() then last else rms(last, b.onorm, eps)
 
-## Keeps token `t` of the prefix among `extra` when it is past the head's
-## first rows.
+## Counts token `t` of the prefix (`missed`), and keeps it among `extra` when
+## it is past the head's first rows.
 fn MtpState.note(mut self, t int)
-    self.noted += 1
-    if t >= self.rows
-        self.past += 1
+    miss := t >= self.rows and not self.seen.contains(t)
+    self.missed += ((if miss then 1000 else 0) - self.missed) / MTP_WINDOW
     if t >= self.rows
         and t < self.m.cfg.vocab
         and self.extra.len() < MTP_EXTRA
@@ -350,11 +363,12 @@ fn MtpState.note(mut self, t int)
         self.seen[t] = true
         self.extra.push(t)
 
-## The token the block expects after its state `hn`, and its probability in
+## The token the block expects after its state `h0`, and its probability in
 ## 1/1000ths (`top`), over the head's first `rows` rows and the `extra`
 ## tokens.
-fn MtpState.next(self, hn List[float])(int, int)
+fn MtpState.next(self, h0 List[float])(int, int)
     m := self.m
+    hn := if self.b.head == none then head_in(m, h0) else h0
     mut hq := m.head
     mut hdd := m.d
     if h := self.b.head
@@ -363,7 +377,7 @@ fn MtpState.next(self, hn List[float])(int, int)
     full := hq
     # Text whose tokens are often past the first rows (Chinese, say) scores
     # the whole head: its likely tokens are not among them.
-    if self.past * MTP_PAST <= self.noted
+    if self.missed <= MTP_MISSED
         hq.rows = self.rows.min(hq.rows)
     else
         lf := matvec(hdd, hq, m.bf, hn)
@@ -422,13 +436,16 @@ impl Drafter for MtpDrafter
             hn = st.layer(seq[nn - 1], mtp_h(st.m, nn - 2))
             st.ids.push(seq[nn - 1])
         st.passes += 1
+        # The chance that every token so far is chosen, in 1/1000ths.
+        mut all := 1000
         while out.toks.len() < k and not stop.load()
             t, pr := st.next(hn)
             if pr < min_p
                 break
             out.toks.push(t)
             out.probs.push(pr)
-            if out.toks.len() >= k
+            all = all * pr / 1000
+            if out.toks.len() >= k or all < MTP_ALL
                 break
             hn = st.layer(t, hn)
         if st.trace
@@ -446,8 +463,7 @@ impl Drafter for MtpDrafter
         self.st.cut(0)
         self.st.extra = []
         self.st.seen = Map[int, bool]()
-        self.st.noted = 0
-        self.st.past = 0
+        self.st.missed = 0
 
     fn spent(self) HelperSpent
         HelperSpent(ns: self.st.ns, fed: self.st.fed, passes: self.st.passes)

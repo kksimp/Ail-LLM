@@ -1,0 +1,401 @@
+use llm
+use std.gpu
+use std.gpu.dense
+use std.proc
+
+## Tests of the diffusion transformer's GPU path (`seedvc_gpu.ail`) on a small random transformer. They pass with
+## nothing run where there is no GPU that takes std.gpu's MSL kernels.
+
+fn svt_len(shape List[int]) int
+    mut n := 1
+    for s in shape
+        n *= s
+    n
+
+## The tensors of 5 layers of width 192, each with a skip matrix as the real file has (the lower layers' go unused).
+fn svt_shapes() List[(str, List[int])]
+    h := 192
+    ff := 256
+    e := "dit.estimator"
+    mut all := [
+        ("{e}.x_embedder.weight", [h, SV_MELS]),
+        ("{e}.cond_projection.weight", [h, h]),
+        ("{e}.cond_projection.bias", [h]),
+        ("{e}.cond_x_merge_linear.weight", [h, 2 * SV_MELS + h + 16]),
+        ("{e}.cond_x_merge_linear.bias", [h]),
+        ("{e}.final_mlp.0.weight", [h, h]),
+        ("{e}.final_mlp.0.bias", [h]),
+        ("{e}.final_mlp.2.weight", [SV_MELS, h]),
+        ("{e}.final_mlp.2.bias", [SV_MELS]),
+        ("{e}.t_embedder.mlp.0.weight", [h, 256]),
+        ("{e}.t_embedder.mlp.0.bias", [h]),
+        ("{e}.t_embedder.mlp.2.weight", [h, h]),
+        ("{e}.t_embedder.mlp.2.bias", [h]),
+    ]
+    mut norms := ["{e}.transformer.norm"]
+    for l in 0..5
+        p := "{e}.transformer.layers.{l}"
+        all.extend([
+            ("{p}.attention.wqkv.weight", [3 * h, h]),
+            ("{p}.attention.wo.weight", [h, h]),
+            ("{p}.feed_forward.w1.weight", [ff, h]),
+            ("{p}.feed_forward.w3.weight", [ff, h]),
+            ("{p}.feed_forward.w2.weight", [h, ff]),
+            ("{p}.skip_in_linear.weight", [h, 2 * h]),
+            ("{p}.skip_in_linear.bias", [h]),
+        ])
+        norms.extend(["{p}.attention_norm", "{p}.ffn_norm"])
+    for n in norms
+        all.extend([
+            ("{n}.norm.weight", [h]),
+            ("{n}.project_layer.weight", [2 * h, h]),
+            ("{n}.project_layer.bias", [2 * h]),
+        ])
+    all
+
+## The tensors `shapes` with random numbers, in `file` (`let_go` drops pages, so the weights must be a mapped file's).
+fn svt_weights(file str, shapes List[(str, List[int])]) SvWeights ! Fail
+    mut out := List[u8]()
+    mut w := Map[str, llm.TensorInfo]()
+    mut seed := 7
+    for a in shapes
+        name, shape := a
+        n := svt_len(shape)
+        sc := if shape.len() == 2 then 2.0 / shape[1].to_float().sqrt() else 0.3
+        base := if name.ends_with("norm.weight") or name.ends_with("running_var") then 1.0 else 0.0
+        w[name] = llm.TensorInfo(dtype: "F32", shape: shape, off: out.len(), nbytes: 4 * n)
+        mut xs := List[f32]()
+        for _i in 0..n
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            xs.push((base + sc * (seed.to_float() / 2147483648.0 - 0.5)).to_f32())
+        out.push_f32s_le(xs)
+    fs.write_bytes(file, bytes.from_list(out)) else return Fail(msg: "cannot write {file}")
+    d := fs.map(file) else return Fail(msg: "cannot map {file}")
+    SvWeights(d: d, w: w, path: file)
+
+fn svt_nums(n int, k int) List[float]
+    [((i * k) % 101).to_float() * 0.02 - 1.0 for i in 0..n]
+
+fn svt_has_gpu() bool
+    dev := gpu.open() else return false
+    dev.msl()
+
+@needs(fs) @test fn sv_gpu_matches_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svgpu-{proc.pid()}.bin"
+    wt := svt_weights(file, svt_shapes())?
+    svt_matches(wt, sv_gpu_open(sv_gpu_dev()?, wt)?)?
+    fs.remove(file) else return
+
+## The path of std.gpu.dense's products (weights rounded to f16, sums added in place) with a plain product in place of its
+## SIMD-group one, so that it is checked on any device.
+@needs(fs) @test fn sv_gpu_half_weights_match_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svhalf-{proc.pid()}.bin"
+    dev := sv_gpu_dev()?
+    p := dev.pipeline(SVT_MSL, "svt_gemm") else e
+        return Fail(msg: e.why)
+    wt := svt_weights(file, svt_shapes())?
+    svt_matches(
+        wt,
+        svg_open(
+            dev,
+            wt,
+            [dense.Product(tiles: [dense.Tile(p: p, bm: 32, bn: 64, threads: 128, upto: 2147483647)], one: p)],
+            List[PkKernels](),
+            List[SvgFuse](),
+        )?,
+    )?
+    fs.remove(file) else return
+
+## The packed products joined with the turn, the gated unit and the attention: the layouts and the jobs, with plain kernels
+## in place of the SIMD-group ones (those are checked as C++ by `tools/media/packed_gpu_sim.sh`).
+@needs(fs) @test fn sv_gpu_joined_products_match_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svjoin-{proc.pid()}.bin"
+    dev := sv_gpu_dev()?
+    p := dev.pipeline(SVT_MSL, "svt_gemm") else e
+        return Fail(msg: e.why)
+    for xh in [false, true]
+        ps := [svt_pipe(dev, xh, k)? for k in [
+            "svj_mul",
+            "svj_qkv",
+            "svj_glu",
+            "svj_norm",
+            "svj_attn",
+        ]]
+        pack := dev.pipeline(PK_PACK_MSL, "pk_pack") else e
+            return Fail(msg: e.why)
+        # `tr` 4: the plain attention's 32 queries a threadgroup.
+        k := PkFused(
+            xh: xh,
+            qh: false,
+            tr: 4,
+            mul: ps[0],
+            qkv: ps[1],
+            glu: ps[2],
+            norm: ps[3],
+            attn: ps[4],
+        )
+        f0 := svt_weights(file, svt_shapes())?
+        plain := svt_pipe(dev, false, "svj_mul")?
+        g := svg_open(
+            dev,
+            f0,
+            [dense.Product(tiles: [dense.Tile(p: p, bm: 32, bn: 64, threads: 128, upto: 2147483647)], one: p)],
+            [PkKernels(pack: pack, mul: plain)],
+            [SvgFuse(k: k, att: true, glu: true)],
+        )?
+        svt_matches(f0, g)?
+    fs.remove(file) else return
+
+fn svt_pipe(dev gpu.Device, xh bool, name str) gpu.Pipeline ! Fail
+    dev.pipeline("#define SVJ_X {if xh then "half" else "float"}\n{SVJ_MSL}", name) else e
+        return Fail(msg: "{name}: {e.why}")
+
+## The passes and the sampler of `g`, the estimator of `wt`, against the CPU's.
+fn svt_matches(wt SvWeights, g SvGpu) ! Fail
+    mut c := sv_dit(wt)
+    mut gd := sv_dit_bare(wt)
+    gd.gpu = g
+    # The digits lost to half-precision weights, and to the flash attention's half-precision keys and values.
+    least := if not g.flash.is_empty() then 55.0 elif g.dn.is_empty() then 110.0 else 70.0
+    for nb in [1, 2]
+        nt := 50
+        m := nt * nb
+        x := svt_nums(m * SV_MELS, 37)
+        p := svt_nums(m * SV_MELS, 53)
+        co := svt_nums(m * 192, 29)
+        st := svt_nums(nb * 16, 17)
+        want := c.estimate_n(x, p, co, st, 0.3, nt, nb)
+        r := gd.gpu_begin(g, p, co, st, nt, nb)?
+        got := gd.gpu_pass(g, r, x, 0.3)?
+        # A second pass over the same buffers gives the same numbers.
+        assert(gd.gpu_pass(g, r, x, 0.3)? == got)
+        r.close()
+        _mx, snr := sv_compare(got, want)
+        assert(snr > least, "{nb} sequences: {snr} dB")
+    # The sampler with its guidance, over a few steps.
+    z := svt_nums(40 * SV_MELS, 41)
+    pr := svt_nums(40 * SV_MELS, 43)
+    co := svt_nums(40 * 192, 31)
+    st := svt_nums(16, 19)
+    a := c.sample(z, pr, 10, co, st, 3, 0.7, 40)?
+    b := gd.sample(z, pr, 10, co, st, 3, 0.7, 40)?
+    _mx, snr := sv_compare(b, a)
+    assert(snr > least, "sampler: {snr} dB")
+
+## The turn kernel of the flash attention gives the f32 one's queries, and its keys and values in half precision.
+@needs(fs) @test fn sv_gpu_half_turn_matches() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svturn-{proc.pid()}.bin"
+    g := sv_gpu_open(sv_gpu_dev()?, svt_weights(file, svt_shapes())?)?
+    nt := 7
+    n := 2 * nt * 192
+    x := svg_vec(g.dev, svt_nums(3 * n, 37))?
+    cs := svg_vec(g.dev, svt_nums(nt * 8, 23))?
+    sn := svg_vec(g.dev, svt_nums(nt * 8, 59))?
+    bs := [svg_buf(g.dev, n)? for _i in 0..5]
+    # The same numbers rounded to half by std's own job.
+    js := [
+        gpu.Job(p: g.turn, bufs: [x, cs, sn, bs[0], bs[1]], consts: [192, 16, nt, n], n: n),
+        gpu.Job(p: g.turn_h, bufs: [x, cs, sn, bs[2], bs[3], bs[4]], consts: [192, 16, nt, n], n: n),
+    ]
+    g.dev.run_all(js) else e
+        return svg_err(e)
+    assert(bs[0].read_f32(n) == bs[2].read_f32(n))
+    kh := svg_buf(g.dev, n)?
+    vh := svg_buf(g.dev, n)?
+    g.dev.run_all([
+        g.dk.half(bs[1], kh, 192, 0, 192, 2 * nt),
+        g.dk.half(x, vh, 576, 384, 192, 2 * nt),
+    ]) else e
+        return svg_err(e)
+    assert(bs[3].take(2 * n) == kh.take(2 * n))
+    assert(bs[4].take(2 * n) == vh.take(2 * n))
+    fs.remove(file) else return
+
+## `std.gpu.dense`'s wide product (32 tokens by 64 rows a threadgroup of 128), number by number: its buffers and constants.
+SVT_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void svt_gemm(device const half *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &ntok [[buffer(6)]],
+        constant int &wat [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &ostride [[buffer(9)]], constant int &obase [[buffer(10)]],
+        constant int &add [[buffer(11)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + 63) / 64;
+        for (int e = int(tid); e < 2048; e += 128) \{
+            int t = (int(tg) / nrt) * 32 + e / 64;
+            int r = (int(tg) % nrt) * 64 + e % 64;
+            if (t >= ntok || r >= rows) continue;
+            float s = 0.0f;
+            for (int k = 0; k < cols; k++) s += float(w[wat + r * cols + k]) * x[t * cols + k];
+            if (hasb != 0) s += bias[r];
+            if (add != 0) s += out[t * ostride + obase + r];
+            out[t * ostride + obase + r] = s;
+        }
+    }
+"""
+
+## Training with the frozen layers on the device: the velocity is the CPU trainer's, with and without class dropout, and
+## a trainer whose device pass fails goes on on the CPU.
+@needs(fs) @test fn sv_gpu_trainer_matches_the_cpu() !
+    if not svt_has_gpu()
+        return
+    file := "{fs.temp_dir()}/ail-llm-svtrain-{proc.pid()}.bin"
+    wt := svt_weights(file, svt_shapes())?
+    dev := sv_gpu_dev()?
+    mut c := sv_trainer(wt, 2)
+    mut g := sv_trainer(wt, 2)
+    g.on_gpu(dev)
+    assert(g.gpu_on() and not c.gpu_on())
+    least := if not g.est[0].flash.is_empty() then 55.0 elif g.est[0].dn.is_empty() then 110.0 else 70.0
+    nt := 70
+    x := svt_nums(nt * SV_MELS, 37)
+    p := svt_nums(nt * SV_MELS, 53)
+    co := svt_nums(nt * 192, 29)
+    st := svt_nums(16, 17)
+    for drop in [false, true]
+        want, ctape := c.forward(x, p, co, st, 0.3, nt, drop)
+        got, tape := g.forward(x, p, co, st, 0.3, nt, drop)
+        _mx, snr := sv_compare(got, want)
+        assert(snr > least, "drop {drop}: {snr} dB")
+        # the way back runs over the device's states as over the CPU's: both take a step
+        u := svt_nums(nt * SV_MELS, 61)
+        closs, cdout := st_l1(want, u, nt, 20)
+        c.back(ctape, cdout, nt)
+        loss, dout := st_l1(got, u, nt, 20)
+        g.back(tape, dout, nt)
+        assert((loss - closs).abs() < 0.001 * closs, "{loss} {closs}")
+        cn := c.update(10.0)
+        gn := g.update(10.0)
+        assert((gn - cn).abs() < 0.01 * cn, "{gn} {cn}")
+    fs.remove(file) else return
+
+## The kernels of packed_gpu.ail number by number, one threadgroup of 32 threads a tile as theirs.
+SVJ_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    // Row r, column k of a packed matrix.
+    static inline float svj_w(device const half *w, int cols, int r, int k) \{
+        int m = k % 8;
+        int c = r % 8;
+        int lane = ((m & 4) << 2) + ((m & 3) << 1) + (c & 4) * 2 + (c & 3) / 2;
+        return float(w[((r / 32) * (cols / 8) + k / 8) * 256 + r % 32 / 8 * 64 + lane * 2 + c % 2]);
+    }
+    kernel void svj_mul(device const half *w [[buffer(0)]], device const SVJ_X *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &ntok [[buffer(6)]],
+        constant int &wat [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &ostride [[buffer(9)]], constant int &obase [[buffer(10)]],
+        constant int &add [[buffer(11)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + 31) / 32;
+        for (int e = int(tid); e < 1024; e += 32) \{
+            int t = (int(tg) / nrt) * 32 + e / 32;
+            int r = (int(tg) % nrt) * 32 + e % 32;
+            if (t >= ntok || r >= rows) continue;
+            float s = 0.0f;
+            for (int k = 0; k < cols; k++) s += svj_w(w + wat, cols, r, k) * float(x[t * cols + k]);
+            if (hasb != 0) s += bias[r];
+            if (add != 0) s += out[t * ostride + obase + r];
+            out[t * ostride + obase + r] = s;
+        }
+    }
+    kernel void svj_qkv(device const half *w [[buffer(0)]], device const SVJ_X *x [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device float *oq [[buffer(3)]], device half *ok [[buffer(4)]], device half *ov [[buffer(5)]], device const float *cs [[buffer(6)]],
+        device const float *sn [[buffer(7)]], constant int &rows [[buffer(8)]], constant int &cols [[buffer(9)]],
+        constant int &ntok [[buffer(10)]], constant int &hasb [[buffer(11)]], constant int &hid [[buffer(12)]], constant int &hd [[buffer(13)]],
+        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (rows + 31) / 32;
+        for (int e = int(tid); e < 512; e += 32) \{
+            int t = (int(tg) / nrt) * 32 + e / 16;
+            int r = (int(tg) % nrt) * 32 + e % 16 * 2;
+            float a = 0.0f;
+            float b = 0.0f;
+            int d = r % hid % hd;
+            if (t < ntok) \{
+                for (int k = 0; k < cols; k++) a += svj_w(w, cols, r, k) * float(x[t * cols + k]);
+                for (int k = 0; k < cols; k++) b += svj_w(w, cols, r + 1, k) * float(x[t * cols + k]);
+                if (hasb != 0) \{
+                    a += bias[r];
+                    b += bias[r + 1];
+                }
+                if (r < 2 * hid) \{
+                    float co = cs[t * (hd / 2) + d / 2];
+                    float si = sn[t * (hd / 2) + d / 2];
+                    float u = a * co - b * si;
+                    b = b * co + a * si;
+                    a = u;
+                }
+            }
+            int f = ((r % hid / hd) * ((ntok + 31) / 32 * 4) + t / 8) * (hd / 8) + d / 8;
+            for (int i = 0; i < 2; i++) \{
+                float y = i == 0 ? a : b;
+                int g = d % 8 + i;
+                // Row and column of the fragment: keys lie with their numbers down and their positions across.
+                int m = r / hid == 1 ? g : t % 8;
+                int c = r / hid == 1 ? t % 8 : g;
+                int at = f * 64 + (((m & 4) << 2) + ((m & 3) << 1) + (c & 4) * 2 + (c & 3) / 2) * 2 + c % 2;
+                if (r / hid == 1) ok[at] = half(y);
+                else if (r / hid == 2) ov[at] = half(y);
+                else if (t < ntok) oq[t * hid + r + i] = y;
+            }
+        }
+    }
+    kernel void svj_glu(device const half *w [[buffer(0)]], device const SVJ_X *x [[buffer(1)]], device SVJ_X *out [[buffer(2)]],
+        constant int &h [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &ntok [[buffer(5)]],
+        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int nrt = (h + 15) / 16;
+        for (int e = int(tid); e < 512; e += 32) \{
+            int t = (int(tg) / nrt) * 32 + e / 16;
+            int r = (int(tg) % nrt) * 32 + e % 16;
+            if (t >= ntok || int(tg) % nrt * 16 + e % 16 >= h) continue;
+            float a = 0.0f;
+            float b = 0.0f;
+            for (int k = 0; k < cols; k++) a += svj_w(w, cols, r, k) * float(x[t * cols + k]);
+            for (int k = 0; k < cols; k++) b += svj_w(w, cols, r + 16, k) * float(x[t * cols + k]);
+            out[t * h + (int(tg) % nrt) * 16 + e % 16] = SVJ_X(a / (1.0f + exp(-a)) * b);
+        }
+    }
+    kernel void svj_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *md [[buffer(2)]],
+        device SVJ_X *out [[buffer(3)]], constant int &c [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &sc [[buffer(6)]],
+        constant int &sh [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+        if (int(t) >= c) return;
+        float s = 0.0f;
+        for (int i = 0; i < c; i++) s += x[int(g) * c + i] * x[int(g) * c + i];
+        int i = int(t);
+        out[int(g) * c + i] = SVJ_X(x[int(g) * c + i] / sqrt(s / float(c) + as_type<float>(epsb)) * w[i] * (1.0f + md[sc + i]) + md[sh + i]);
+    }
+    kernel void svj_attn(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],
+        device SVJ_X *out [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &scale_bits [[buffer(6)]],
+        constant int &hid [[buffer(7)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) \{
+        int hd = hid / nh;
+        int h = int(tg) % nh;
+        int t = int(tg) / nh * 32 + int(tid);
+        if (t >= nt) return;
+        float o[128];
+        for (int d = 0; d < hd; d++) o[d] = 0.0f;
+        float l = 0.0f;
+        float top = -1.0e30f;
+        for (int two = 0; two < 2; two++) \{
+            for (int p = 0; p < nt; p++) \{
+                int f = (h * ((nt + 31) / 32 * 4) + p / 8) * (hd / 8);
+                float s = 0.0f;
+                for (int d = 0; d < hd; d++)
+                    s += q[t * hid + h * hd + d] * float(k[(f + d / 8) * 64 + (((d & 4) << 2) + ((d & 3) << 1) + (p & 4) * 2 + (p & 3) / 2) * 2 + p % 2]);
+                s *= as_type<float>(scale_bits);
+                if (two == 0) \{
+                    top = max(top, s);
+                    continue;
+                }
+                float e = exp(s - top);
+                l += e;
+                for (int d = 0; d < hd; d++)
+                    o[d] += e * float(v[(f + d / 8) * 64 + (((p & 4) << 2) + ((p & 3) << 1) + (d & 4) * 2 + (d & 3) / 2) * 2 + d % 2]);
+            }
+        }
+        for (int d = 0; d < hd; d++) out[t * hid + h * hd + d] = SVJ_X(o[d] / l);
+    }
+"""

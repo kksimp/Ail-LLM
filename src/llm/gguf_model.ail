@@ -1,4 +1,5 @@
 use std.env
+use std.file
 use std.io
 use std.path
 use std.proc
@@ -19,36 +20,66 @@ pub fn weights_path(model str) str
         return model
     "{model}/model.safetensors"
 
-## The tokenizer of a model directory (`tokenizer.json`) or of a GGUF file
-## (its metadata).
+## The tokenizer of a model directory (`tokenizer.json`, or SentencePiece's
+## `tokenizer.model` where it has only that) or of a GGUF file (its metadata).
 pub fn model_tokenizer(model str) Tokenizer ! Fail
     if not is_gguf(model)
+        if not fs.exists("{model}/tokenizer.json") and fs.exists("{model}/tokenizer.model")
+            return load_spm_dir(model)
         return load_tokenizer("{model}/tokenizer.json")
-    d := fs.map(model) else return Fail(msg: "cannot map {model}")
+    d := map_head(model) else return Fail(msg: "cannot map {model}")
     g := read_gguf(d)?
-    load_gguf_tokenizer(model, d, g)
+    t := load_gguf_tokenizer(model, d, g)?
+    let_go(d)
+    t
+
+## Takes the pages of `d`, a file mapped (`fs.map`) only to read its metadata, out of memory again. A mapping lasts as long
+## as the process, and each reader of a GGUF file maps it anew: with the vocabulary read through five of them the process
+## held it five times (Qwen3.5 0.8B: 39 MiB). Bytes of `d` read later come from the file again.
+fn let_go(d bytes)
+    fs.drop(d, 0, d.len())
+
+## `let_go` for the part of a loaded model's mapping before its first tensor: the metadata.
+fn let_go_meta(d bytes, g Gguf)
+    mut at := d.len()
+    for t in g.tensors.values()
+        at = at.min(t.off)
+    fs.drop(d, 0, at / 65536 * 65536)
 
 ## The chat template in a GGUF file's metadata, "" for none.
 fn gguf_template(path str) str
-    d := fs.map(path) else return ""
+    d := map_head(path) else return ""
     g := read_gguf(d) else return ""
+    let_go(d)
     v := g.meta.get("tokenizer.chat_template") else return ""
     v.s
 
 fn meta_int(g Gguf, key str) int ! Fail
     v := g.meta.get(key) else return Fail(msg: "the GGUF metadata has no {key}")
+    if v.ty == GGUF_STR or v.ty == GGUF_ARR or v.ty == 6 or v.ty == 12
+        return Fail(msg: "{key}: expected a whole number")
     v.i
 
 fn gvec(d bytes, g Gguf, name str) List[float] ! Fail
     if v := g.vecs.get(name)
         return v
     t := need(g.tensors, name)?
+    if t.nbytes == 0
+        return Fail(msg: "{name}: holds no values")
     # A converter may keep small tensors (Qwen4-Exp's convolution taps) in
     # half precision: each number widened exactly, as ggml reads them.
     if t.dtype == "F16"
         return [d.f16_le(t.off + 2 * i) for i in 0..t.nbytes / 2]
+    if t.dtype == "BF16"
+        return bf16_list(d, bf16_table(), t.off, t.nbytes / 2)
     if t.dtype != "F32"
-        return Fail(msg: "{name}: expected F32 or F16, found {t.dtype}")
+        # llama-quantize quantizes a small table with two dimensions too
+        # (DeepSeek V4's `attn_compressor_ape`): its rows as the format
+        # defines them.
+        if t.shape.len() != 2 or not name.ends_with(".weight")
+            return Fail(msg: "{name}: expected F32, F16 or BF16, found {t.dtype}")
+        q := glin_table(d, g, name.replace(".weight", ""))?
+        return [dequant_row(d, q, f16_table(), r) for r in 0..q.rows].flatten()
     [d.f32_le(t.off + 4 * i) for i in 0..t.nbytes / 4]
 
 fn glin(d bytes, g Gguf, name str) QLin ! Fail
@@ -63,6 +94,20 @@ pub fn gguf_lin(d bytes, g Gguf, name str) QLin ! Fail
 pub fn gguf_lin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
     glin_t(d, g, name, wn)?
 
+## Whether the weight scale `name` of a file of `arch` is applied.
+fn scale_read(arch str, name str) bool
+    if name.ends_with(".ffn_down_exps.scale")
+        return not ["zaya1", "ergo"].contains(arch)
+    (arch == "gemma4" and name.ends_with(".ffn_gate_inp.scale")) or (arch == "qwen4exp" and name == "per_layer_token_embd.scale")
+
+@test
+fn only_applied_weight_scales_are_accepted() !
+    assert(scale_read("gemma4", "blk.0.ffn_gate_inp.scale"))
+    assert(scale_read("gemma4", "blk.3.ffn_down_exps.scale"))
+    assert(scale_read("qwen4exp", "per_layer_token_embd.scale"))
+    assert(not scale_read("qwen3moe", "blk.0.ffn_gate_inp.scale"))
+    assert(not scale_read("llama", "blk.0.attn_q.scale"))
+
 ## `glin` of a lookup table (Gemma 3n's and 4's `per_layer_token_embd`, an
 ## Engram table): read only a row at a time by `dequant_row`, which reads
 ## the file's blocks in place, so no copy is made for products (IQ4_XS's
@@ -76,17 +121,24 @@ fn glin_table(d bytes, g Gguf, name str) QLin ! Fail
 fn glin_t(d bytes, g Gguf, name str, wn str) QLin ! Fail
     glin_tc(d, g, name, wn, true)?
 
-## `glin_t`, with the copies some formats keep for products where `copies`.
-fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
-    if wn == "{name}.weight"
-        if q := g.mlx.get(name)
-            return q
-    w := need(g.tensors, wn)?
-    fmt := match w.dtype
+## `g`, or why it cannot run where a tensor is in a type that llama.cpp has no
+## number for: a fork's own format, which nothing in the file describes (the
+## fork formats read here have names: PTQ1_0, PTQ1_S, PQ2_0, STQ1_0, I2_S and trellis.ail's).
+fn known_types(g Gguf) Gguf ! Fail
+    for n in g.names
+        if g.tensors[n].dtype.starts_with("GGUF type ")
+            return Fail(msg: "{n}: {g.tensors[n].dtype} is not one of llama.cpp's types. A fork of llama.cpp made this file, and only that fork reads it; look for the model in a standard type (Q4_K_M, PTQ1_0)")
+    g
+
+## The format of a GGUF matrix of type `dtype`, or -1 for one that `glin` does
+## not read (`dequant_row` reads the rows of each).
+fn gguf_fmt(dtype str) int
+    match dtype
         "Q4_0" => FMT_Q4_0
         "Q8_0" => FMT_Q8_0
         "Q6_K" => FMT_Q6_K
         "Q4_K" => FMT_Q4_K
+        "Q4_KO" => FMT_Q4_K
         "Q5_K" => FMT_Q5_K
         "Q3_K" => FMT_Q3_K
         "Q2_K" => FMT_Q2_K
@@ -108,24 +160,54 @@ fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
         "IQ3_S" => FMT_IQ3_S
         "IQ1_S" => FMT_IQ1_S
         "IQ1_M" => FMT_IQ1_M
-        _ => return Fail(msg: "{wn}: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ1_S to IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
+        "TQ2_T" => FMT_TQ2_T
+        "TQK6" => FMT_TQK6
+        "TQK7" => FMT_TQK7
+        "TQP5" => FMT_TQP5
+        "TQP6" => FMT_TQP6
+        "TQP7" => FMT_TQP7
+        "STQ1_0" => FMT_STQ1_0
+        "I2_S" => FMT_I2_S
+        "PTQ1_S" => FMT_PTQ1_S
+        "PTQ1_0" => FMT_PTQ1_0
+        "FQ4_G256" => FMT_FQ4
+        "TQ2_H" => FMT_TQ2_H
+        _ => if VTQ_TYPES.contains(dtype) then vtq_fmt(dtype) else atx_fmt(dtype)
+
+## `glin_t`, with the copies some formats keep for products where `copies`.
+fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
+    if wn == "{name}.weight"
+        if q := g.mlx.get(name)
+            return q
+    w := need(g.tensors, wn)?
+    fmt := gguf_fmt(w.dtype)
+    if fmt < 0
+        return Fail(msg: "{wn}: {w.dtype} weights are not supported yet (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ1_S to IQ4_XS, TQ1_0, TQ2_0 and Q2_K to Q6_K are)")
     mut per := GBLOCK
-    if is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0
+    if is_atx(fmt)
+        per = atx_run(w.dtype)
+    elif fmt == FMT_TQ2_H or is_vtq(fmt)
+        per = 128
+    elif is_kfmt(fmt) or is_iq(fmt) or fmt == FMT_IQ4_XS or fmt == FMT_TQ2_0 or fmt == FMT_TQ1_0 or as_tq2(fmt) or fmt == FMT_FQ4
         per = 256
+    elif is_trellis(fmt)
+        per = TRELLIS_BLOCK
     elif fmt == FMT_F16 or fmt == FMT_F32 or fmt == FMT_BF16
         per = 1
     # A 3-D tensor (the experts of a mixture, moe.ail) is a matrix of all
-    # its experts' rows, one expert after the other.
+    # its experts' rows, one expert after the other. A vector is one row
+    # (the one-type table and the score of bge-reranker).
     nd := w.shape.len()
-    if nd < 2 or nd > 3 or w.shape[nd - 1] % per != 0
+    if nd < 1 or nd > 3 or w.shape[nd - 1] % per != 0
         return Fail(msg: "{wn}: expected a matrix with a multiple of {per} columns")
-    rows := if nd == 3 then w.shape[0] * w.shape[1] else w.shape[0]
+    rows := if nd == 3 then w.shape[0] * w.shape[1] elif nd == 2 then w.shape[0] else 1
     mut bias := List[float]()
     if g.tensors.contains("{name}.bias")
         bias = gvec(d, g, "{name}.bias")?
     q := QLin(
         woff: w.off,
-        soff: 0,
+        # I2_S's scale comes after the last row.
+        soff: if fmt == FMT_I2_S then w.off + rows * w.shape[nd - 1] / 4 else 0,
         boff: 0,
         rows: rows,
         cols: w.shape[nd - 1],
@@ -138,6 +220,7 @@ fn glin_tc(d bytes, g Gguf, name str, wn str, copies bool) QLin ! Fail
         tasks: 0,
         fmt: fmt,
         aux: [],
+        q4o: w.dtype == "Q4_KO",
         llr: llama_rounding(),
     )
     # IQ4_XS matrices keep a Q8_0 copy of their weights (iqq8.ail); the
@@ -203,6 +286,11 @@ fn temp_map(parts List[List[bytes]], k int, tag str) bytes?
 ## `r0` rows' bytes into the tensor; the bias is cut alike. For fused
 ## tensors (`attn_qkv`, a gate and up in one `ffn_up`).
 fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
+    # An MLX matrix has its scales and biases apart from its codes.
+    if q.fmt == FMT_MLX
+        mut m := qlin_rows(q, r0, r1)
+        m.bias = q.bias[r0.min(q.bias.len())..r1.min(q.bias.len())]
+        return m
     # Built field by field: `mut out := q` copied the whole bias (all of a
     # mixture's experts' biases: about 5% of a gpt-oss decode step).
     QLin(
@@ -223,8 +311,10 @@ fn glin_rows(q QLin, dtype str, r0 int, r1 int) QLin
         q6f: q.q6f,
         sb: q.sb,
         q8f: q.q8f,
+        q4o: q.q4o,
         llr: q.llr,
         dv: q.dv,
+        w8: q.w8,
     )
 
 ## `glin_rows`' `aux`: the rows' part of an I-quant or Q4_1 copy, else `q.aux`.
@@ -243,9 +333,15 @@ fn glin_rows_aux(q QLin, r0 int, r1 int) List[bytes]
 ## one `attn_qkv` cut into them (Phi 3).
 fn gqkv(d bytes, g Gguf, p str, nq int, nk int)(QLin, QLin, QLin) ! Fail
     if not g.tensors.contains("{p}.attn_qkv.weight")
-        return (glin(d, g, "{p}.attn_q")?, glin(d, g, "{p}.attn_k")?, glin(d, g, "{p}.attn_v")?)
+        # Gemma 4's global layers may have no value matrix: the keys', as
+        # llama.cpp reads them.
+        g4 := if a := g.meta.get("general.architecture") then a.s == "gemma4" else false
+        same := g4 and not g.tensors.contains("{p}.attn_v.weight")
+        return (glin(d, g, "{p}.attn_q")?, glin(d, g, "{p}.attn_k")?, glin(d, g, if same then "{p}.attn_k" else "{p}.attn_v")?)
     w := glin(d, g, "{p}.attn_qkv")?
-    if w.rows != nq + 2 * nk
+    # Raon-1 nano's delta attention keeps its output gate after them.
+    extra := if g.tensors.contains("{p}.ssm_f_a.weight") then nk else 0
+    if w.rows != nq + 2 * nk and w.rows != nq + 2 * nk + extra
         return Fail(msg: "{p}.attn_qkv: {w.rows} rows, expected {nq + 2 * nk}")
     dt := need(g.tensors, "{p}.attn_qkv.weight")?.dtype
     (glin_rows(w, dt, 0, nq), glin_rows(w, dt, nq, nq + nk), glin_rows(w, dt, nq + nk, nq + 2 * nk))
@@ -292,6 +388,7 @@ ROPE_NORM_ARCHS := [
     "deepseek41",
     "muse-glimmer",
     "xing4_0",
+    "ernie5_5",
     "muse-spark",
     "plm",
     "chatglm",
@@ -346,6 +443,10 @@ fn q_norm_w(d bytes, g Gguf, p str, nh int, hd int) List[float] ! Fail
 ## 4.1V and GLM-OCR, whose rows the converter put in NeoX order): llama.cpp's
 ## `llama_model_rope_type`.
 fn rope_norm(g Gguf, arch str) bool
+    if g.hf_heads
+        # An MLX directory's rows are in Hugging Face's order, which is
+        # llama.cpp's for the latent attention of DeepSeek and Ling 3.
+        return arch == "deepseek2" or arch == "bailingmoe3" or mlx_rope_pairs(arch)
     if arch == "glm4" or arch == "bailingmoe3"
         return not g.meta.contains("{arch}.rope.dimension_sections")
     ROPE_NORM_ARCHS.contains(arch)
@@ -507,9 +608,19 @@ ARCHS := [
     "deepseek4",
     "deepseek41",
     "qwen4exp",
+    "sensenova_loop",
+    "quokka",
+    "mallard",
     "xing4_0",
     "graniteswitch",
     "raon1",
+    "raon1nano",
+    "quark",
+    "nemochonk",
+    "olala",
+    "ernie5_5",
+    "maxwell-moe",
+    "aion",
 ]
 
 ## Architectures whose norms are LayerNorm (`Config.norm_ln`, llama.cpp's
@@ -541,6 +652,25 @@ LN_ARCHS := [
 ## where its layers have no MLP norm.
 PARALLEL_ARCHS := ["gptj", "phi2", "falcon", "command-r", "cohere2", "cohere2moe", "plamo"]
 
+## A GPT-NeoX file's activation (llama.cpp's `gptneox` loader): the one
+## `hidden_activation` names, else the exact GELU, but for GPT-NeoX-20B (44
+## layers, an MLP of 24,576), whose checkpoint says `gelu_fast`.
+fn neox_act(g Gguf, n_layers int, ffn int) int
+    dflt := if n_layers == 44 and ffn == 24576 then PLAIN_GELU else PLAIN_GELU_ERF
+    v := g.meta.get("gptneox.hidden_activation") else return dflt
+    match v.s
+        "gelu" => PLAIN_GELU_ERF
+        "gelu_python" => PLAIN_GELU_ERF
+        "gelu_pytorch_tanh" => PLAIN_GELU
+        "gelu_new" => PLAIN_GELU
+        "gelu_fast" => PLAIN_GELU
+        "gelu_accurate" => PLAIN_GELU
+        "gelu_python_tanh" => PLAIN_GELU
+        "silu" => PLAIN_SILU
+        "swish" => PLAIN_SILU
+        "relu" => PLAIN_RELU
+        _ => dflt
+
 ## Architectures without rotation: learned positions (GPT-2, StarCoder) or
 ## ALiBi (BLOOM, MPT, Refact).
 ## Kimi Linear's latent attention does not rotate (llama.cpp's graph, vLLM's
@@ -558,6 +688,7 @@ NO_ROPE_ARCHS := [
     "kimi-k31",
     "glm5-next",
     "raon1",
+    "raon1nano",
 ]
 
 ## Architectures whose rotation is llama.cpp's M-RoPE (sections of the
@@ -619,6 +750,7 @@ fn swa_pattern(arch str) int
         "ergo" => 4
         "muse-glimmer" => 4
         "laguna" => 4
+        "quark" => 4
         _ => 0
 
 ## Architectures whose sliding-window layers are always the file's
@@ -642,6 +774,7 @@ SWA_ARRAY_ARCHS := [
     "step35",
     "dots3note",
     "hy_v4_flash",
+    "aion",
 ]
 
 ## Architectures whose window pattern starts with the full layer (llama.cpp's
@@ -737,17 +870,37 @@ fn meta_float(g Gguf, key str, dflt float) float
 ## weight `j + 16` the high nibble with bit `j + 16`, the weight `(q - 16) *
 ## d`. A Q8_0 block of the same `d` holds `q - 16` as an `i8`.
 fn q5_0_as_q8_0(d bytes, t TensorInfo) List[u8]
+    q5_0_q8_range(d, t, 0, t.nbytes / 22)
+
+## Blocks `b0` to `b1 - 1` of `q5_0_as_q8_0`, eight weights at a time.
+fn q5_0_q8_range(d bytes, t TensorInfo, b0 int, b1 int) List[u8]
     mut out := List[u8]()
-    for b in 0..t.nbytes / 22
+    out.reserve(34 * (b1 - b0))
+    for b in b0..b1
         at := t.off + b * 22
-        out.push(d.u8(at).to_u8())
-        out.push(d.u8(at + 1).to_u8())
+        out.push_u16_le(d.u16_le(at))
         qh := d.u32_le(at + 2)
-        for j in 0..32
-            nib := (d.u8(at + 6 + j % 16) >> (4 * (j / 16))) & 15
-            q := nib | (((qh >> j) & 1) << 4)
-            out.push(((q - 16) & 255).to_u8())
+        x0 := d.u64_le(at + 6)
+        x1 := d.u64_le(at + 14)
+        out.push_u64_le((x0 & LOW_NIBS) | Q5_0_TOP[qh & 255])
+        out.push_u64_le((x1 & LOW_NIBS) | Q5_0_TOP[(qh >> 8) & 255])
+        out.push_u64_le(((x0 >> 4) & LOW_NIBS) | Q5_0_TOP[(qh >> 16) & 255])
+        out.push_u64_le(((x1 >> 4) & LOW_NIBS) | Q5_0_TOP[qh >> 24])
     out
+
+## The low nibble of each byte of a word.
+LOW_NIBS := 0x0F0F0F0F0F0F0F0F.to_u64()
+
+## For each eight of Q5_0's fifth bits, the high nibbles of the eight weights `nib + 16 * bit - 16` as
+## `i8`: 0 where the bit is set, 15 where it is not.
+Q5_0_TOP := [q5_0_top(e) for e in 0..256]
+
+fn q5_0_top(e int) u64
+    mut w := 0.to_u64()
+    for j in 0..8
+        if ((e >> j) & 1) == 0
+            w = w | (240.to_u64() << (8 * j))
+    w
 
 ## An IQ4_NL matrix as Q8_0, value for value. An IQ4_NL block is Q4_0's
 ## shape (a half-precision `d` and 16 bytes of nibbles, weight `j < 16` the
@@ -755,15 +908,37 @@ fn q5_0_as_q8_0(d bytes, t TensorInfo) List[u8]
 ## index into llama.cpp's `kvalues_iq4nl`, the weight `d` times that value; a
 ## Q8_0 block of the same `d` holds the value as an `i8`.
 fn iq4_nl_as_q8_0(d bytes, t TensorInfo) List[u8]
+    iq4_nl_q8_range(d, t, 0, t.nbytes / 18)
+
+## Blocks `b0` to `b1 - 1` of `iq4_nl_as_q8_0`, two weights a lookup.
+fn iq4_nl_q8_range(d bytes, t TensorInfo, b0 int, b1 int) List[u8]
     mut out := List[u8]()
-    for b in 0..t.nbytes / 18
+    out.reserve(34 * (b1 - b0))
+    for b in b0..b1
         at := t.off + b * 18
-        out.push(d.u8(at).to_u8())
-        out.push(d.u8(at + 1).to_u8())
-        for j in 0..32
-            nib := (d.u8(at + 2 + j % 16) >> (4 * (j / 16))) & 15
-            out.push((IQ4_NL_VALUES[nib] & 255).to_u8())
+        out.push_u16_le(d.u16_le(at))
+        x0 := d.u64_le(at + 2)
+        x1 := d.u64_le(at + 10)
+        iq4_nl_push8(mut out, x0 & LOW_NIBS)
+        iq4_nl_push8(mut out, x1 & LOW_NIBS)
+        iq4_nl_push8(mut out, (x0 >> 4) & LOW_NIBS)
+        iq4_nl_push8(mut out, (x1 >> 4) & LOW_NIBS)
     out
+
+## The values of the eight nibbles in the bytes of `x`.
+fn iq4_nl_push8(mut out List[u8], x u64)
+    # Bytes 0-1, 2-3, 4-5 and 6-7 as one index of two nibbles each.
+    y := x | (x >> 4)
+    lo := IQ4_NL_PAIRS[(y & 255).to_int()] | (IQ4_NL_PAIRS[((y >> 16) & 255).to_int()] << 16)
+    hi := IQ4_NL_PAIRS[((y >> 32) & 255).to_int()] | (IQ4_NL_PAIRS[((y >> 48) & 255).to_int()] << 16)
+    out.push_u32_le(lo)
+    out.push_u32_le(hi)
+
+## The values of two IQ4_NL nibbles (the first in the index's low four bits) as two `i8` bytes.
+IQ4_NL_PAIRS := [
+    (IQ4_NL_VALUES[e & 15] & 255) | ((IQ4_NL_VALUES[e >> 4] & 255) << 8)
+    for e in 0..256
+]
 
 ## llama.cpp's `kvalues_iq4nl`: the 16 values an IQ4_NL nibble stands for.
 IQ4_NL_VALUES := [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
@@ -792,8 +967,42 @@ fn widens(d bytes, t TensorInfo, wide_iq bool) bool
     (wide.contains(t.dtype) and t.shape.len() == 2)
         or (q8 and t.dtype == "IQ4_NL" and t.shape.len() == 3)
         or (t.dtype == "TQ1_0" and t.shape.len() == 3)
+        or wide_must(t)
         or (t.dtype == "TQ2_0" and tq2_widen())
         or (((wide_iq and t.dtype == "IQ3_S" and not iq_widen_off() and iq3s_widens()) or iq_widen_on()) and iq_widens(d, t))
+
+## `g` with its PTQ1_0 and PQ2_0 matrices marked to become TQ2_H (tq2h.ail),
+## 34 bytes for 128 weights, rather than Q4_0, 72 (`TensorInfo.small`). In
+## the exact mode that is the faster of the two as well. With `--act 8` Q4_0
+## is about twice as fast on AIL's kernels, so there it is for a model that
+## would fill the memory (`small_room`). `AIL_LLM_PTQ` is `q4_0` or `small`
+## for one of them always; the devices' kernels take Q4_0 (`gpu_widening`).
+fn ptq_small(g Gguf, act8 bool) Gguf
+    how := if tq2_widen() then "q4_0" else env.get("AIL_LLM_PTQ") else ""
+    names := g.names.filter(|n| ["PTQ1_0", "PQ2_0"].contains(g.tensors[n].dtype))
+    if names.is_empty() or how == "q4_0"
+        return g
+    if act8 and how != "small"
+        mut need := 0
+        for n in g.names
+            t := g.tensors[n]
+            need += if names.contains(n) then wide_nbytes(t) else t.nbytes
+        if need <= small_room(mem_available())
+            return g
+    mut out := g
+    for n in names
+        out.tensors[n].small = true
+    out
+
+## The most bytes of weights that leave a run its room when `free` bytes are
+## available, which is 0 where the system doesn't say.
+fn small_room(free int) int
+    if free > 0 then free / 4 * 3 else 8 << 30
+
+## Whether `t` is in a format nothing reads in place, so that it widens
+## whatever the size.
+fn wide_must(t TensorInfo) bool
+    t.wide != "" or ["PTQ1_0", "Q1_0", "Q2_0", "PQ2_0"].contains(t.dtype)
 
 ## Whether IQ3_S widens to Q6_K under `--act 8` at this thread count: below `IQ3S_INPLACE_THREADS`, where Q6_K's
 ## kernels decode faster, or with `AIL_LLM_WIDEN=iq3s` at any count. From that many threads decode is bound by memory
@@ -824,6 +1033,18 @@ fn join_pairs(ps List[bytes]) bytes
         ]
     cur[0]
 
+## Whether the tensor `n` is a table read a row at a time (never multiplied) in a format read in place:
+## as Q8_0, the one of a Qwen 4 35B would take 21 GB.
+fn table_stays(n str, dtype str) bool
+    n == "per_layer_token_embd.weight" and ["Q5_0", "IQ4_NL", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "PTQ1_0"].contains(dtype) and not widen_all()
+
+@test
+fn a_row_table_stays_as_it_is()
+    assert(table_stays("per_layer_token_embd.weight", "Q5_0"))
+    assert(table_stays("per_layer_token_embd.weight", "PTQ1_0"))
+    assert(not table_stays("per_layer_token_embd.weight", "TQ1_0"))
+    assert(not table_stays("token_embd.weight", "Q5_0"))
+
 ## The tensors `widen_gguf` widens: every `widens` matrix, but the 3-D
 ## ones (a mixture's experts: IQ4_NL as Q8_0, IQ3 and IQ1 as Q6_K, ternary
 ## as Q2_K, 1.3 to 4 times their bytes) only while the widened file stays
@@ -833,8 +1054,8 @@ fn wide_set(d bytes, g Gguf, max int, wide_iq bool) Set[str]
     mut experts := List[str]()
     for n in g.names
         t := g.tensors[n]
-        if widens(d, t, wide_iq)
-            if t.shape.len() == 3
+        if widens(d, t, wide_iq) and not table_stays(n, t.dtype) or i2s_widens(g, n, wide_iq)
+            if t.shape.len() == 3 and not wide_must(t)
                 experts.push(n)
             else
                 wide.add(n)
@@ -850,22 +1071,36 @@ fn wide_set(d bytes, g Gguf, max int, wide_iq bool) Set[str]
     wide
 
 ## Whether the Q8_0 copies of the IQ4_XS experts in `g` (iqq8.ail) fit
-## beside the file within `widen_max`.
+## beside the file within `widen_mem_max`.
 fn iq_experts_fit(d bytes, g Gguf) bool
     mut total := d.len()
     for n in g.names
         t := g.tensors[n]
         if t.shape.len() == 3 and t.dtype == "IQ4_XS"
             total += (t.nbytes / gguf_nbytes(t.dtype, 256)) * 272
-    total <= widen_max()
+    total <= widen_mem_max()
 
-## The most bytes a file widened with its experts may take
-## (`AIL_LLM_WIDEN_MAX`, in MiB; 4096 by default): the widening's peak is
-## about twice that.
+## The most bytes a file widened with its experts may take: `AIL_LLM_WIDEN_MAX` MiB when set, else
+## half of the machine's memory (`os.memory`), at most 8 GiB. The widened file is a mapping
+## (`widen_to_temp`), so the load's peak is that size once, and it takes as much of the temporary disk.
 fn widen_max() int
-    v := env.get("AIL_LLM_WIDEN_MAX") else ""
-    mib := v.to_int() else 4096
-    mib * 1048576
+    if m := widen_max_set()
+        return m
+    m := os.memory()
+    if m > 0 then (m / 2).min(WIDEN_FILE_MAX) else WIDEN_MEM_MAX
+
+## The same for tensors widened in memory (`widen_mem`, a peak of about twice the size) and for the IQ4_XS
+## copies: at most 4 GiB unless `AIL_LLM_WIDEN_MAX` says.
+fn widen_mem_max() int
+    widen_max_set() else widen_max().min(WIDEN_MEM_MAX)
+
+fn widen_max_set() int?
+    v := (env.get("AIL_LLM_WIDEN_MAX") else "").to_int() else return none
+    v * 1048576
+
+WIDEN_MEM_MAX := 4294967296
+
+WIDEN_FILE_MAX := 8589934592
 
 ## The file's bytes and header with the matrices of a format the kernels
 ## lack turned into one they have, value for value (`widens`): each Q5_0 and
@@ -881,19 +1116,88 @@ fn widen_max() int
 ## it is a file there instead (`widen_to_file`), written a batch at a time
 ## and mapped, kept for later loads of the same file, and the experts widen
 ## whatever `widen_max` says.
-fn widen_gguf(d bytes, g Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
+fn widen_gguf(d bytes, g0 Gguf, path str, wide_iq bool)(bytes, Gguf, bool)
+    g := ptq_small(g0, wide_iq)
     dir := env.get("AIL_LLM_WIDEN_CACHE") else ""
     wide := if dir == "" then wide_set(d, g, widen_max(), wide_iq) else wide_set(d, g, -1, wide_iq)
     if not widen_pays(g, wide)
         return (d, g, path != "")
+    if g.d_map and path != "" and (env.get("AIL_LLM_WIDEN_MEM") else "") == "" and widen_beside()
+        if b := widen_onto(dir, path, d, g, wide)
+            return (b.d, b.g, true)
     out, total := wide_layout(g, wide)
     if dir != "" and path != ""
-        if w := widen_to_file(dir, path, d, g, wide, out, total)
+        if w := widen_to_file(dir, path, d, g, wide, out, total, false)
             return (w, out, true)
     if dir == "" and path != "" and (env.get("AIL_LLM_WIDEN_MEM") else "") == ""
-        if w := widen_to_temp(path, d, g, wide, out, total)
+        if w := widen_to_temp(path, d, g, wide, out, total, false)
             return (w, out, true)
+    # No room for the file (or none asked for): in memory, where fewer experts may fit.
+    if total > widen_mem_max()
+        less := wide_set(d, g, widen_mem_max(), wide_iq)
+        if not widen_pays(g, less)
+            return (d, g, path != "")
+        o, n := wide_layout(g, less)
+        return (widen_mem(d, g, less, o, n), o, false)
     (widen_mem(d, g, wide, out, total), out, false)
+
+## Whether a file of the widened tensors alone is mapped behind the model
+## (`widen_onto`): not on Windows, where `fs.map_all` copies the files, nor
+## with `AIL_LLM_WIDEN_WHOLE=1`.
+fn widen_beside() bool
+    (env.get("AIL_LLM_WIDEN_WHOLE") else "") != "1" and (env.get("OS") else "") != "Windows_NT"
+
+struct Beside
+    d bytes
+    g Gguf
+
+## The model at `path` (`d`, `g`) with a file of the tensors `wide`, widened,
+## mapped behind its own files as one view: only those are written, and the
+## other tensors stay where they are. The file goes to `dir`, or with "" to
+## the temporary directory.
+fn widen_onto(dir str, path str, d bytes, g Gguf, wide Set[str]) Beside?
+    mut some := g
+    some.names = g.names.filter(|n| wide.contains(n))
+    part, total := wide_layout_at(some, wide, 0)
+    w := (if dir != "" then widen_to_file(
+        dir,
+        path,
+        d,
+        some,
+        wide,
+        part,
+        total,
+        true,
+    ) else widen_to_temp(
+        path,
+        d,
+        some,
+        wide,
+        part,
+        total,
+        true,
+    )) else return none
+    # The model's pages in the view that only the load reads go.
+    fs.drop(d, 0, d.len())
+    mut out := g
+    for n in some.names
+        mut t := part.tensors[n]
+        t.off += next_part(d.len())
+        out.tensors[n] = t
+    Beside(d: w, g: out)
+
+## The widened file `f` of `total` bytes, mapped: alone, or behind the files
+## of the model at `path`, `size` bytes, where `beside`.
+fn wide_map(f str, total int, path str, size int, beside bool) bytes?
+    if not beside
+        v := fs.map(f) else return none
+        return if v.len() == total then v else none
+    mut files := split_parts(path)
+    if files.is_empty()
+        files.push(path)
+    files.push(f)
+    v := fs.map_all(files) else return none
+    if v.len() == next_part(size) + total then v else none
 
 ## The widened file of `wide_layout`'s `out` and `total` in memory, `WIDEN_BATCH` tensors at a time.
 fn widen_mem(d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes
@@ -914,35 +1218,9 @@ fn widen_some(d bytes, g Gguf, wide Set[str])(bytes, Gguf)
     (widen_mem(d, g, wide, out, total), out)
 
 ## The tensors `batch` (in file order) pushed onto `buf` at their places in
-## `out`: the widened ones (`widen_part`, on the cores) and the others from
-## the file.
+## `out`: the widened ones (`widen_parts`) and the others from the file.
 fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch List[str])
-    tw := tq2_widen()
-    # One region over the tensors and the parts of the large IQ ones
-    # (`iq_q6_range`): a task that waited on a region of its own would make
-    # the pool start a worker in its place, which then stays for the whole
-    # run, one runnable thread more than the cores.
-    mut jk := List[int]()
-    mut j0 := List[int]()
-    mut j1 := List[int]()
-    for k in 0..batch.len()
-        t := g.tensors[batch[k]]
-        if wide.contains(batch[k]) and IQ_AS_Q6.contains(t.dtype)
-            n := t.nbytes / gguf_nbytes(t.dtype, 256)
-            mut s := 0
-            while s < n
-                jk.push(k)
-                j0.push(s)
-                j1.push(n.min(s + IQ_Q6_PART))
-                s += IQ_Q6_PART
-        else
-            jk.push(k)
-            j0.push(-1)
-            j1.push(-1)
-    parts := [
-        widen_job(d, g.tensors[batch[jk[j]]], wide.contains(batch[jk[j]]), tw, j0[j], j1[j]) par
-        for j in 0..jk.len()
-    ]
+    jk, parts := widen_parts(d, g, wide, batch)
     mut j := 0
     for k in 0..batch.len()
         o := out.tensors[batch[k]]
@@ -958,14 +1236,96 @@ fn push_batch(mut buf List[u8], d bytes, g Gguf, wide Set[str], out Gguf, batch 
             push_chunked(mut buf, d, t.off, t.off + t.nbytes)
         assert(buf.len() == o.off + o.nbytes)
 
+## `push_batch` to a file: each part is written as it is, not joined first.
+fn write_batch(
+    mut w file.Writer,
+    d bytes,
+    g Gguf,
+    wide Set[str],
+    out Gguf,
+    batch List[str],
+) ! fs.IoError
+    jk, parts := widen_parts(d, g, wide, batch)
+    mut j := 0
+    for k in 0..batch.len()
+        o := out.tensors[batch[k]]
+        w.write_bytes(bytes.from_list([0.to_u8() for _ in w.tell()..o.off]))?
+        t := g.tensors[batch[k]]
+        if wide.contains(batch[k])
+            while j < jk.len() and jk[j] == k
+                w.write_bytes(parts[j])?
+                j += 1
+        else
+            j += 1
+            mut at := t.off
+            while at < t.off + t.nbytes
+                e := (at + PUSH_CHUNK).min(t.off + t.nbytes)
+                w.write_bytes(d[at..e])?
+                at = e
+        assert(w.tell() == o.off + o.nbytes)
+
+## The tensors `batch` widened on the cores, large ones in parts (`widen_unit`): each part and the
+## index in `batch` of its tensor, in order, with one empty part for a tensor not in `wide`.
+fn widen_parts(d bytes, g Gguf, wide Set[str], batch List[str])(List[int], List[bytes])
+    tw := tq2_widen()
+    # Asked here: a parallel loop's elements can't read the environment.
+    q4 := [iq3s_as_q4(g.tensors[n]) for n in batch]
+    half := [g.tensors[n].small for n in batch]
+    # One region over the tensors and the parts of the large ones: a task
+    # that waited on a region of its own would make the pool start a worker
+    # in its place, which then stays for the whole run, one runnable thread
+    # more than the cores.
+    mut jk := List[int]()
+    mut j0 := List[int]()
+    mut j1 := List[int]()
+    for k in 0..batch.len()
+        t := g.tensors[batch[k]]
+        # A small-float matrix in rows (`nv_part`).
+        unit := if t.wide != "" then nv_cols(t) elif t.small then 128 else widen_unit(t.dtype)
+        if wide.contains(batch[k]) and unit > 0
+            n := if t.wide != "" then nv_rows(t) else t.nbytes / gguf_nbytes(t.dtype, unit)
+            step := (IQ_Q6_PART * 256 / unit).max(1)
+            mut s := 0
+            while s < n
+                jk.push(k)
+                j0.push(s)
+                j1.push(n.min(s + step))
+                s += step
+        else
+            jk.push(k)
+            j0.push(-1)
+            j1.push(-1)
+    parts := [
+        widen_job(d, g.tensors[batch[jk[j]]], wide.contains(batch[jk[j]]), tw, q4[jk[j]], half[jk[j]], j0[j], j1[j]) par
+        for j in 0..jk.len()
+    ]
+    (jk, parts)
+
+## The weights of a block of the types that widen in parts, else 0.
+fn widen_unit(dtype str) int
+    if IQ_AS_Q6.contains(dtype)
+        return 256
+    if dtype == "Q1_0" or dtype == "PQ2_0"
+        return 128
+    if dtype == "Q2_0"
+        return 64
+    if dtype == "Q5_0" or dtype == "IQ4_NL" then 32 else 0
+
 ## `g` with the tensors `wide` widened (their types and sizes from
 ## `wide_dtype` and `wide_nbytes`) and every tensor moved to its place in
 ## the widened file: file order, each at a multiple of 32 after the header.
 ## Also the widened file's size.
 fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
+    mut at := g.tensors[g.names[0]].off
+    for n in g.names
+        at = at.min(g.tensors[n].off)
+    wide_layout_at(g, wide, at)
+
+## `wide_layout` with the first tensor at `start`.
+fn wide_layout_at(g Gguf, wide Set[str], start int)(Gguf, int)
     order := g.names.sorted(by: |n| g.tensors[n].off)
     mut out := g
-    mut at := g.tensors[order[0]].off
+    mut at := start
     for n in order
         t := g.tensors[n]
         while at % 32 != 0
@@ -974,7 +1334,7 @@ fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
         nb := if w then wide_nbytes(t) else t.nbytes
         out.tensors[n] = TensorInfo(
             dtype: if w then wide_dtype(t) else t.dtype,
-            shape: t.shape,
+            shape: if w and t.wide != "" then t.shape[0..t.shape.len() - 1].concat([nv_wide_cols(t)]) else t.shape,
             off: at,
             nbytes: nb,
         )
@@ -983,66 +1343,111 @@ fn wide_layout(g Gguf, wide Set[str])(Gguf, int)
 
 ## The type a `widens` matrix becomes.
 fn wide_dtype(t TensorInfo) str
-    if t.dtype == "TQ1_0" and not tq2_widen()
+    if t.wide != ""
+        return t.wide
+    if t.small
+        return "TQ2_H"
+    if ["Q1_0", "Q2_0", "PQ2_0"].contains(t.dtype)
+        return "Q4_0"
+    if t.dtype == "I2_S" or t.dtype == "TQ1_0" and not tq2_widen()
         return "TQ2_0"
     if t.dtype.starts_with("TQ")
         return if t.shape.len() == 3 then "Q2_K" else "Q4_0"
+    if t.dtype == "PTQ1_0"
+        return "Q4_0"
+    if iq3s_as_q4(t)
+        return "Q4_KO"
     if IQ_AS_Q6.contains(t.dtype)
         return "Q6_K"
     "Q8_0"
+
+## Whether `t`, an IQ3_S tensor (a matrix or a mixture's experts) that widens, becomes Q4_K with a minimum of 7.5 times the scale (`QLin.q4o`, `Q4_KO` here)
+## rather than Q6_K: two thirds of the bytes, the same weights and the same bits in the products. `AIL_LLM_WIDEN=1`
+## (the GPU's kernels, which read `dmin`) and `AIL_LLM_IQ3S=q6_k` stay with Q6_K.
+fn iq3s_as_q4(t TensorInfo) bool
+    t.dtype == "IQ3_S" and not iq_widen_on() and (env.get("AIL_LLM_IQ3S") else "") != "q6_k"
+
+## For a run with weights on a GPU, called before the model loads: IQ3_S widens to Q6_K, since the GPU's Q4_K kernels
+## read `dmin` (`iq3s_as_q4`), and PTQ1_0 and PQ2_0 to Q4_0 (`ptq_small`).
+pub fn gpu_widening()
+    env.set("AIL_LLM_IQ3S", "q6_k")
+    env.set("AIL_LLM_PTQ", "q4_0")
 
 ## The bytes of `widens` matrix `t` widened (`wide_dtype`): 34 a block of
 ## 32 as Q8_0, 66 (TQ2_0), 144 (8 Q4_0 blocks) or 84 (Q2_K) a ternary 256,
 ## 210 a Q6_K 256.
 fn wide_nbytes(t TensorInfo) int
+    if t.wide != ""
+        return nv_rows(t) * gguf_nbytes(t.wide, nv_wide_cols(t))
+    if t.small
+        return t.nbytes / gguf_nbytes(t.dtype, 128) * TQ2H_BLOCK
+    if t.dtype == "Q1_0"
+        return t.nbytes * 4
+    if t.dtype == "Q2_0"
+        return t.nbytes * 2
+    if t.dtype == "PQ2_0"
+        return (t.nbytes / 34) * 72
     if t.dtype == "Q5_0"
         return (t.nbytes / 22) * 34
     if t.dtype == "IQ4_NL"
         return (t.nbytes / 18) * 34
+    if t.dtype == "PTQ1_0"
+        return (t.nbytes / 28) * 72
+    if t.dtype == "I2_S"
+        return (t.nbytes / 64) * 66
     blocks := t.nbytes / gguf_nbytes(t.dtype, 256)
     if t.dtype == "TQ1_0" and not tq2_widen()
         return blocks * 66
     if t.dtype.starts_with("TQ")
         return blocks * (if t.shape.len() == 3 then 84 else 144)
-    blocks * 210
+    blocks * (if iq3s_as_q4(t) then 144 else 210)
 
 ## The widened file of `path` (`widen_gguf`) in `dir`, mapped: made a batch
 ## of tensors at a time (`push_batch`, each appended to a `.part` file that is
 ## renamed when whole), or the one a load made before, named by the source
 ## file's name, size and time and the widened size. `none` (memory then) when
-## the directory cannot take it.
-fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes?
-    m := fs.metadata(path) else return none
-    base := path.replace("\\", "/").split("/").last() else path
-    f := "{dir}/{base}.w{total}-{m.size}-{m.modified_ms}.wide"
+## the directory cannot take it. `beside`: the tensors of `g` alone, mapped
+## behind the model's own files (`widen_onto`).
+fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, total int, beside bool) bytes?
+    first := first_file(path)
+    m := fs.metadata(first) else return none
+    base := first.replace("\\", "/").split("/").last() else first
+    f := "{dir}/{base}.{(if beside then "b" else "w")}{total}-{m.size}-{m.modified_ms}.wide"
     if fs.exists(f)
-        v := fs.map(f) else return none
-        if v.len() == total
+        if v := wide_map(f, total, path, d.len(), beside)
             return v
     if not fs.exists(dir)
         fs.make_dir(dir) else return none
+    # Not begun where the disk would end up within `WIDEN_DISK_SPARE` of full.
+    # Where the system doesn't say what is free, the write finds out.
+    if not disk_has(dir, total + WIDEN_DISK_SPARE)
+        return none
     part := "{f}.part"
     order := g.names.sorted(by: |n| g.tensors[n].off)
-    fs.write_bytes(part, d[0..g.tensors[order[0]].off]) else return none
-    mut at := g.tensors[order[0]].off
+    if not widen_write(part, d, g, wide, out, order)
+        # A full disk, say: what was written is of no use.
+        fs.remove(part) else return none
+        return none
+    fs.rename(part, f) else return none
+    wide_map(f, total, path, d.len(), beside)
+
+## Whether the disk of `dir` has `n` bytes free, as far as the system says.
+fn disk_has(dir str, n int) bool
+    v := fs.volume(dir) else return true
+    v.free >= n
+
+## The bytes a widened file leaves free on its disk.
+WIDEN_DISK_SPARE := 1073741824
+
+## The widened file written to `part` a batch at a time; whether all of it was.
+fn widen_write(part str, d bytes, g Gguf, wide Set[str], out Gguf, order List[str]) bool
+    mut w := file.create(part) else return false
+    if out.tensors[order[0]].off > 0
+        w.write_bytes(d[0..g.tensors[order[0]].off]) else return false
     mut i := 0
     while i < order.len()
         e := widen_batch_end(g, order, i)
-        mut buf := List[u8]()
-        # The batch's tensors are pushed at their places less `at`, the
-        # file's length so far.
-        mut sub := out
-        for n in order[i..e]
-            t := out.tensors[n]
-            sub.tensors[n] = TensorInfo(
-                dtype: t.dtype,
-                shape: t.shape,
-                off: t.off - at,
-                nbytes: t.nbytes,
-            )
-        push_batch(mut buf, d, g, wide, sub, order[i..e])
-        fs.append_bytes(part, bytes.from_list(buf)) else return none
-        at += buf.len()
+        write_batch(mut w, d, g, wide, out, order[i..e]) else return false
         # The batch's source pages are not read again: they leave memory as
         # the widening goes (std.fs.43), where `d` is the file's mapping
         # (`Gguf.d_map`; a drop zeroes a copy read into memory).
@@ -1051,9 +1456,8 @@ fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, to
             last := g.tensors[order[e - 1]]
             fs.drop(d, lo, last.off + last.nbytes - lo)
         i = e
-    fs.rename(part, f) else return none
-    v := fs.map(f) else return none
-    if v.len() == total then v else none
+    w.close() else return false
+    true
 
 ## The widened file of `path` written to a temporary file (`widen_to_file`
 ## in `fs.temp_dir()/ail-llm-wide`, named with this process's id), mapped,
@@ -1063,9 +1467,9 @@ fn widen_to_file(dir str, path str, d bytes, g Gguf, wide Set[str], out Gguf, to
 ## (`bytes.from_list`). Where a mapped file cannot be removed
 ## (Windows), it is removed by a later load (`widen_temp_sweep`).
 ## `AIL_LLM_WIDEN_MEM=1` widens in memory as before.
-fn widen_to_temp(path str, d bytes, g Gguf, wide Set[str], out Gguf, total int) bytes?
+fn widen_to_temp(path str, d bytes, g Gguf, wide Set[str], out Gguf, total int, beside bool) bytes?
     sub := "{fs.temp_dir()}/ail-llm-wide/{proc.pid()}"
-    w := widen_to_file(sub, path, d, g, wide, out, total) else return none
+    w := widen_to_file(sub, path, d, g, wide, out, total, beside) else return none
     for f in fs.list_dir(sub) else []
         fs.remove("{sub}/{f}") else continue
     fs.remove(sub) else return w
@@ -1094,6 +1498,8 @@ fn widen_pays(g Gguf, wide Set[str]) bool
     for n in g.names
         all += g.tensors[n].nbytes
         if wide.contains(n)
+            if wide_must(g.tensors[n])
+                return true
             w += g.tensors[n].nbytes
     w * WIDEN_SHARE >= all
 
@@ -1134,11 +1540,23 @@ fn widen_batch_end(g Gguf, order List[str], i int) int
 
 ## Tensor `t` of `d` widened (to Q8_0; TQ1_0 to TQ2_0, or where `tq2w` (`tq2_widen`) both ternary types to Q4_0) where `wide`, else nothing (`widen_gguf`
 ## copies it from the file).
-## Super-blocks `s0` to `s1 - 1` of an IQ tensor widened (`iq_q6_range`), or
-## the whole tensor (`widen_part`) where `s0` is -1.
-fn widen_job(d bytes, t TensorInfo, wide bool, tq2w bool, s0 int, s1 int) bytes
+## Blocks `s0` to `s1 - 1` (`widen_unit` weights each) of a tensor widened, or
+## the whole tensor (`widen_part`) where `s0` is -1. `q4`: IQ3_S as Q4_K (`iq3s_as_q4`); `half`: as TQ2_H.
+fn widen_job(d bytes, t TensorInfo, wide bool, tq2w bool, q4 bool, half bool, s0 int, s1 int) bytes
     if s0 < 0
         return widen_part(d, t, wide, tq2w)
+    if t.wide != ""
+        return bytes.from_list(nv_part(d, t, s0, s1))
+    if half
+        return bytes.from_list(tq2h_part(d, t, s0, s1))
+    if ["Q1_0", "Q2_0", "PQ2_0"].contains(t.dtype)
+        return bytes.from_list(bits_q4_0(d, t, s0, s1))
+    if t.dtype == "Q5_0"
+        return bytes.from_list(q5_0_q8_range(d, t, s0, s1))
+    if t.dtype == "IQ4_NL"
+        return bytes.from_list(iq4_nl_q8_range(d, t, s0, s1))
+    if q4
+        return bytes.from_list(iq3s_q4_range(d, t, s0, s1))
     bytes.from_list(iq_q6_range(d, t, s0, s1))
 
 fn widen_part(d bytes, t TensorInfo, wide bool, tq2w bool) bytes
@@ -1146,6 +1564,10 @@ fn widen_part(d bytes, t TensorInfo, wide bool, tq2w bool) bytes
         return b""
     if t.dtype == "TQ1_0" and not tq2w
         return bytes.from_list(tq1_as_tq2(d, t))
+    if t.dtype == "I2_S"
+        return bytes.from_list(i2s_tq2(d, t))
+    if t.dtype == "PTQ1_0"
+        return bytes.from_list(ptq1_as_q4_0(d, t))
     if t.dtype.starts_with("TQ")
         fmt := if t.dtype == "TQ2_0" then FMT_TQ2_0 else FMT_TQ1_0
         if t.shape.len() == 3
@@ -1172,6 +1594,9 @@ pub fn load_gguf(path str, wide_iq bool) Model ! Fail
 pub LOAD_TEXT := 0
 pub LOAD_DECIDE := 1
 pub LOAD_DIFFUSE := 2
+## A label decision model (decide_lab.ail): a text model, causal or not
+## (vLLM D3).
+pub LOAD_LABELS := 3
 
 ## Whether `load_gguf_as` reads the file at `file` into memory in place of
 ## mapping it: on Linux when it lies on a network or host-shared mount (9P,
@@ -1189,10 +1614,7 @@ fn read_whole(file str) bool
     if not SLOW_FS.contains(kind)
         return false
     size := (fs.metadata(file) else return false).size
-    if size * 4 >= mem_available() * 3
-        return false
-    io.eprint("{file} is on a {kind} mount: reading it into memory (AIL_LLM_READ=0 maps it)")
-    true
+    size * 4 < mem_available() * 3
 
 ## `abs` (absolute and clean) with its symbolic links followed, component
 ## by component, up to 16 deep (`/mnt/project-files` on a link to the mount).
@@ -1233,7 +1655,18 @@ fn mount_kind(abs str) str
     kind
 
 ## Filesystems whose mapped pages come in a round trip at a time.
-SLOW_FS := ["9p", "v9fs", "drvfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone"]
+SLOW_FS := [
+    "9p",
+    "v9fs",
+    "drvfs",
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "smbfs",
+    "fuse.sshfs",
+    "fuse.rclone",
+]
 
 ## `MemAvailable` of `/proc/meminfo` in bytes, 0 where it can't be read.
 fn mem_available() int
@@ -1247,9 +1680,9 @@ fn mem_available() int
 
 ## The file at `path` read into memory (`read`) or mapped.
 fn load_bytes(path str, read bool) bytes ! Fail
-    if read
+    if read and split_parts(path).is_empty()
         return fs.read_bytes(path) else return Fail(msg: "cannot read {path}")
-    fs.map(path) else return Fail(msg: "cannot map {path}")
+    map_model(path)?
 
 ## `load_gguf` for `mode` (`LOAD_TEXT` and the others).
 ## Whether the load reads every page of the file before the first token
@@ -1289,12 +1722,16 @@ fn gguf_resident(d bytes) bool
 ## have left the page cache (a cold start, or a file the system drops
 ## between runs) a mixture's experts came in a fault at a time inside the
 ## first prompt (OLMoE 1B-7B on a cold cache, 4 cloud cores: 32 tok/s
-## against 158 warm). llama.cpp's load and warm-up read them too. Gives the
-## sum of the bytes read (0 or more).
-fn gguf_touch(d bytes) int
+## against 158 warm). llama.cpp's load and warm-up read them too. The pages
+## inside a span of `skip` (its first byte and the one after its last,
+## `table_spans`) are left out. Gives the sum of the bytes read (0 or more).
+fn gguf_touch(d bytes, skip List[(int, int)]) int
     n := d.len().min(gguf_touch_cap())
     step := 16777216
-    parts := [gguf_touch_part(d, i * step, n.min((i + 1) * step)) par for i in 0..(n + step - 1) / step]
+    parts := [
+        gguf_touch_part(d, i * step, n.min((i + 1) * step), skip) par
+        for i in 0..(n + step - 1) / step
+    ]
     mut s := 0
     for v in parts
         s += v
@@ -1311,14 +1748,54 @@ fn gguf_touch_cap() int
     m := os.memory()
     if m <= 0 then 9223372036854775807 else m / 10 * 8
 
-## The bytes at every 4,096th position of `d[a..b]`, summed.
-fn gguf_touch_part(d bytes, a int, b int) int
+## The bytes at every 4,096th position of `d[a..b]`, summed, without the
+## pages that lie whole inside a span of `skip`.
+fn gguf_touch_part(d bytes, a int, b int, skip List[(int, int)]) int
     mut s := 0
     mut i := a
     while i < b
-        s += d.u8(i)
+        mut out := false
+        for lo, hi in skip
+            out = out or i >= lo and i + 4096 <= hi
+        if not out
+            s += d.u8(i)
         i += 4096
     s
+
+## Where `g`'s file holds the tables a token reads one row of, a few
+## kilobytes: the per-layer embeddings (`glin_table`), and the token
+## embeddings where the output matrix is a tensor of its own (without one
+## the table is the output matrix, which every token reads whole). Reading
+## them all at load only made them count as memory in use: Gemma 4 E2B Q4_K_M
+## peaked at about 3290 MiB with the first and 1850 without (4,000 tokens, 4
+## threads, cloud x86), at the same speed.
+fn table_spans(g Gguf) List[(int, int)]
+    mut out := List[(int, int)]()
+    if t := g.tensors.get("per_layer_token_embd.weight")
+        out.push((t.off, t.off + t.nbytes))
+    lo, hi := embed_span(g)
+    if hi > lo
+        out.push((lo, hi))
+    out
+
+## Where `g`'s file holds the token embeddings when nothing but the lookup
+## reads them, (0, 0) where they are the output matrix too.
+fn embed_span(g Gguf) (int, int)
+    if not g.tensors.contains("output.weight")
+        return (0, 0)
+    t := g.tensors.get("token_embd.weight") else return (0, 0)
+    (t.off, t.off + t.nbytes)
+
+@test
+fn touching_a_file_leaves_out_its_lookup_table() !
+    # One byte set in each page of eight: 1, 2, 4, ... by page.
+    d := bytes.from_list([(if i % 4096 == 0 then 1.shl(i / 4096) else 0).to_u8() for i in 0..8 * 4096])
+    assert(gguf_touch_part(d, 0, d.len(), []) == 255)
+    # Pages 3 and 4 lie inside, 2 and 5 in part.
+    assert(gguf_touch_part(d, 0, d.len(), [(2 * 4096 + 1, 5 * 4096 + 9)]) == 255 - 8 - 16)
+    assert(gguf_touch_part(d, 4 * 4096, d.len(), [(2 * 4096, 5 * 4096)]) == 32 + 64 + 128)
+    # Two tables: pages 0 and 1, and page 6.
+    assert(gguf_touch_part(d, 0, d.len(), [(0, 2 * 4096), (6 * 4096, 7 * 4096)]) == 255 - 3 - 64)
 
 pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     # An MLX directory of an architecture this loader runs (mlxg.ail): its
@@ -1329,6 +1806,8 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     # On a mount that pages a mapping in a fault at a time (`read_whole`) the
     # file is read once into memory instead.
     read := read_whole(path)
+    if read
+        io.eprint("{path} is on a slow mount: reading it into memory (AIL_LLM_READ=0 maps it)")
     d0 := load_bytes(path, read)?
     # The whole file is asked for at once (std.fs.42, as llama.cpp's
     # `MADV_WILLNEED`): pages first touched at random, a mixture's experts
@@ -1341,54 +1820,147 @@ pub fn load_gguf_as(path str, mode int, wide_iq bool) Model ! Fail
     # whole file and, on a slow or full machine, the pages leave again before
     # the first pass (`ail-llm ace-lm`'s 4B from a USB drive on 8 GB: 38 s
     # of load, then the pass paged it in again).
+    raw := read_gguf(d0)?
     if not read and (env.get("AIL_LLM_WILL_NEED") else "") != "0"
         fs.will_need(d0, 0, d0.len())
         if gguf_prefault(d0)
             # The sum keeps the reads from being dropped as unused.
-            if gguf_touch(d0) < 0
+            if gguf_touch(d0, table_spans(raw)) < 0
                 return Fail(msg: "{path}: cannot read the file")
-    mut g0 := read_gguf(d0)?
+    mut g0 := fold_prepare(d0, atx_prepare(vtq_prepare(nv_prepare(d0, trellis_states(known_types(raw)?)?)?)?)?)?
     g0.d_map = not read
     widen_temp_sweep("{fs.temp_dir()}/ail-llm-wide")
     # `widen_gguf` copies the file where it widens any tensor.
     d, gw, mapped := widen_gguf(d0, g0, path, wide_iq)
-    mut g := gw
+    mut g := nv_done(gw, g0)
+    i2s_fold(mut g, d0, g0)?
     # A copy read into memory is not a view `fs.drop` may let go.
     g.d_map = mapped and not read
     g.act8 = wide_iq
-    load_gguf_with(path, d, g, mapped, mode)
+    m := load_gguf_with(path, d, g, mapped, mode)?
+    if g.d_map
+        let_go_meta(d, g)
+    m
+
+## Architectures whose window layers with a base of their own take the
+## factors of `rope_freqs` too (llama.cpp gives them to every layer; in the
+## others the window layers have none).
+ALL_FREQS_ARCHS := ["exaone-moe", "granite-swa", "llama4", "mistral-large4"]
+
+## Architectures whose llama.cpp graph reads a cap of the logits.
+CAP_ARCHS := [
+    "beam",
+    "gemma2",
+    "gemma3",
+    "gemma3n",
+    "gemma4",
+    "grok",
+    "inkling2",
+    "mistral-large4",
+    "muse-glimmer",
+    "muse-spark",
+]
+
+## Whether layer `p` names its two norms the other way round, as Falcon 40B
+## does: `attn_norm` is the MLP's (`ln_mlp`), `attn_norm_2` the attention's
+## (`ln_attn`).
+fn norms_swapped(g Gguf, arch str, p str) bool
+    arch == "falcon" and g.tensors.contains("{p}.attn_norm_2.weight")
+
+## Whether llama.cpp's own saver wrote the file (`llama_model_save_to_file`,
+## as llama-finetune does): it writes every setting it knows, so also those
+## of other architectures, here the hybrid RWKV's and Swin's.
+fn saver_file(g Gguf, arch str) bool
+    g.meta.contains("{arch}.swin_norm") and g.meta.contains("{arch}.time_mix_extra_dim")
+
+## `g` without the settings its saver wrote as 0 because they are unset
+## (`saver_file`): numbers and arrays of zeros, which would otherwise read as
+## settings (an epsilon of 0, streams written with a weight of 0). Those
+## in `keep` stay: a missing one means another value. The
+## logit caps are written as 30 and 50 where the architecture has none.
+fn drop_unset(d bytes, g Gguf, arch str) Gguf ! Fail
+    keep := [
+        "{arch}.attention.causal",
+        "{arch}.attention.sliding_window",
+        "{arch}.kda.safe_gate",
+        "{arch}.rope.dimension_count",
+        "{arch}.rope.scaling.finetuned",
+        "{arch}.use_parallel_residual",
+    ]
+    caps := ["{arch}.final_logit_softcapping", "{arch}.attn_logit_softcapping"]
+    mut meta := Map[str, GVal]()
+    for k, v in g.meta
+        own := k.starts_with("{arch}.") or k.starts_with("xielu.")
+        if own and not keep.contains(k) and val_unset(d, v)?
+            continue
+        if caps.contains(k) and not CAP_ARCHS.contains(arch)
+            continue
+        meta[k] = v
+    mut out := g
+    out.meta = meta
+    out
+
+## Whether the value `v` is 0, false or an array of only those.
+fn val_unset(d bytes, v GVal) bool ! Fail
+    if v.ty == GGUF_STR
+        return false
+    if v.ty != GGUF_ARR
+        return v.i == 0 and v.f == 0.0
+    if v.ety == GGUF_STR
+        return false
+    gguf_floats(d, v)?.all(|x| x == 0.0)
 
 ## `load_gguf_as` of the bytes `d` with the header `g` (a GGUF file's, or an
 ## MLX directory's made by `mlx_gguf`); `mapped` whether `d` is a mapping.
 fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fail
+    why := split_why(path, g0)
+    if why != ""
+        return Fail(msg: why)
     mut g := g0
     mut arch := (g.meta.get("general.architecture") else return Fail(msg: "{path}: no general.architecture")).s
+    if saver_file(g, arch)
+        g = drop_unset(d, g, arch)?
     base := decision_base(g, arch)
     if base != ""
         if mode != LOAD_DECIDE
             return Fail(msg: "{path}: a decision model ({arch}) answers questions and writes no text: run `ail-llm decide {path} REQUEST.json` or `ail-llm serve {path} --http ADDR` (POST /v1/systemone)")
         g = meta_as(g, arch, base)
         arch = base
+    # SenseNova Loop's layers are Qwen 3.5's, some run more than once
+    # (snloop.ail).
+    snloop := arch == SNLOOP
+    # So are Matilda Quokka's, with a map between two of them (relay.ail).
+    quokka := arch == QUOKKA
+    # And Obit Mallard's, their attention apart (mallard.ail).
+    mallard := arch == MALLARD
+    if snloop or quokka or mallard
+        g = meta_as(g, arch, "qwen35")
+        arch = "qwen35"
+    if not ARCHS.contains(arch) and not RWKV_ARCHS.contains(arch)
+        return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
+    fit_meta(d, g, arch) else err
+        return Fail(msg: "{path}: {err.msg}")
     if RWKV_ARCHS.contains(arch)
         return load_rwkv(path, d, g, arch)
-    if not ARCHS.contains(arch)
-        return Fail(msg: "{path}: architecture {arch} is not supported yet ({ARCHS.join(", ")} are)")
     # Every token attends to every position (`attention.causal` false: the
     # diffusion models), which only `ail-llm diffuse` runs.
     noncausal := if c := g.meta.get("{arch}.attention.causal") then c.i == 0 else false
-    if noncausal and mode != LOAD_DIFFUSE
+    if noncausal and mode == LOAD_TEXT and g.meta.contains("{arch}.decision.type")
+        return Fail(msg: "{path}: a decision model ({arch}) answers questions and writes no text: run `ail-llm decide {path} REQUEST.json` or `ail-llm serve {path} --http ADDR` (POST /v1/systemone)")
+    if noncausal and mode != LOAD_DIFFUSE and mode != LOAD_LABELS
         return Fail(msg: "{path}: a diffusion model ({arch}) writes all its tokens at once: run `ail-llm diffuse {path} PROMPT` (as llama-diffusion-cli)")
     if mode == LOAD_DIFFUSE and not noncausal
         return Fail(msg: "{path}: not a diffusion model (its attention is causal): run `ail-llm {path} PROMPT`")
     # llama.cpp's weight scales (`NAME.scale` beside `NAME.weight`: the
-    # product times them) are read by Talkie's layers only (talkie.ail).
+    # product times them) are read by Talkie's layers (talkie.ail), for the
+    # experts' down matrices (`Moe.exp_scale`), Gemma 4's routers (`G4Mix`)
+    # and Qwen 4's lookup table (q4x.ail).
     if arch != "talkie"
-        if sc := g.names.find(
-            |n| n.ends_with(".scale") and g.tensors.contains(n.replace(".scale", ".weight")),
-        )
+        if sc := g.names.find(|n| n.ends_with(".scale") and g.tensors.contains(n.replace(".scale", ".weight")) and not scale_read(arch, n))
             return Fail(msg: "{path}: weight scales ({sc}) are not supported yet for {arch}")
-    if arch == "bailingmoe3" and g.meta.contains("{arch}.rope.dimension_sections")
-        return Fail(msg: "{path}: Ling 3's M-RoPE (vision) files are not supported yet")
+    # MPT's AWQ files divide the MLP's activations by a scale each.
+    if g.names.any(|n| n.ends_with(".ffn.act.scales"))
+        return Fail(msg: "{path}: MPT's activation scales (AWQ files) are not supported yet")
     dim := meta_int(g, "{arch}.embedding_length")?
     # The last `nextn_predict_layers` blocks are multi-token prediction
     # heads (GLM 4.5 and the like) that llama.cpp's graph leaves out.
@@ -1399,15 +1971,19 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # HRM-Text's `block_count` is its cache slots; its blocks are two stacks.
     slots := n_layers
     if arch == "hrm_text"
-        n_layers = 2 * meta_int(g, "hrm_text.hrm.layers_per_stack")?
+        lps := meta_int(g, "hrm_text.hrm.layers_per_stack")?
+        if lps < 1 or lps > MAX_LAYERS
+            return Fail(msg: "hrm_text.hrm.layers_per_stack: {lps}")
+        n_layers = 2 * lps
     # Head counts and MLP widths may be per layer (vheads.ail).
     hl := meta_layers(d, g, "{arch}.attention.head_count", n_layers, [])?
     if hl.is_empty()
         return Fail(msg: "the GGUF metadata has no {arch}.attention.head_count")
     kvl := meta_layers(d, g, "{arch}.attention.head_count_kv", n_layers, hl)?
     # A KV head count of 0 marks a layer without attention (LFM2's short
-    # convolutions, lfm.ail).
+    # convolutions, lfm.ail), and so may a head count of 0 beside it.
     akv := [c for c in kvl if c != 0]
+    ahl := [hl[i] for i in 0..n_layers if hl[i] != 0 or kvl[i] != 0]
     # Values narrower than the keys run as per-layer heads (vheads.ail).
     vd0 := if v := g.meta.get("{arch}.attention.value_length") then v.i else 0
     kd0 := if k := g.meta.get("{arch}.attention.key_length") then k.i else 0
@@ -1417,7 +1993,12 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # (`kv_lora_rank_swa` and the other `*_swa` keys on the window layers):
     # each runs them itself (mla.ail `Mla.tail`), not as per-layer heads.
     mla_own := g.meta.contains("{arch}.attention.kv_lora_rank_swa")
-    vheads := (hl.any(|x| x != hl[0]) or akv.any(|x| x != akv[0]) or narrow_v) and not mla_own
+    # The absorbed form (`attn_k_b`) runs as one key and value head for all,
+    # each layer with its own query heads (`Mla.nh`).
+    absorbed := not mallard and [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_k_b.weight"))
+    vheads := (arch == "quark" or ahl.any(|x| x != ahl[0]) or akv.any(|x| x != akv[0]) or narrow_v)
+        and not mla_own
+        and not absorbed
     if vheads
         and (hl.any(|x| x == 0) or kvl.any(|x| x == 0) or [i for i in 0..n_layers].any(|i| hl[i] % kvl[i] != 0))
         return Fail(msg: "{path}: layers without attention or with uneven head groups are not supported yet")
@@ -1426,14 +2007,17 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # layer that has some.
     h0 := hl.find(|x| x != 0) else 0
     hd0 := if k := g.meta.get("{arch}.attention.key_length") then k.i else (if h0 > 0 then dim / h0 else 0)
+    if kvl.any(|x| x < 0) or hl.any(|x| x < 0) or (h0 > 0 and hd0 < 1)
+        return Fail(msg: "{path}: {heads} heads for {dim} features")
     kd_swa := if v := g.meta.get("{arch}.attention.key_length_swa") then v.i else hd0
     # dots.llm3's cache rows are its widest layer's.
     hd := if mla_own then hd0.max(kd_swa) else hd0
     # Window layers with heads of their own width (Gemma 4, Domyn-Edge: gemma4.ail).
-    two_widths := kd_swa != hd and not mla_own
+    # ERNIE 5.5's `*_swa` keys are its compressed layers' (ernie5.ail).
+    two_widths := kd_swa != hd and not mla_own and arch != "ernie5_5"
     # Latent attention (mla.ail) has values narrower than its keys.
     # (Kimi Linear's only in its attention layers, after delta-attention ones.)
-    mla := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_kv_a_mqa.weight"))
+    mla := not mallard and [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_kv_a_mqa.weight"))
     # llama.cpp's value width without the key: dim / heads (MiniCPM 3's
     # latent attention); other files have kept the key's.
     vd := if v := g.meta.get("{arch}.attention.value_length") then v.i else (if mla then dim / heads else hd)
@@ -1465,12 +2049,10 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # attention layer of a hybrid (Nemotron-H, lone.ail).
     hybrid := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.ssm_in.weight"))
     for i in 0..ffl.len()
-        if ffl[i] == 0 and not hybrid
+        if ffl[i] == 0 and not hybrid and arch != "nemochonk"
             return Fail(msg: "{path}: layers without an MLP are not supported yet")
     # Latent attention runs as one key and value head a query head.
     mut n_kv := if akv.is_empty() then heads else akv[0]
-    # The absorbed form (`attn_k_b`) runs as one key and value head for all.
-    absorbed := [i for i in 0..n_layers].any(|i| g.tensors.contains("blk.{i}.attn_k_b.weight"))
     if (mla and not absorbed) or vheads
         n_kv = heads
     gemma := arch == "gemma"
@@ -1497,6 +2079,10 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     # SmallThinker's window is 4096 whatever its file says (llama.cpp).
     if arch == "smallthinker" and swa > 0
         swa = 4096
+    # LFM2's window, where its file has one, is every attention layer's.
+    lfm_swa := arch == "lfm2" and g.meta.contains("lfm2.attention.sliding_window")
+    if lfm_swa
+        swa = meta_int(g, "lfm2.attention.sliding_window")?
     mut pattern := swa_pattern(arch)
     if pt := g.meta.get("{arch}.attention.sliding_window_pattern")
         if pt.ty != 9
@@ -1515,6 +2101,12 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         if pt.ty == 9
             flags := gguf_ints(d, pt)?
             swa_layer = [swa > 0 and i < flags.len() and flags[i] != 0 for i in 0..n_layers]
+    if lfm_swa
+        swa_layer = [swa > 0 for _i in 0..n_layers]
+    # EXAONE 4 with no window layer has no window, and every layer rotates
+    # (llama.cpp's exaone4 loader).
+    if arch == "exaone4" and not swa_layer.any(|x| x)
+        swa = 0
     # llama.cpp's per-layer `attention.rope_pattern` (Granite SWA, Domyn-Edge),
     # where the file has one: which layers rotate.
     mut rope_flags := List[int]()
@@ -1530,20 +2122,15 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         if s > i or kv_src[s] != s
             return Fail(msg: "{path}: layer {i} reads the cache of layer {s}, which keeps none")
     embed0 := glin(d, g, "token_embd")?
-    # K2-Horizon's output gate (softplus, not the sigmoid), routed values and
-    # experts have no file small enough to check yet.
-    if arch == "k2-horizon"
-        and g.names.any(|n| n.ends_with(".attn_gate.weight") or n.ends_with(".attn_v_exps.weight") or n.ends_with(".ffn_gate_inp.weight"))
-        return Fail(msg: "{path}: K2-Horizon's output gates, routed values and experts are not supported yet")
     # Cohere 2 MoE's norms are LayerNorms where its file gives no RMS epsilon.
     ln := LN_ARCHS.contains(arch)
         or (arch == "cohere2moe" and not g.meta.contains("{arch}.attention.layer_norm_rms_epsilon"))
     # Metis's `block_count` is its passes' layers; the file holds one pass's
     # (metis.ail), which every pass shares.
-    n_phys := if arch == "metis16" then n_layers / meta_int(
+    n_phys := if arch == "metis16" then (n_layers / meta_int(
         g,
         "metis16.metis.pass_count",
-    )?.max(1) else n_layers
+    )?.max(1)).max(1) else n_layers
     if n_layers % n_phys != 0
         return Fail(msg: "{path}: {n_layers} layers do not split into passes of {n_phys}")
     # The multi-token prediction blocks (mtp.ail) load as layers of the
@@ -1553,6 +2140,19 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     for ii in 0..n_layers + n_mtp
         i := if ii < n_layers then ii else n_layers - 1
         p := if ii < n_layers then "blk.{i % n_phys}" else "blk.{ii}"
+        if snloop and ii < n_layers and snloop_src(g, arch, ii) < ii
+            # A layer's later run (snloop.ail); Inkling 2's loop has the same
+            # settings, but its layers are the file's (inkling.ail).
+            layers.push(layers[snloop_src(g, arch, ii)])
+            continue
+        if arch == "nemochonk"
+            # Its layers' streams, recurrences and experts are nemo.ail's.
+            layers.push(gnemo_layer(d, g, arch, i, dim, embed0)?)
+            continue
+        if arch == "olala"
+            # Its mixers are olala.ail's.
+            layers.push(gola_layer(d, g, arch, i, dim, embed0)?)
+            continue
         if sl := gssm_layer(d, g, arch, p, i, dim, ffn, embed0, heads * hd, n_kv * hd)?
             layers.push(sl)
             continue
@@ -1563,6 +2163,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         mut lconv := none
         mut lgdn := none
         mut lo := embed0
+        own_att := arch == "deepseek4"
+            or arch == "deepseek41"
+            or (arch == "ernie5_5" and g.tensors.contains("{p}.attn_output_a.weight"))
         if g.tensors.contains("{p}.ssm_ba.weight")
             or g.tensors.contains("{p}.ssm_beta_alpha.weight")
             or g.tensors.contains("{p}.ssm_alpha.weight")
@@ -1573,8 +2176,16 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
                 dt := need(g.tensors, "{p}.attn_qkv_gate.weight")?.dtype
                 both := glin(d, g, "{p}.attn_qkv_gate")?
                 nz := gd.nv * gd.hv
+                if both.rows < nz
+                    return Fail(msg: "{p}.attn_qkv_gate: {both.rows} rows, expected {nz} for the gate and more")
                 lq = glin_rows(both, dt, 0, both.rows - nz)
                 lk = glin_rows(both, dt, both.rows - nz, both.rows)
+            elif gd.fused
+                lq = glin(d, g, "{p}.ssm_in")?
+                lk = lq
+                nz := gd.nv * gd.hv
+                if lq.rows != gdn_conv(gd) + nz
+                    return Fail(msg: "{p}.ssm_in: {lq.rows} rows, expected {gdn_conv(gd) + nz}")
             else
                 lq = glin(d, g, "{p}.attn_qkv")?
                 lk = glin(d, g, "{p}.attn_gate")?
@@ -1590,7 +2201,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             lgdn = gd
         elif g.tensors.contains("{p}.ssm_f_a.weight")
             # Kimi Linear's delta attention (gdn.ail `Kda`): its own q, k and v.
-            gd := gkda(d, g, arch, p, heads)?
+            gd := gkda(d, g, arch, p, hl[i])?
             qkv := gqkv(d, g, p, gd.nk * gd.hk, gd.nk * gd.hk)?
             lq = qkv.0
             lk = qkv.1
@@ -1602,16 +2213,21 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             # whole and `attn_gate`.
             lq = glin(d, g, "{p}.attn_qkv")?
             lk = glin(d, g, "{p}.attn_gate")?
-        elif g.tensors.contains("{p}.shortconv.in_proj.weight")
+        elif arch != "quark" and g.tensors.contains("{p}.shortconv.in_proj.weight")
             lq = glin(d, g, "{p}.shortconv.in_proj")?
             lk = lq
             lv = lq
             lconv = gshortconv(d, g, arch, p, dim)?
             lo = glin(d, g, "{p}.shortconv.out_proj")?
-        elif arch == "deepseek4" or arch == "deepseek41"
+        elif own_att
             # DeepSeek V4's and V4.1's attention is their own (ds4.ail,
-            # ds41.ail).
+            # ds41.ail), as ERNIE 5.5's compressed layers' (ernie5.ail).
             lo = embed0
+        elif mallard
+            # Its keys and values are its own (`Mal`).
+            lq = glin(d, g, "{p}.attn_q")?
+            lk = lq
+            lv = lq
         elif mla
             # A layer that does not rotate (`rope_pattern`) keeps zeros in
             # place of the rotated features.
@@ -1624,6 +2240,17 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             lk = a.kv_a
             lv = a.kv_b
             lmla = a
+        elif g.tensors.contains("{p}.attn_v_exps.weight")
+            # K2-Horizon's values are a mixture's (k2h.ail).
+            lq = glin(d, g, "{p}.attn_q")?
+            lk = glin(d, g, "{p}.attn_k")?
+            lv = lk
+        elif arch == "gemma4" and not g.tensors.contains("{p}.attn_k.weight") and g4_reads_kv(g, i, n_layers)
+            # A layer that attends over an earlier one's keys and values may
+            # come without its own unused matrices (`G4.kv_from`).
+            lq = glin(d, g, "{p}.attn_q")?
+            lk = lq
+            lv = lq
         else
             qkv := gqkv(d, g, p, hl[i] * hd, kvl[i] * hd)?
             lq = qkv.0
@@ -1640,7 +2267,12 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         mut lg := embed0
         mut lu := embed0
         mut ld := embed0
-        if e := mo
+        if arch == "gemma4"
+            # Gemma 4's experts run beside the layer's dense MLP (`g4_mix`).
+            lg = glin(d, g, "{p}.ffn_gate")?
+            lu = glin(d, g, "{p}.ffn_up")?
+            ld = glin(d, g, "{p}.ffn_down")?
+        elif e := mo
             lg = expert_gate(e, 0)
             lu = expert_up(e, 0)
             ld = expert_down(e, 0)
@@ -1657,7 +2289,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             lg = gu.0
             lu = gu.1
             ld = glin(d, g, "{p}.ffn_down")?
-        # The MLP's norm: `ffn_norm`, else Falcon 40B's `attn_norm_2`, else
+        # The MLP's norm: `ffn_norm`, else `attn_norm_2`, else
         # (gpt-oss, Seed-OSS) `post_attention_norm`, which is then not a post
         # norm.
         mut n2 := if g.tensors.contains("{p}.ffn_norm.weight") then "{p}.ffn_norm" else "{p}.attn_norm_2"
@@ -1683,20 +2315,24 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             or arch == "glm4moe"
             n2 = "{p}.post_attention_norm"
             p1 = "{p}.no_post_attention_norm.weight"
+        swapped := norms_swapped(g, arch, p)
+        n1 := if swapped then "{p}.attn_norm_2" else "{p}.attn_norm"
+        if swapped
+            n2 = "{p}.attn_norm"
         layers.push(Layer(
                 q: lq,
                 k: lk,
                 v: lv,
-                o: if lconv != none or lgdn != none or arch == "deepseek4" or arch == "deepseek41" then lo else attn_out(d, g, p, arch)?,
+                o: if lconv != none or lgdn != none or own_att then lo else attn_out(d, g, p, arch)?,
                 gate: lg,
                 up: lu,
                 down: ld,
                 # HRM-Text's and Talkie's norms have no weights: ones.
-                ln1: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{p}.attn_norm.weight")?,
+                ln1: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{n1}.weight")?,
                 ln2: if NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec_opt(d, g, "{n2}.weight")?,
-                ln1b: norm_bias(d, g, "{p}.attn_norm.bias", arch)?,
+                ln1b: norm_bias(d, g, "{n1}.bias", arch)?,
                 ln2b: norm_bias(d, g, "{n2}.bias", arch)?,
-                qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 else false),
+                qk_each: (if t := g.tensors.get("{p}.attn_q_norm.weight") then t.shape.len() == 2 and t.shape[0] > 1 else false),
                 gated: g.tensors.contains("{p}.ffn_gate.weight")
                 or lu.rows != (if ffl.is_empty() then ffn else ffl[i])
                 or lg.woff != lu.woff,
@@ -1727,7 +2363,7 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
                 # rotated heads, but for its 128-expert model.
                 att_gate: if lgdn != none then [] else gatt_gate(d, g, p)?,
                 kq_unit: arch == "llama4"
-                and layer_rotates(arch, i, swa_layer[i], swa, n_layers, lead)
+                and (if i < rope_flags.len() then rope_flags[i] != 0 else layer_rotates(arch, i, swa_layer[i], swa, n_layers, lead))
                 and (if ec := g.meta.get("{arch}.expert_count") then ec.i != 128 else true),
             ))
     mtp_layers := layers[n_layers..]
@@ -1744,6 +2380,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     mut eos := List[int]()
     if e := g.meta.get("tokenizer.ggml.eos_token_id")
         eos.push(e.i)
+    # An MLX configuration's list of them (mlxg.ail).
+    if l := g.meta.get("mlx.eos_token_ids")
+        eos.extend(l.ints)
     mut theta := if t := g.meta.get("{arch}.rope.freq_base") then t.f else 10000.0
     # HunyuanOCR's XDRoPE alpha (llama.cpp's NTK-aware base for hunyuan_vl).
     alpha := meta_float(g, "{arch}.rope.scaling.alpha", 0.0)
@@ -1788,16 +2427,25 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         if nrs > hd or nrs % 2 != 0
             return Fail(msg: "{path}: a window rotation of {nrs} of {hd} features a head")
         inv_swa = [1.0 / bs.pow(2.0 * i.to_float() / nrs.to_float()) for i in 0..nrs / 2]
+        if ALL_FREQS_ARCHS.contains(arch) and g.tensors.contains("rope_freqs.weight")
+            ff := gvec(d, g, "rope_freqs.weight")?
+            if ff.len() == inv_swa.len()
+                inv_swa = [inv_swa[i] / ff[i] for i in 0..ff.len()]
     # LongRoPE (Phi 3's long-context files): llama.cpp divides by the short
-    # factors up to the original context, which is all this program uses,
-    # and scales the rotation by `rope.scaling.attn_factor`.
+    # factors up to the original context and by the long ones past it
+    # (longrope.ail), and scales the rotation by `rope.scaling.attn_factor`.
     mut mscale := 1.0
+    lrope := gload_longrope(d, g, arch, inv, mint(g, "{arch}.context_length", 0))?
     if g.tensors.contains("rope_factors_short.weight")
         ff := gvec(d, g, "rope_factors_short.weight")?
         if ff.len() != inv.len()
             return Fail(msg: "{path}: rope_factors_short has {ff.len()} factors for {inv.len()} frequencies")
         inv = [inv[i] / ff[i] for i in 0..inv.len()]
         mscale = meta_float(g, "{arch}.rope.scaling.attn_factor", 1.0)
+    # Quark's full layers take the frequencies of `rope_freqs` and this
+    # magnitude; its window layers rotate plainly.
+    if arch == "quark"
+        mscale = meta_float(g, "quark.rope.scaling.attn_factor", 1.0)
     # Linear scaling: positions divided by the factor, so the frequencies are.
     mut factor := meta_float(g, "{arch}.rope.scaling.factor", 0.0)
     if factor == 0.0
@@ -1807,8 +2455,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         return Fail(msg: "{path}: Step 3.5 with scaled rotation is not supported yet")
     # OLMo 3's window layers rotate with plain RoPE, without YaRN's
     # frequencies or magnitude (llama.cpp's olmo2 `get_rope_params`).
-    mut swa_plain := false
-    if stype == "yarn" and factor != 0.0 and factor != 1.0
+    mut swa_plain := arch == "quark"
+    # ERNIE 5.5's YaRN is its compressed layers' alone (ernie5.ail).
+    if stype == "yarn" and factor != 0.0 and factor != 1.0 and arch != "ernie5_5"
         yr := yarn_of(g, arch, n_rot, theta, factor)
         if arch == "olmo2" and swa > 0
             inv_swa = inv
@@ -1818,9 +2467,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         # base, no YaRN magnitude.
         if (arch == "plamo3" or arch == "laguna") and swa > 0
             swa_plain = true
-        # So do Mellum's (llama.cpp's mellum `get_rope_params`), whose window
-        # base is the global one where the file gives none.
-        if arch == "mellum" and swa > 0
+        # So do Mellum's and Aion's (llama.cpp's `get_rope_params` of each),
+        # whose window base is the global one where the file gives none.
+        if (arch == "mellum" or arch == "aion") and swa > 0
             if inv_swa.is_empty()
                 inv_swa = inv
             swa_plain = true
@@ -1877,8 +2526,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     if att_scale == 0.0 and arch == "bailingmoe"
         # Ling scales by the rotated features, not the head (llama.cpp).
         att_scale = 1.0 / n_rot.to_float().sqrt()
-    if att_scale == 0.0 and arch == "jais"
-        # Jais scales by 1 / hd, not its root (llama.cpp's graph).
+    if att_scale == 0.0 and (arch == "jais" or arch == "olala")
+        # Jais (llama.cpp's graph) and Olala scale by 1 / hd, not its root.
         att_scale = 1.0 / hd.to_float()
     # Gemma 2's caps default to llama.cpp's 50 and 30; Gemma 3 has none.
     att_cap := meta_float(
@@ -1893,6 +2542,11 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             cap3 := gguf_floats(d, v)?
             if cap3.len() == 3 and cap3[0] != 0.0 and cap3[2] != 0.0
                 sig_cap = cap3
+    mut mmax := List[float]()
+    if v := g.meta.get("{arch}.logit_multimax")
+        mmax = gguf_floats(d, v)?
+        if mmax.len() != 8
+            return Fail(msg: "{arch}.logit_multimax: {mmax.len()} numbers, expected 8")
     fin_cap := meta_float(
         g,
         "{arch}.final_logit_softcapping",
@@ -1949,8 +2603,8 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         eos: eos,
         arch: arch,
         rope_perm: rope_norm(g, arch),
-        act: if gemma or arch == "spark2_5" then ACT_GELU_TANH else ACT_SILU,
-        emb_scale: if gemma or arch == "afmoe" then dim.to_float().sqrt() else nonzero(meta_float(
+        act: if gemma then ACT_GELU_TANH elif arch == "spark2_5" then ACT_GELU_ERF elif arch == "bitnet" then bitnet_act(g) else ACT_SILU,
+        emb_scale: if (gemma or arch == "afmoe") and not g.meta.contains("{arch}.embedding_scale") then dim.to_float().sqrt() else nonzero(meta_float(
             g,
             "{arch}.embedding_scale",
             if minicpm then 12.0 elif arch == "grok" then 78.38367176906169 else 1.0,
@@ -1959,8 +2613,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         att_softcap: att_cap,
         final_softcap: fin_cap,
         sig_cap: sig_cap,
+        multimax: mmax,
         kv_slots: if arch == "hrm_text" then slots else 0,
-        no_out_norm: arch == "hrm_text" or arch == "qwen4exp",
+        no_out_norm: arch == "hrm_text" or arch == "qwen4exp" or arch == "olala",
         swa: swa,
         n_rot: n_rot,
         rope_mscale: mscale,
@@ -1972,12 +2627,19 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         qk_parts: if arch == "sensenova_u1" then 2 else 1,
         qk_ln_eps: if arch == "chameleon" then 0.00001 else 0.0,
         gate_softplus: arch == "laguna",
+        gate_log2: arch == "k2-horizon",
         v_scale: nonzero(meta_float(g, "{arch}.attention.value_scale", 1.0)),
         ban_from: if arch == "chameleon" then 4 else unpadded,
         ban_to: if arch == "chameleon" then 8196 else if unpadded > 0 then 1 << 30 else 0,
         ban_ids: if v := g.meta.get("tokenizer.ggml.suppress_tokens") then gguf_ints(d, v)? else [],
         swa_chunked: arch == "llama4" and swa > 0,
         attn_temp: arch == "llama4" and swa > 0,
+        temp_scale: if arch == "mistral3" then meta_float(g, "mistral3.attention.temperature_scale", 0.0) else 0.0,
+        temp_floor: mint(
+            g,
+            "{arch}.rope.scaling.original_context_length",
+            mint(g, "{arch}.context_length", 1),
+        ).max(1),
         residual_scale: nonzero(meta_float(
             g,
             "{arch}.residual_scale",
@@ -1991,14 +2653,14 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             "plm",
             "jais2",
             "ergo",
-        ].contains(arch) then PLAIN_RELU_SQR else PLAIN_GELU,
+        ].contains(arch) then PLAIN_RELU_SQR elif arch == "gptneox" then neox_act(g, n_layers, ffn) else PLAIN_GELU,
         logit_scale: logit_div,
         norm_ln: ln,
         parallel: parallel,
         noncausal: noncausal,
         alibi: alibi,
         clamp_kqv: meta_float(g, "{arch}.attention.clamp_kqv", 0.0),
-        ctx: mint(g, "{arch}.context_length", 0),
+        ctx: mint(g, "{arch}.context_length", 0).max(0).min(MAX_CTX),
         norm_groups: if arch == "k2-horizon" then mint(
             g,
             "{arch}.attention.group_norm_groups",
@@ -2009,12 +2671,14 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         cfg: cfg,
         d: d,
         d_map: mapped,
+        embed_only: if g.d_map then embed_span(g) else (0, 0),
+        d_path: g.d_path,
         bf: if g.bf16 then bf16_table() else f16_table(),
         layers: layers,
         embed: embed,
         head: head,
         # Limite's final norm has no weight: ones.
-        norm: if ln then gvec_opt(d, g, "output_norm.weight")? else (if arch == "limite" or arch == "qwen4exp" or NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec(d, g, "{out_norm_name(arch)}.weight")?),
+        norm: if ln then gvec_opt(d, g, "output_norm.weight")? else (if arch == "limite" or arch == "qwen4exp" or arch == "olala" or NO_NORM_W_ARCHS.contains(arch) then [1.0 for _i in 0..dim] else gvec(d, g, "{out_norm_name(arch)}.weight")?),
         norm_b: norm_bias(d, g, "output_norm.bias", arch)?,
         pos: pos,
         embd_norm: if out_norm_name(arch) == "output_norm" then gvec_opt(
@@ -2028,11 +2692,13 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
             "token_embd_norm.bias",
         )? else [],
         inv_freq: inv,
+        long: lrope,
         inv_swa: inv_swa,
         swa_plain: swa_plain,
         kv_f16: false,
         act8: false,
         costs: ref new_pass_costs(),
+        kept: ref Kept(bytes: 0),
         taps: ref no_taps(),
         scr: new_scratch(),
         ghead: none,
@@ -2048,6 +2714,9 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     )
     pf, probe := moe_pf_env()
     model.moe_pf = pf
+    if model.layers.any(|l| has_moe(l)) and moe_ask_on(d.len(), g.d_map)
+        model.moe_ask = true
+        model.moe_long_pass = moe_ask_pass(dim, mem_room())
     model.pf_probe = probe
     if arch == "gemma3n"
         model.g3n = gload_g3n(d, g, n_layers, dim)?
@@ -2057,6 +2726,12 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         model.g4 = gload_g4(d, g, arch, n_layers, swa_layer)?
     if arch == "limite"
         model.lim = gload_lim(d, g, n_layers)?
+    if arch == "nemochonk"
+        model.nemo = gload_nemo(d, g, arch, model.layers)?
+    if arch == "olala"
+        model.olala = gload_olala(d, g, cfg)?
+    if arch == "quark"
+        model.quark = gload_quark(d, g, model.layers, dim)?
     if arch == "hrm_text"
         model.hrm = gload_hrm(d, g, slots)?
     if arch == "talkie"
@@ -2070,24 +2745,39 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         model.mm01 = gload_mm01(d, g, arch, n_layers, heads)?
     if arch == "minimax-m3"
         model.mm3 = gload_mm3(d, g, arch, n_layers, lead)?
+    if arch == "maxwell-moe"
+        model.mm3 = gload_mxw(d, g, arch, n_layers, lead)?
     if arch == "deepseek4"
         model.ds4 = gload_ds4(d, g, arch, n_layers, hd, n_rot)?
+    if arch == "ernie5_5"
+        model.ern = gload_ern(d, g, arch, n_layers, heads, n_rot)?
     if arch == "deepseek41"
         model.ds41 = gload_ds41(d, g, arch, n_layers, hd, n_rot)?
     if arch == "graniteswitch"
         model.gsw = gload_gsw(d, g, arch, n_layers)?
     if arch == "qwen4exp"
         model.q4x = gload_q4x(d, g, arch, n_layers, dim, n_rot)?
+    if snloop
+        model.snl = gload_snloop(d, g, arch, n_layers, dim)?
+        model.cfg.arch = SNLOOP
+    if quokka
+        model.relay = gload_relay(d, g, arch, n_layers, dim)?
+        model.cfg.arch = QUOKKA
+    if mallard
+        model.mal = gload_mallard(d, model.bf, g, arch, n_layers, model.cfg)?
+        model.cfg.arch = MALLARD
     if arch == "muse-glimmer"
         model.glim = Glimmer(post_eps: 1e-8)
+    if arch == "k2-horizon" and k2h_file(g)
+        model.k2h = gload_k2h(d, g, model.layers)?
     if arch == "muse-spark"
         model.spark = gload_spark(d, g, n_layers)?
     if arch == "inkling2" or arch == "inkling2_loop"
         model.ink = gload_ink(d, g, arch, n_layers)?
     if arch == "kimi-k3" or arch == "kimi-k31"
         model.k3 = gload_k3(d, g, arch, n_layers)?
-    if ["glm5-next", "hy_v4", "hy_v4_flash", "xing4_0", "raon1"].contains(arch)
-        model.g5 = gload_g5(d, g, arch, n_layers)?
+    if ["glm5-next", "hy_v4", "hy_v4_flash", "xing4_0", "raon1", "raon1nano"].contains(arch)
+        model.g5 = gload_g5(d, g, arch, n_layers, dim)?
     # Hy4-Flash picks with its own indexer (hy4f.ail); attention reads the
     # pick through `dsa_att`.
     if g5 := model.g5
@@ -2103,10 +2793,13 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
         model.metis = gload_metis(d, g, n_phys, dim)?
     if arch == "zaya1"
         model.zaya = gload_zaya(d, g, n_layers, dim, hd, heads + n_kv)?
+    gload_folded(d, g, arch, mut model)?
     # The task shape of an MLX model (`shape_from_env`): one run of rows a
     # worker and the MLP as one region (`gmlp`) where the kernels are fused.
     # The same bits for every setting.
     shape_from_env(mut model)
+    fit_model(model) else err
+        return Fail(msg: "{path}: {err.msg}")
     model
 
 ## `widen_gguf` keeps the header, copies a tensor of another type as it is,
@@ -2147,6 +2840,99 @@ fn load_gguf_with(path str, d bytes, g0 Gguf, mapped bool, mode int) Model ! Fai
     assert_eq(tb.dtype, "Q8_0")
     assert_eq(tb.off, 64)
     assert(w[64..98] == bytes.from_list(q5_0_as_q8_0(d, ts["b"])))
+
+## A setting of one number, of GGUF type `ty`.
+fn test_val(ty int, i int, f float) GVal
+    GVal(ty: ty, i: i, f: f, s: "", ety: 0, n: 0, off: 0)
+
+@test fn a_saved_file_loses_the_settings_its_saver_left_unset() !
+    # Arrays of u32: two zeros at 0, a zero and a 3 at 8.
+    d := bytes.from_list([(if i == 12 then 3 else 0).to_u8() for i in 0..16])
+    mut meta := Map[str, GVal]()
+    meta["olmo.block_count"] = test_val(4, 2, 0.0)
+    meta["olmo.attention.group_norm_epsilon"] = test_val(6, 0, 0.0)
+    meta["olmo.attention.causal"] = test_val(7, 0, 0.0)
+    meta["olmo.kda.safe_gate"] = test_val(7, 0, 0.0)
+    meta["olmo.final_logit_softcapping"] = test_val(6, 0, 30.0)
+    meta["xielu.alpha_n"] = test_val(6, 0, 0.0)
+    meta["tokenizer.ggml.bos_token_id"] = test_val(4, 0, 0.0)
+    meta["olmo.none"] = GVal(ty: GGUF_ARR, i: 0, f: 0.0, s: "", ety: 4, n: 2, off: 0)
+    meta["olmo.some"] = GVal(ty: GGUF_ARR, i: 0, f: 0.0, s: "", ety: 4, n: 2, off: 8)
+    mut g := Gguf(version: 3, meta: meta, tensors: Map[str, TensorInfo](), names: [])
+    assert(not saver_file(g, "olmo"))
+    g.meta["olmo.swin_norm"] = test_val(7, 0, 0.0)
+    g.meta["olmo.time_mix_extra_dim"] = test_val(4, 0, 0.0)
+    assert(saver_file(g, "olmo"))
+    kept := drop_unset(d, g, "olmo")?.meta
+    assert_eq(kept.len(), 5)
+    assert(kept.contains("olmo.block_count") and kept.contains("olmo.attention.causal"))
+    assert(kept.contains("tokenizer.ggml.bos_token_id") and kept.contains("olmo.some"))
+
+@test fn falcon_40b_names_its_two_norms_the_other_way_round()
+    mut ts := Map[str, TensorInfo]()
+    ts["blk.0.attn_norm_2.weight"] = TensorInfo(dtype: "F32", shape: [4], off: 0, nbytes: 16)
+    g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["blk.0.attn_norm_2.weight"])
+    assert(norms_swapped(g, "falcon", "blk.0"))
+    assert(not norms_swapped(g, "falcon", "blk.1"))
+    assert(not norms_swapped(g, "gptneox", "blk.0"))
+
+@test fn a_widened_file_needs_room_on_its_disk()
+    assert(disk_has(fs.temp_dir(), 0))
+    assert(not disk_has(fs.temp_dir(), 1 << 60))
+    assert(disk_has("{fs.temp_dir()}/ail-llm-no-such-directory", 1 << 60))
+
+@needs(fs)
+@test fn widened_tensors_lie_behind_the_file() !
+    # A file of an F32 vector and a Q2_0 matrix: the vector stays in it, the matrix comes after it as Q4_0.
+    dir := "{fs.temp_dir()}/ail-llm-beside-test"
+    if not fs.exists(dir)
+        fs.make_dir(dir)?
+    path := "{dir}/m.gguf"
+    mut raw := [(i * 7 % 251).to_u8() for i in 0..64]
+    for i in 0..4 * 18
+        raw.push((if i % 18 == 1 then 0x38 else i * 37 % 256).to_u8())
+    raw.push(9.to_u8())
+    fs.write_bytes(path, bytes.from_list(raw))?
+    d := fs.map(path)?
+    mut ts := Map[str, TensorInfo]()
+    ts["v"] = TensorInfo(dtype: "F32", shape: [8], off: 32, nbytes: 32)
+    ts["w"] = TensorInfo(dtype: "Q2_0", shape: [2, 128], off: 64, nbytes: 72)
+    g := Gguf(version: 3, meta: Map[str, GVal](), tensors: ts, names: ["v", "w"])
+    want, wg := widen_some(d, g, {"w"})
+    b := widen_onto("", path, d, g, {"w"}) else unreachable("no room for the test's file")
+    fs.remove(path)?
+    fs.remove(dir)?
+    v := b.g.tensors["v"]
+    w := b.g.tensors["w"]
+    assert_eq((v.off, w.off, w.dtype, w.nbytes), (32, 65536, "Q4_0", 144))
+    assert_eq(b.d[32..64], d[32..64])
+    assert_eq(b.d[w.off..w.off + w.nbytes], want[wg.tensors["w"].off..wg.tensors["w"].off + 144])
+
+@test fn widening_in_parts_is_widening_whole()
+    # 70,000 blocks of each: more than one part. The values against the plain reading of a block.
+    mut raw := List[u8]()
+    mut x := 99
+    for _ in 0..70000 * 40
+        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        raw.push(((x >> 16) & 255).to_u8())
+    d := bytes.from_list(raw)
+    q5 := TensorInfo(dtype: "Q5_0", shape: [70000, 32], off: 0, nbytes: 70000 * 22)
+    nl := TensorInfo(dtype: "IQ4_NL", shape: [70000, 32], off: 70000 * 22, nbytes: 70000 * 18)
+    g := Gguf(version: 3, meta: Map[str, GVal](), tensors: {"a": q5, "b": nl}, names: ["a", "b"])
+    jk, parts := widen_parts(d, g, {"a", "b"}, ["a", "b"])
+    assert(jk.len() > 2)
+    mut got := List[u8]()
+    for p in parts
+        got.push_bytes(p)
+    for b in 0..70000
+        for j in 0..32
+            nib := (d.u8(b * 22 + 6 + j % 16) >> (4 * (j / 16))) & 15
+            v := nib + 16 * ((d.u32_le(b * 22 + 2) >> j) & 1) - 16
+            assert(got.i8(b * 34 + 2 + j) == v)
+            n4 := (d.u8(nl.off + b * 18 + 2 + j % 16) >> (4 * (j / 16))) & 15
+            assert(got.i8((70000 + b) * 34 + 2 + j) == IQ4_NL_VALUES[n4])
+        assert(got.u16_le(b * 34) == d.u16_le(b * 22))
+        assert(got.u16_le((70000 + b) * 34) == d.u16_le(nl.off + b * 18))
 
 @test fn q5_0_loads_as_q8_0_value_for_value()
     # d = 1.0 (0x3c00), qh with bits 0 and 17 set, nibbles 0..15 low and

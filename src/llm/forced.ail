@@ -1,0 +1,306 @@
+# Grammars of a whole chat answer (grammar.ail): one that must call a tool
+# (`tool_choice`), and one whose content must be JSON (`response_format`).
+#
+# Both are written from the form the model's template gives its answers
+# (calls.ail), so that a forced call has the markers the model learned and
+# `read_answer` reads it, and no model needs rules of its own. A model that
+# thinks first thinks freely: the grammar binds what comes after the thought.
+
+## The white space a model may put between an answer's parts.
+WS := "[ \\t\\r\\n]\{0,4}"
+## What a gap in a marker may hold: an id, or the tool's name again.
+HELD := "[^\\x00-\\x20\"<>|\\[\\]\{}()=]\{1,64}"
+
+## The rule of any text up to `mark` and `mark` itself: a rule for each length
+## of `mark` that the text so far ends with.
+fn Rules.until(mut self, mark str) str
+    cs := mark.chars()
+    base := "u{self.lines.len()}"
+    mut seen := List[char]()
+    for c in cs
+        if not seen.contains(c)
+            seen.push(c)
+    for i in 0..cs.len()
+        mut alts := List[str]()
+        mut lost := List[char]()
+        for c in seen
+            tail := cs[..i].concat([c])
+            mut k := (i + 1).min(cs.len())
+            while k > 0 and tail[tail.len() - k..] != cs[..k]
+                k -= 1
+            if k == 0
+                lost.push(c)
+            elif k == cs.len()
+                alts.push(literal("{c}"))
+            else
+                alts.push("{literal("{c}")} {base}-{k}")
+        held := [(c.code(), c.code()) for c in seen if not lost.contains(c)]
+        alts.push("{class_text(outside(held))} {base}-0")
+        self.lines.push("{base}-{i} ::= {alts.join(" | ")}")
+    "{base}-0"
+
+## An answer to `prompt`: a thought, when the prompt opens one or the model
+## may, and then `after`, or `alone` where there is no thought.
+fn Rules.thinks(mut self, f AnswerForm, prompt str, after str, alone str) str
+    if f.kind == CallKind.Channels
+        rest := self.until("<|end|>")
+        return "(\"<|channel|>analysis<|message|>\" {rest} \"<|start|>assistant\")* {alone}"
+    ws := self.add(WS)
+    close := f.think_close.trim()
+    open := f.think_open.trim()
+    added := f.added(prompt)
+    if close == ""
+        return "{ws} {alone}"
+    if added.contains(close)
+        return "{ws} {after}"
+    if not blank(added) and (open == "" or added.contains(open))
+        return "{self.until(close)} {ws} {after}"
+    if open == ""
+        return "{ws} {alone}"
+    "{ws} ({literal(open)} {self.until(close)} {ws} {after} | ({literal(close)} {ws})? {alone})"
+
+## The grammar of an answer whose content is JSON text that follows `schema`.
+pub fn json_answer(f AnswerForm, prompt str, schema Json) str ! Fail
+    mut r := new_rules(schema)
+    body := r.of_schema(schema)?
+    if f.kind == CallKind.Channels
+        text := "\"<|channel|>final\" (\" <|constrain|>json\")? \"<|message|>\" {body}"
+        return r.text(r.thinks(f, prompt, text, text))
+    # Some templates put a marker before every content.
+    ws := r.add(WS)
+    at := |open str| if blank(open) then body else "{literal(open.trim())} {ws} {body}"
+    r.text(r.thinks(f, prompt, at(f.body_open), at(f.body_alone)))
+
+## The marker `m` without what `text` already ends with of it, or when `text`
+## is a `prompt` of what follows its first tag (the end of the turn before).
+fn left_of_mark(m List[str], text str, prompt bool) List[str]
+    if no_mark(m)
+        return m
+    mut out := m
+    whole := m[0].trim_start()
+    for b in (if prompt then [whole, whole.slice(first_tag(whole).len())] else [whole])
+        cs := b.chars()
+        for k in 0..cs.len()
+            n := cs.len() - k
+            if (n > 1 or b.len() == 1) and text.ends_with(cs[..n].join(""))
+                out[0] = cs[n..].join("")
+                return out
+    out[0] = whole
+    out
+
+## The grammar of an answer to `prompt` that calls one of `tools`, only those
+## named in `only` unless that is empty, or several when `many`. `ends`: the
+## texts of the tokens that end an answer. An error when the model's template
+## shows no calls.
+pub fn call_answer(
+    f AnswerForm,
+    prompt str,
+    tools List[JV],
+    only List[str],
+    many bool,
+    ends List[str],
+) str ! Fail
+    mut r := new_rules(Json.Null)
+    mut calls := List[str]()
+    for t in tools
+        fun := jv_get(t, "function") else continue
+        name := jv_text(fun, "name")
+        if not only.is_empty() and not only.contains(name)
+            continue
+        given := jv_get(fun, "parameters") else JV.Nil
+        params := if jn_kind(given) == "dict"
+            parse_json(jn_json(given, -1, 0)) else Json.Bool(true)
+        else
+            Json.Obj([JsonMember(key: "type", value: Json.Str("object"))])
+        # References are to the tool's own schema.
+        r.doc = params
+        r.refs = Map[str, str]()
+        calls.push(r.call_of(f, name, params, given)?)
+    if calls.is_empty()
+        return Fail(msg: "tool_choice: {if only.is_empty() then "there are no tools" else "no tool is named {only.join(" or ")}"}")
+    one := r.add(calls.join(" | "))
+    if f.kind == CallKind.Channels
+        return r.text(r.thinks(f, prompt, one, one))
+    ws := r.add(WS)
+    before := r.mark(f.before)
+    # The first marker, where a thought or the prompt has said some of it.
+    in_section := not no_mark(f.section)
+    opens := if in_section then f.section else f.before
+    opened := r.mark(left_of_mark(opens, f.think_close.trim(), false))
+    alone := r.mark(left_of_mark(opens, prompt.trim_end(), true))
+    first := if in_section then before else ""
+    after := if f.after.is_empty() then "" else r.mark(f.after[..f.after.len() - 1].concat([
+        before_end(f.after[f.after.len() - 1], ends),
+    ]))
+    mut body := ""
+    if f.kind == CallKind.Whole and f.in_list()
+        _ := r.use("space")
+        more := if many then "(\",\" space {one})*" else ""
+        body = "{first} \"[\" space {one} {more} space \"]\" {after}"
+    else
+        body = "{first} {one} {after}"
+        # A template that shows one call a message has no place for a second.
+        if many and not (no_mark(f.before) and no_mark(f.after))
+            body = "{body} ({ws} [,;]? {ws} {before} {one} {after})*"
+    finish := before_end(f.finish, ends)
+    last := if blank(finish) then "" else "({ws} {literal(finish.trim())})?"
+    rest := r.add("{body} {last}")
+    r.text(r.thinks(f, prompt, "{opened} {rest}", "{alone} {rest}"))
+
+## Whether all calls are in one JSON list.
+fn AnswerForm.in_list(self) bool
+    self.shape.len() > 0 and jn_kind(self.shape[0]) == "list"
+
+fn Rules.mark(mut self, m List[str]) str
+    if no_mark(m)
+        return if m.all(|p| p == "") then "" else self.add(WS)
+    m.map(|p| if p == "" then "" else literal(p)).join(" {self.add(HELD)} ")
+
+## The marker `s` up to the first of the texts `ends`, which end an answer,
+## and without the white space before it.
+fn before_end(s str, ends List[str]) str
+    mut out := s
+    for e in ends
+        if e != ""
+            out = out.slice(0, out.find(e) else out.len())
+    out.trim_end()
+
+## One call of the tool `name`, without the markers before and after a call.
+fn Rules.call_of(mut self, f AnswerForm, name str, params Json, given JV) str ! Fail
+    match f.kind
+        NoCalls => return Fail(msg: "tool_choice: the model's chat template shows no tool calls")
+        Whole =>
+            args := self.of_schema(params)?
+            shape := f.shape[0]
+            one := match shape
+                Arr(xs) => xs[0]
+                _ => shape
+            return self.add(self.whole_call(one, name, args))
+        Args =>
+            args := self.of_schema(params)?
+            own := if f.by_id then "\"functions.\"? {literal("{name}:")} [0-9]\{1,3}" else literal(name)
+            return self.add("{own} {self.mark(f.named)} {args}")
+        Channels =>
+            args := self.of_schema(params)?
+            to := literal(" to=functions.{name}")
+            how := "\" \"? (\"<|constrain|>\"? \" \"? \"json\")?"
+            return self.add("({to} \"<|channel|>commentary\" | \"<|channel|>commentary\" {to}) {how} \"<|message|>\" {args}")
+        Tagged =>
+            args := self.tagged(f, params, given)?
+            return self.add("{literal(name)} {self.mark(f.named)} {args} {self.add(WS)}")
+
+## The probe's call `v` as JSON text, with `name` and the rule `args` where
+## the probe's own were.
+fn Rules.whole_call(mut self, v JV, name str, args str) str
+    match v
+        Dict(keys, vals) =>
+            sp := self.use("space")
+            mut parts := List[str]()
+            for i, key in keys.enumerate()
+                if key == P_FN1
+                    parts.push("{literal(Json.Str(name).to_text())} {sp} \":\" {sp} {args}")
+                    continue
+                parts.push("{literal(Json.Str(key).to_text())} {sp} \":\" {sp} {self.whole_part(vals[i], name, args)}")
+            "\"\{\" {sp} {parts.join(" {sp} \",\" {sp} ")} {sp} \"}\""
+        _ => literal(jn_json(v, -1, 0))
+
+fn Rules.whole_part(mut self, v JV, name str, args str) str
+    match v
+        Str(s) =>
+            if s == P_FN1
+                return literal(Json.Str(name).to_text())
+            if s == P_ID1
+                return "\"\\\"\" {self.add(HELD)} \"\\\"\""
+            if s.to_int() != none
+                # Calls numbered in turn.
+                return "\"\\\"\" [0-9]\{1,3} \"\\\"\""
+            # Arguments as a string of JSON.
+            if s.contains(P_KEY1)
+                return self.use("string")
+        Dict(keys, _) =>
+            if keys.contains(P_KEY1)
+                return args
+            return self.whole_call(v, name, args)
+        _ => _ := 0
+    literal(jn_json(v, -1, 0))
+
+## A tool's arguments, each between its markers: those the schema needs in
+## its order, then any of the others.
+fn Rules.tagged(mut self, f AnswerForm, params Json, given JV) str ! Fail
+    # The first argument's marker may differ from the others'.
+    mut first := List[str]()
+    mut later := List[str]()
+    mut needed := 0
+    mut ps := List[Prop]()
+    for p in props_of(params)?
+        if p.needed
+            ps.push(p)
+            needed += 1
+    for p in props_of(params)?
+        if not p.needed
+            ps.push(p)
+    for p in ps
+        of := jv_get(jv_get(given, "properties") else JV.Nil, p.name) else JV.Nil
+        rest := self.tagged_value(f, p, of)?
+        first.push(self.add("{literal("{f.first}{p.name}")} {rest}"))
+        later.push(self.add("{literal("{f.next}{p.name}")} {rest}"))
+    if ps.is_empty()
+        return ""
+    # What may follow each optional argument, from the last back.
+    mut tails := ["" for _ in 0..ps.len() + 1]
+    for k in 0..ps.len() - needed
+        i := ps.len() - 1 - k
+        tails[i] = self.add("{later[i]}? {tails[i + 1]}")
+    if needed > 0
+        return "{first[0]} {later[1..needed].join(" ")} {tails[needed]}"
+    alts := ["{first[i]} {tails[i + 1]}" for i in 0..ps.len()]
+    "({alts.join(" | ")})?"
+
+## What follows an argument's name: its value and the marker after it.
+fn Rules.tagged_value(mut self, f AnswerForm, p Prop, of JV) str ! Fail
+    close := f.close.replace(KEY, p.name)
+    bare := if f.quote != "" and close.trim_start().starts_with(f.quote)
+        close.trim_start().slice(f.quote.len())
+    else
+        close
+    end := if bare == "" then "" else literal(bare)
+    if not schema_text(of)
+        if f.is_text == f.is_other and jn_kind(jv_get(of, "type") else JV.Nil) == "undefined"
+            # Nothing says what it is: any text.
+            return "{literal(f.is_text)} {self.until(close)}"
+        mut v := self.of_schema(p.schema)?
+        if v == "boolean"
+            # Some templates write Python's.
+            v = "(boolean | \"True\" | \"False\")"
+        # Some templates name the type before the value.
+        plain := lit_or_none(f.is_other)
+        typed := lit_or_none(f.other_open(p.schema.str("type") else ""))
+        return "{if typed == plain then plain else "({plain} | {typed})"} {v} {end}"
+    mut texts := List[str]()
+    if xs := p.schema.arr("enum")
+        texts = [x.as_str() else x.to_text() for x in xs]
+    elif c := p.schema.str("const")
+        texts = [c]
+    open := lit_or_none(f.is_text)
+    if f.quote.len() == 1
+        q := f.quote
+        c := (q.char_at(0) else '"').code()
+        plain := class_text(outside([(92, 92), (c, c)]))
+        return "{open} ({plain} | \"\\\\\" [^\\n])* {literal(q)} {end}"
+    if not texts.is_empty()
+        alts := [literal(t) for t in texts].join(" | ")
+        return "{open} ({alts}) {literal(close)}"
+    if f.quote != ""
+        return "{open} {self.until(f.quote)} {end}"
+    "{open} {self.until(close)}"
+
+## What stands between a key and a value of the type `kind`.
+fn AnswerForm.other_open(self, kind str) str
+    lo := text_prefix(self.is_text, self.is_other)
+    hi := text_suffix(self.is_text.slice(lo.len()), self.is_other.slice(lo.len()))
+    said := self.is_other.slice(lo.len(), self.is_other.len() - hi.len())
+    # The probe's number was an integer.
+    if kind != "" and ["integer", "number"].contains(said) then "{lo}{kind}{hi}" else self.is_other
+
+fn lit_or_none(s str) str
+    if s == "" then "" else literal(s)

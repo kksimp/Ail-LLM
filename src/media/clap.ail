@@ -1,6 +1,7 @@
 use std.fs
 use std.env
 use std.time
+use std.io
 use llm
 
 # The music engine's sound tagger: a contrastive audio-text model (a Swin
@@ -155,7 +156,7 @@ fn Clap.project(self, x List[float], name str) List[float]
 ## `</s>`), all their tokens in one batch through the products: positions from
 ## 2, twelve post-norm layers, attention within each description, the first
 ## token's pooler, the projection. One row of 512 a description.
-fn Clap.texts(self, idss List[List[int]]) List[List[float]]
+fn Clap.texts(self, idss List[List[int]], gp List[ClGpu]) List[List[float]] ! Fail
     dim := 768
     mut starts := List[int]()
     mut N := 0
@@ -176,6 +177,24 @@ fn Clap.texts(self, idss List[List[int]]) List[List[float]]
                 h.push(w[i].to_float() + tt[i] + q[i].to_float())
     h = self.norm(h, dim, "text_model.embeddings.LayerNorm", 1e-12)
     prof := env.get("AIL_CLAP_PROF") != none
+    if not gp.is_empty()
+        h = gp[0].texts(self, h, starts)?
+    else
+        h = self.text_layers(h, starts, prof)
+    mut firsts := List[float]()
+    for i in 0..idss.len()
+        firsts.extend(h[starts[i] * dim..starts[i] * dim + dim])
+    mut pooled := self.lin(firsts, idss.len(), "text_model.pooler.dense", true)
+    act_tanh_in(mut pooled, 0, pooled.len())
+    e := self.project(pooled, "text_projection")
+    [e[i * 512..i * 512 + 512] for i in 0..idss.len()]
+
+## The twelve post-norm layers on the CPU over the embeddings `h`, attention within each description.
+fn Clap.text_layers(self, emb List[float], starts List[int], prof bool) List[float]
+    dim := 768
+    N := starts[starts.len() - 1]
+    nd := starts.len() - 1
+    mut h := emb
     for li in 0..12
         pre := "text_model.encoder.layer.{li}"
         mut t0 := time.mono_ns()
@@ -183,7 +202,7 @@ fn Clap.texts(self, idss List[List[int]]) List[List[float]]
         k := self.lin(h, N, "{pre}.attention.self.key", true)
         v := self.lin(h, N, "{pre}.attention.self.value", true)
         t0 = dr_lap(prof and li == 0, "  qkv", t0)
-        parts := [cl_text_attn(q[starts[i] * dim..starts[i + 1] * dim], k[starts[i] * dim..starts[i + 1] * dim], v[starts[i] * dim..starts[i + 1] * dim], 0, starts[i + 1] - starts[i]) par for i in 0..idss.len()]
+        parts := [cl_text_attn(q[starts[i] * dim..starts[i + 1] * dim], k[starts[i] * dim..starts[i + 1] * dim], v[starts[i] * dim..starts[i + 1] * dim], 0, starts[i + 1] - starts[i]) par for i in 0..nd]
         t0 = dr_lap(prof and li == 0, "  attn", t0)
         mut ctx := List[float]()
         ctx.reserve(N * dim)
@@ -199,13 +218,7 @@ fn Clap.texts(self, idss List[List[int]]) List[List[float]]
         t0 = dr_lap(prof and li == 0, "  ff2", t0)
         h = self.norm(f2, dim, "{pre}.output.LayerNorm", 1e-12)
         t0 = dr_lap(prof and li == 0, "  norm2", t0)
-    mut firsts := List[float]()
-    for i in 0..idss.len()
-        firsts.extend(h[starts[i] * dim..starts[i] * dim + dim])
-    mut pooled := self.lin(firsts, idss.len(), "text_model.pooler.dense", true)
-    act_tanh_in(mut pooled, 0, pooled.len())
-    e := self.project(pooled, "text_projection")
-    [e[i * 512..i * 512 + 512] for i in 0..idss.len()]
+    h
 
 ## Twelve heads of 64 over tokens `a..b`, every token seeing every token of
 ## its description: the context rows of those tokens.
@@ -436,7 +449,7 @@ fn Clap.merge(self, x List[float], nb int, hw int, dim int, pre str) List[float]
     self.lin(y, nb * h2 * h2, "{pre}.downsample.reduction", false)
 
 ## The embeddings of clips' features, the clips in one batch.
-fn Clap.audios(self, fs List[List[float]]) List[List[float]]
+fn Clap.audios(self, fs List[List[float]], gp List[ClGpu]) List[List[float]] ! Fail
     nb := fs.len()
     prof := env.get("AIL_CLAP_PROF") != none
     mut tp := time.mono_ns()
@@ -455,6 +468,22 @@ fn Clap.audios(self, fs List[List[float]]) List[List[float]]
                 for i in 0..4
                     for j in 0..4
                         pat.push(imgs[g][(4 * r + i) * 256 + 4 * c + j])
+    x := if gp.is_empty() then self.stages(pat, nb, prof) else gp[0].audios(self, pat, nb)?
+    hw := 8
+    dim := 1024
+    mut pooled := [0.0 for _ in 0..nb * dim]
+    for g in 0..nb
+        for t in 0..hw * hw
+            for e in 0..dim
+                pooled[g * dim + e] = pooled[g * dim + e] + x[(g * hw * hw + t) * dim + e]
+    e := self.project([v / (hw * hw).to_float() for v in pooled], "audio_projection")
+    [e[g * 512..g * 512 + 512] for g in 0..nb]
+
+## The audio model on the CPU over `nb` clips' patches: the normed tokens of the last stage.
+fn Clap.stages(self, pat List[float], nb int, prof bool) List[float]
+    pre := "audio_model.audio_encoder"
+    dd := env.get("AIL_CLAP_DUMP") else ""
+    mut tp := time.mono_ns()
     mut x := self.lin(pat, nb * 4096, "{pre}.patch_embed.proj", true)
     x = self.norm(x, 128, "{pre}.patch_embed.norm", 0.00001)
     tp = dr_lap(prof, "  patches", tp)
@@ -490,13 +519,7 @@ fn Clap.audios(self, fs List[List[float]]) List[List[float]]
             hw = hw / 2
             dim = dim * 2
     x = self.norm(x, dim, "{pre}.norm", 0.00001)
-    mut pooled := [0.0 for _ in 0..nb * dim]
-    for g in 0..nb
-        for t in 0..hw * hw
-            for e in 0..dim
-                pooled[g * dim + e] = pooled[g * dim + e] + x[(g * hw * hw + t) * dim + e]
-    e := self.project([v / (hw * hw).to_float() for v in pooled], "audio_projection")
-    [e[g * 512..g * 512 + 512] for g in 0..nb]
+    x
 
 fn cl_unit(x List[float]) List[float]
     mut s := 0.0
@@ -548,21 +571,25 @@ fn cl_prompt_pairs(ej Json, path str) List[(str, str)] ! Fail
         _ => return fx
     fx
 
-## `ail-llm clap MODEL_DIR AUDIO.wav [--prompts FILE]`: the engine's tags,
+## `ail-llm clap MODEL_DIR AUDIO.wav [--prompts FILE] [--gpu]`: the engine's tags,
 ## effects and top twenty scores as one line of JSON; timings on standard
 ## error. `--prompts` takes the descriptions from the caller (`cl_prompts`);
 ## the built-in lists (the engine's at the time of the port) are the default.
 pub fn clap_run(args List[str]) (str, str) ! Fail
     if args.len() < 3
-        return Fail(msg: "clap takes MODEL_DIR AUDIO.wav [--prompts FILE]")
+        return Fail(msg: "clap takes MODEL_DIR AUDIO.wav [--prompts FILE] [--gpu]")
     mut pr := ClPrompts(tags: [x for x in CL_TAGS], effects: [e for e in CL_EFFECTS])
     mut ai := 3
+    mut on_gpu := false
     while ai < args.len()
-        if args[ai] == "--prompts" and ai + 1 < args.len()
+        if args[ai] == "--gpu"
+            on_gpu = true
+            ai += 1
+        elif args[ai] == "--prompts" and ai + 1 < args.len()
             pr = cl_prompts(args[ai + 1])?
             ai += 2
         else
-            return Fail(msg: "clap: unknown option {args[ai]} (takes --prompts FILE)")
+            return Fail(msg: "clap: unknown option {args[ai]} (takes --prompts FILE, --gpu)")
     t0 := time.mono_ns()
     path := "{args[1]}/model.safetensors"
     d := fs.map(path) else return Fail(msg: "{path}: cannot map (make it with tools/pt_to_safetensors.py)")
@@ -582,11 +609,18 @@ pub fn clap_run(args List[str]) (str, str) ! Fail
             s += au.chans[c][i]
         mono.push((s / nc.to_float()).to_f32().to_float())
     t1 := time.mono_ns()
+    # the device, or none: without one, or when it fails, the CPU path runs
+    mut gp := if on_gpu then cl_try_gpu() else List[ClGpu]()
     # the descriptions
     mut names := [x for x in pr.tags]
     for e in pr.effects
         names.push(e.0)
-    tes := [cl_unit(e) for e in m.texts([cl_ids(tok, "a song with {x}") for x in names])]
+    idss := [cl_ids(tok, "a song with {x}") for x in names]
+    tv := m.texts(idss, gp) else e
+        io.eprint("{e.msg}; on the CPU")
+        gp.clear()
+        m.texts(idss, gp)?
+    tes := [cl_unit(e) for e in tv]
     t2 := time.mono_ns()
     # the clips: three 10 s clips at 20, 45 and 70 % of a song over 30 s, else the start
     win := 10 * CL_RATE
@@ -603,7 +637,13 @@ pub fn clap_run(args List[str]) (str, str) ! Fail
         if dump := env.get("AIL_CLAP_DUMP")
             cl_dump("{dump}/feat{feats.len()}.f64", f)
         feats.push(f)
-    aes := [cl_unit(a) for a in m.audios(feats)]
+    if feats.len() == 0
+        return Fail(msg: "{args[2]}: the tagger needs more than a second of audio")
+    av := m.audios(feats, gp) else e
+        io.eprint("{e.msg}; on the CPU")
+        gp.clear()
+        m.audios(feats, gp)?
+    aes := [cl_unit(a) for a in av]
     t3 := time.mono_ns()
     nn := names.len()
     sc := [cl_mean_cos(aes, tes[i]) for i in 0..nn]
@@ -648,6 +688,13 @@ pub fn clap_run(args List[str]) (str, str) ! Fail
             aa.extend(a)
         cl_dump("{dump}/ae.f64", aa)
     (js, "load {dr_ms(t0, t1)} ms, text {dr_ms(t1, t2)} ms, audio {dr_ms(t2, t3)} ms ({aes.len()} clips)")
+
+## The device with the tagger's kernels, or none (a line on standard error): the CPU path runs then.
+fn cl_try_gpu() List[ClGpu]
+    g := clg_open() else e
+        io.eprint("{e.msg}; on the CPU")
+        return List[ClGpu]()
+    [g]
 
 ## RoBERTa's ids of a text: `<s>`, the byte-level pieces, `</s>`.
 fn cl_ids(tok llm.Tokenizer, s str) List[int]

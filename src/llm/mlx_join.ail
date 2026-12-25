@@ -1,0 +1,142 @@
+use std.file
+use std.fs
+use std.proc
+
+# An MLX model whose weights are split over files
+# (`model-00001-of-00004.safetensors`, with `model.safetensors.index.json`)
+# made one `model.safetensors`: a model is read through one map of one file
+# (`Model.d`), so the parts are joined once, on disk, as gguf_join.ail joins
+# a GGUF model's.
+
+## The names of the parts of the MLX directory `dir`, in order: those its index
+## names, else (Flint's own files) every `model-*.safetensors`.
+fn mlx_parts(dir str) List[str]
+    text := fs.read_text("{dir}/model.safetensors.index.json") else return parts_unnamed(fs.list_dir(dir) else [])
+    c := parse_json(text) else return []
+    m := c.get("weight_map") else return []
+    mut out := List[str]()
+    for kv in m.as_obj() else []
+        name := kv.value.as_str() else continue
+        if not out.contains(name)
+            out.push(name)
+    out.sort()
+    out
+
+## The parts among a directory's `files` that has no index.
+fn parts_unnamed(files List[str]) List[str]
+    mut out := [f for f in files if f.starts_with("model-") and f.ends_with(".safetensors")]
+    out.sort()
+    out
+
+@test fn parts_without_an_index()
+    assert_eq(
+        parts_unnamed(["model-00001.safetensors", "a.json", "model-00000.safetensors", "model.safetensors"]),
+        ["model-00000.safetensors", "model-00001.safetensors"],
+    )
+
+## Why `model.safetensors` of `dir` can't be mapped.
+fn mlx_unmapped(dir str) str
+    n := mlx_parts(dir).len()
+    if n > 1 and not fs.exists("{dir}/model.safetensors")
+        return "{dir}: the weights are in {n} files; make them one first: `ail-llm join {dir}`"
+    "cannot map {dir}/model.safetensors"
+
+## A part's tensors (name, type, shape as JSON, and place in the file).
+struct MlxPart
+    names List[str]
+    infos List[TensorInfo]
+
+fn mlx_part(d bytes) MlxPart ! Fail
+    h := read_header(d)?
+    mut names := List[str]()
+    for k in h.keys()
+        names.push(k)
+    # In file order, so that the data is copied front to back.
+    names.sort(by: |k| h[k].off)
+    MlxPart(names: names, infos: [h[k] for k in names])
+
+## The header of the joined file (its length first), the tensors' data one
+## after the other in the order of `parts`. The data starts at a multiple of
+## 64 bytes.
+fn mlx_join_head(parts List[MlxPart]) bytes ! Fail
+    mut seen := Map[str, bool]()
+    mut ts := List[str]()
+    mut at := 0
+    for p in parts
+        for i in 0..p.names.len()
+            k := p.names[i]
+            t := p.infos[i]
+            if seen.contains(k)
+                return Fail(msg: "{k} is in two of the files")
+            seen[k] = true
+            ts.push("{Json.Str(k).to_text()}:\{\"dtype\":\"{t.dtype}\",\"shape\":[{t.shape.join(",")}],\"data_offsets\":[{at},{at + t.nbytes}]}")
+            at += t.nbytes
+    mut text := "\{\"__metadata__\":\{\"format\":\"mlx\"},{ts.join(",")}}"
+    pad := (64 - (8 + text.len()) % 64) % 64
+    text = "{text}{" ".repeat(pad)}"
+    mut h := List[u8]()
+    h.push_i64_le(text.len())
+    h.push_bytes(text.to_bytes())
+    bytes.from_list(h)
+
+## Joins the parts of the MLX directory `dir` into its `model.safetensors`;
+## returns what it wrote, for a person. The parts are left as they are.
+pub fn mlx_join(dir str) str ! Fail
+    names := mlx_parts(dir)
+    if names.len() < 2
+        return Fail(msg: "{dir}: no model.safetensors.index.json that names several files, and no model-*.safetensors")
+    out := "{dir}/model.safetensors"
+    if fs.exists(out)
+        return Fail(msg: "{out} exists already")
+    mut ds := List[bytes]()
+    mut parts := List[MlxPart]()
+    mut nt := 0
+    for n in names
+        d := fs.map("{dir}/{n}") else return Fail(msg: "cannot read {dir}/{n}")
+        p := mlx_part(d)?
+        nt += p.names.len()
+        parts.push(p)
+        ds.push(d)
+    head := mlx_join_head(parts)?
+    tmp := "{out}.{proc.pid()}.tmp"
+    mlx_join_write(tmp, head, ds, parts) else err
+        fs.remove(tmp) else return Fail(msg: "cannot write {tmp}: {err}")
+        return Fail(msg: "cannot write {tmp}: {err}")
+    fs.rename(tmp, out) else err
+        return Fail(msg: "cannot write {out}: {err}")
+    "{out}: {names.len()} files, {nt} tensors"
+
+fn mlx_join_write(tmp str, head bytes, ds List[bytes], parts List[MlxPart]) ! fs.IoError
+    mut w := file.create(tmp)?
+    w.write_bytes(head)?
+    for i in 0..ds.len()
+        for t in parts[i].infos
+            mut at := t.off
+            while at < t.off + t.nbytes
+                to := (at + JOIN_STEP).min(t.off + t.nbytes)
+                w.write_bytes(ds[i][at..to])?
+                at = to
+    w.close()?
+
+## The joined header reads back: every tensor's type, shape and bytes.
+@test fn mlx_join_head_reads_back() !
+    a := MlxPart(names: ["x.weight", "a\"b"], infos: [
+        TensorInfo(dtype: "U32", shape: [2, 3], off: 100, nbytes: 24),
+        TensorInfo(dtype: "F16", shape: [5], off: 124, nbytes: 10),
+    ])
+    b := MlxPart(names: ["y"], infos: [TensorInfo(dtype: "BF16", shape: [1], off: 90, nbytes: 2)])
+    d := mlx_join_head([a, b])?
+    assert_eq(d.len() % 64, 0)
+    mut all := List[u8]()
+    all.push_bytes(d)
+    for _i in 0..36
+        all.push(0)
+    h := read_header(bytes.from_list(all))?
+    assert_eq(h.len(), 3)
+    assert_eq(h["x.weight"].off, d.len())
+    assert_eq(h["x.weight"].shape, [2, 3])
+    assert_eq(h["a\"b"].off, d.len() + 24)
+    assert_eq(h["y"].off, d.len() + 34)
+    assert_eq(h["y"].dtype, "BF16")
+    twice := if _t := mlx_join_head([b, b]) then true else false
+    assert(not twice)

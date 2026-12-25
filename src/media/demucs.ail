@@ -829,7 +829,9 @@ fn dm_dump(name str, xs List[float])
 ## attention projections joined into `in_proj`, `attn` as `self_attn`) and layouts (convolutions
 ## `(out, k.., in)` back to `(out, in, k..)`, transposed ones to `(in, out, k..)`).
 pub fn dm_from_mlx(d bytes, h Map[str, DmTensor])(bytes, Map[str, DmTensor]) ! Fail
-    mut o := List[u8]()
+    # The file's tensors in the order of the new file, each a part of its own, so they are turned in parallel.
+    mut parts := List[(DmTensor, bool)]()
+    mut size := 0
     mut out := Map[str, DmTensor]()
     for k, t in h
         if t.dtype != "F32"
@@ -850,9 +852,10 @@ pub fn dm_from_mlx(d bytes, h Map[str, DmTensor])(bytes, Map[str, DmTensor]) ! F
             base := name.slice(0, name.len() - 10)
             name = "{base}.bias"
         name = name.replace(".attn.out_proj.", ".self_attn.out_proj.")
-        off := o.len()
-        shape := dm_mlx_put(mut o, d, t, name.contains("conv_tr"))
-        out[name] = DmTensor(dtype: "F16", shape: shape, off: off, nbytes: o.len() - off)
+        tr := name.contains("conv_tr")
+        out[name] = DmTensor(dtype: "F16", shape: dm_mlx_shape(t.shape, tr), off: size, nbytes: t.nbytes / 2)
+        parts.push((t, tr))
+        size += t.nbytes / 2
     # in_proj: the query, key and value projections one after the other.
     for k in h.keys()
         if not k.contains("attn.query_proj.")
@@ -863,48 +866,58 @@ pub fn dm_from_mlx(d bytes, h Map[str, DmTensor])(bytes, Map[str, DmTensor]) ! F
         cross := k.contains(".cross_attn.")
         pre := base.split(if cross then ".cross_attn." else ".attn.")[0]
         att := if cross then "cross_attn" else "self_attn"
-        off := o.len()
+        off := size
         mut rows := 0
         for part in ["query", "key", "value"]
             t := h.get(k.replace("query", part)) else return Fail(msg: "{k}: no {part} projection")
             rows += t.shape[0]
-            for i in 0..t.nbytes / 4
-                o.push_f16_le(d.f32_le(t.off + 4 * i))
+            parts.push((t, false))
+            size += t.nbytes / 2
         t0 := h.get(k) else return Fail(msg: "{k}")
         shape := if what == "weight" then [rows, t0.shape[1]] else [rows]
         out["{pre}.{att}.in_proj_{what}"] = DmTensor(
             dtype: "F16",
             shape: shape,
             off: off,
-            nbytes: o.len() - off,
+            nbytes: size - off,
         )
-    (bytes.from_list(o), out)
+    turned := [dm_mlx_part(d, p.0, p.1) par for p in parts]
+    (bytes.from_list(turned.flatten()), out)
 
-## Tensor `t` (F32) appended to `o` as halves in PyTorch's layout; its shape.
-fn dm_mlx_put(mut o List[u8], d bytes, t DmTensor, transposed bool) List[int]
+## The PyTorch shape of a tensor of the MLX shape `sh`.
+fn dm_mlx_shape(sh List[int], transposed bool) List[int]
+    if sh.len() < 3
+        return sh
+    ks := sh[1..sh.len() - 1]
+    co := sh[0]
+    ci := sh[sh.len() - 1]
+    (if transposed then [ci, co] else [co, ci]).concat(ks)
+
+## Tensor `t` (F32) as halves in PyTorch's layout.
+fn dm_mlx_part(d bytes, t DmTensor, transposed bool) List[u8]
+    n := t.nbytes / 4
+    mut o := List[u8]()
+    o.reserve(2 * n)
     sh := t.shape
     if sh.len() < 3
-        for i in 0..t.nbytes / 4
+        for i in 0..n
             o.push_f16_le(d.f32_le(t.off + 4 * i))
-        return sh
+        return o
     # (out, k.., in) with `kn` kernel positions.
     co := sh[0]
     ci := sh[sh.len() - 1]
-    mut kn := 1
-    for j in 1..sh.len() - 1
-        kn *= sh[j]
-    ks := sh[1..sh.len() - 1]
+    kn := n / (co * ci)
     if transposed
         for i in 0..ci
             for r in 0..co
                 for q in 0..kn
                     o.push_f16_le(d.f32_le(t.off + 4 * ((r * kn + q) * ci + i)))
-        return [ci, co].concat(ks)
+        return o
     for r in 0..co
         for i in 0..ci
             for q in 0..kn
                 o.push_f16_le(d.f32_le(t.off + 4 * ((r * kn + q) * ci + i)))
-    [co, ci].concat(ks)
+    o
 
 ## Python's `random.Random(seed)` (MT19937 seeded by `init_by_array`), as far
 ## as `randint` needs it.
@@ -1148,7 +1161,10 @@ fn dm_input(path str) List[List[float]] ! Fail
     wb := fs.read_bytes(path) else return Fail(msg: "cannot read {path}")
     au := dm_read_wav(wb)?
     ch2 := if au.chans.len() == 1 then [au.chans[0], au.chans[0]] else au.chans[0..2]
-    if au.rate == DM_RATE then ch2 else [dm_resample(c, au.rate, DM_RATE) for c in ch2]
+    got := if au.rate == DM_RATE then ch2 else [dm_resample(c, au.rate, DM_RATE) for c in ch2]
+    if got[0].len() == 0
+        return Fail(msg: "{path} holds no audio")
+    got
 
 ## `ail-llm demucs MODEL.safetensors IN.wav [-o DIR] [--f32] [--raw FILE]
 ## [--shifts N] [--seed S] [--overlap F] [--verbose]`: writes DIR/STEM.wav.
@@ -1190,7 +1206,9 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
         i += 1
     t0 := time.mono_ns()
     d := fs.map(args[1]) else return Fail(msg: "cannot map {args[1]}")
+    fs.will_need(d, 0, d.len())
     mut m := dm_load(d)?
+    ta := time.mono_ns()
     if gpu
         m.gpu = dm_try_gpu(m)
     if m.gpu.len() == 0
@@ -1198,9 +1216,12 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
     # The MLX file was copied into the PyTorch form: its mapping is not read again.
     if dm_st_header(d)?.get("model_0.encoder.0.conv.conv.weight") != none
         fs.unmap(d)
+    tb := time.mono_ns()
     mix := dm_input(args[2])?
     secs := mix[0].len().to_float() / DM_RATE.to_float()
     t1 := time.mono_ns()
+    if env.get("DM_PROF") != none
+        io.eprint("load: weights {(ta - t0) / 1000000} ms, device or panels {(tb - ta) / 1000000} ms, audio {(t1 - tb) / 1000000} ms")
     stems := dm_separate(m, mix, o)
     t2 := time.mono_ns()
     fs.make_dir(dir) else return Fail(msg: "cannot make {dir}")
@@ -1212,20 +1233,13 @@ pub fn demucs_run(args List[str]) List[str] ! Fail
                 rb.push_f32_le(v.to_float())
         fs.write_bytes(raw, bytes.from_list(rb)) else return Fail(msg: "cannot write {raw}")
     mut lines := List[str]()
+    files := [dm_stem_wav(stems[2 * s], stems[2 * s + 1], f32) par for s in 0..4]
     for s in 0..4
-        a := stems[2 * s]
-        b := stems[2 * s + 1]
-        mut peak := 0.0
-        for v in a
-            peak = peak.max(v.to_float().abs())
-        for v in b
-            peak = peak.max(v.to_float().abs())
-        # The reference's "rescale": divide by max(1.01 * peak, 1).
-        k := 1.0 / (1.01 * peak).max(1.0)
         path := "{dir}/{DM_SOURCES[s]}.wav"
-        au2 := DmAudio(rate: DM_RATE, chans: [[v.to_float() * k for v in a], [v.to_float() * k for v in b]])
-        fs.write_bytes(path, dm_wav_bytes(au2, f32)) else return Fail(msg: "cannot write {path}")
+        fs.write_bytes(path, files[s]) else return Fail(msg: "cannot write {path}")
         lines.push(path)
+    if env.get("DM_PROF") != none
+        io.eprint("stems written: {(time.mono_ns() - t2) / 1000000} ms")
     lines.push("demucs: {secs:.1} s of audio in {(t2 - t1).to_float() / 1000000000.0:.2} s (load {(t1 - t0) / 1000000} ms), {task.threads()} threads")
     lines
 
