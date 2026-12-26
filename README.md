@@ -35,8 +35,8 @@ On the CPU alone, the same Q4_K_M file, 4 threads:
 
 | model | measure | ail-llm | llama.cpp |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | decode | 47.9 to 51.5 | 47.4 to 49.4 |
-| Qwen2.5-Coder-1.5B | prompt | **216 to 220** | 87 to 96 |
+| Qwen2.5-Coder-1.5B | decode | 44.2 to 51.1 | 47.0 to 48.5 |
+| Qwen2.5-Coder-1.5B | prompt | **218** | 96 |
 
 Peak memory on the GPU:
 

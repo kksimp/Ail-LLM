@@ -80,10 +80,11 @@ Measured 2026-12-26, medians of two runs in turn after a warm-up, 128 tokens; ll
 
 | CPU only | ail-llm, `--act 8` | llama.cpp |
 |---|---|---|
-| prompt, 425 tokens | **216 to 220** | 87 to 96 |
-| decode, 128 tokens | 47.9 to 51.5 | 47.4 to 49.4 |
+| prompt, 425 tokens | **218** | 96 |
+| decode, 128 tokens | 44.2 to 51.1 | 47.0 to 48.5 |
+| memory owned | **140 MB** | 1,099 MB |
 
-The CPU rows are from 2026-12-23, three rounds in turn with 4 threads each. The two are level at decode: the
+The CPU rows are from 2026-12-26, medians or ranges of three rounds in turn with 4 threads each. The two are level at decode: the
 difference is within the spread between rounds.
 
 ### 1.5B, ail-llm's CPU modes
