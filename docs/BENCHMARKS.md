@@ -23,7 +23,7 @@ GPU, generating text (decode):
 | model | file | ail-llm | other engine |
 |---|---|---|---|
 | 1.5B | MLX 4-bit | **85.0 to 90.1** | mlx-lm 80.6 to 85.8 |
-| 1.5B | Q4_K_M GGUF | 71.4 to 77.0 | llama.cpp 72.5 to 74.7 |
+| 1.5B | Q4_K_M GGUF | 64.4 to 77.4 | llama.cpp 70.5 to 74.5 |
 | 7B | MLX 4-bit | **21.7 to 22.4** | mlx-lm 18.5 to 21.5 |
 | 7B | Q4_K_M GGUF | 19.9 to 20.1 | llama.cpp 19.8 to 19.9 |
 
@@ -32,12 +32,12 @@ GPU, reading the prompt:
 | model | file | ail-llm | other engine |
 |---|---|---|---|
 | 1.5B | MLX 4-bit | **517 to 771** | mlx-lm 454 to 713 |
-| 1.5B | Q4_K_M GGUF | 368 to 559 | **llama.cpp 644 to 880** |
+| 1.5B | Q4_K_M GGUF | 424 to 664 | **llama.cpp 641 to 880** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
 | 7B | Q4_K_M GGUF | 82 to 85 | llama.cpp 52 to 117 |
 
-The 1.5B ranges go over prompts of 75, 425 and 800 tokens. ail-llm generates faster than mlx-lm on both MLX files and level
-with llama.cpp on both GGUF files. It reads prompts faster than mlx-lm on the 1.5B MLX file; the other engines are ahead on the 1.5B GGUF file
+The 1.5B ranges go over prompts of 75, 425 and 800 tokens on the MLX file and 75, 800 and 2,000 on the GGUF file. ail-llm
+generates faster than mlx-lm on both MLX files and level with llama.cpp on both GGUF files, except after 2,000 tokens, where it is 9% behind. It reads prompts faster than mlx-lm on the 1.5B MLX file; the other engines are ahead on the 1.5B GGUF file
 and the 7B MLX file, and on the 7B GGUF file the two ranges overlap.
 
 ## 1.5B model
@@ -68,15 +68,15 @@ second, warm pass. The 4,000-token rows are from 2026-12-10, two runs each. Foot
 
 | GPU | ail-llm | llama.cpp |
 |---|---|---|
-| prompt, 75 tokens | 368 | **644** |
-| prompt, 425 tokens | 538 | **846** |
-| prompt, 800 tokens | 559 | **880** |
-| decode after 75 tokens | **77.0** | 74.7 |
-| decode after 425 tokens | 72.8 | 73.9 |
-| decode after 800 tokens | 71.4 | 72.5 |
-| peak resident memory | 1.26 GB | 1.21 to 1.26 GB |
+| prompt, 75 tokens | 424 | **641** |
+| prompt, 800 tokens | 664 | **880** |
+| prompt, 2,000 tokens | 659 | **833** |
+| decode after 75 tokens | **77.4** | 74.5 |
+| decode after 800 tokens | 73.1 | 73.2 |
+| decode after 2,000 tokens | 64.4 | **70.5** |
+| peak resident memory | 1.26 to 1.27 GB | 1.21 to 1.33 GB |
 
-Measured 2026-12-24, medians of three rounds in turn, 128 tokens; llama.cpp build 12359 with flash attention.
+Measured 2026-12-26, medians of two runs in turn after a warm-up, 128 tokens; llama.cpp build 12359 with flash attention.
 
 | CPU only | ail-llm, `--act 8` | llama.cpp |
 |---|---|---|
@@ -229,10 +229,11 @@ Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-v
 
 ## Where it is behind
 
-- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 368 to 559 tok/s on the Q4_K_M file, where llama.cpp
-  reads 644 to 880: these formats don't use the faster product of the MLX files yet. Short prompts
+- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 424 to 664 tok/s on the Q4_K_M file, where llama.cpp
+  reads 641 to 880. Short prompts
   are slowest, since a short checked pass still costs about 33 ms
   ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
+- **GGUF decode on the GPU after long prompts.** Level with llama.cpp up to 800 tokens, 64.4 against 70.5 tok/s after 2,000.
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
   against 5 to 17 s for the other engines. The MLX file's stacked matrices are still copied to the
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).

@@ -26,8 +26,8 @@ Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 
 | model | measure | ail-llm | llama.cpp |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | decode | 71.4 to 77.0 | 72.5 to 74.7 |
-| Qwen2.5-Coder-1.5B | prompt | 368 to 559 | **644 to 880** |
+| Qwen2.5-Coder-1.5B | decode | 64.4 to 77.4 | 70.5 to 74.5 |
+| Qwen2.5-Coder-1.5B | prompt | 424 to 664 | **641 to 880** |
 | Qwen2.5-Coder-7B | decode | 19.9 to 20.1 | 19.8 to 19.9 |
 | Qwen2.5-Coder-7B | prompt | 82 to 85 | 52 to 117 |
 
@@ -76,8 +76,9 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Where it is behind
 
-- **GGUF prompts on the GPU:** 368 to 559 tok/s on the 1.5B Q4_K_M file against 644 to 880 in llama.cpp, 57 to 64%
+- **GGUF prompts on the GPU:** 424 to 664 tok/s on the 1.5B Q4_K_M file against 641 to 880 in llama.cpp, 66 to 79%
   of its speed; short prompts are slowest ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
+- **GGUF decode on the GPU after long prompts:** 64 tok/s after 2,000 tokens against 70 to 71 in llama.cpp.
 - **Starting a 7B model:** 26 to 28 s on the GGUF file and 42 to 47 s on the MLX file after
   `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
