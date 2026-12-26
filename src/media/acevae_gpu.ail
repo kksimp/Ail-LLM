@@ -4,8 +4,8 @@
 # layer is a buffer of time-major rows with `AVAE_GPU_PAD` zero rows a side, so a conv of any dilation reads
 # its padding from the buffer, and outputs are bound past the leading pad rows so those stay zero.
 #
-# On Metal the product is `av_mm` (acevae_gpu_simd.ail) over the file's own BF16 weights, half the memory, with the
-# weight norm's scale a channel beside them; elsewhere it is std.gpu.conv's over weights folded and rounded to f32 at load.
+# On Metal the product is `av_mm` (acevae_gpu_simd.ail), on an NVIDIA card's tensor cores `av_coop` (acevae_gpu_coop.ail),
+# both over the file's own BF16 weights, half the memory, with the weight norm's scale a channel beside them; elsewhere it is std.gpu.conv's over weights folded and rounded to f32 at load.
 use llm
 use std.env
 use std.fs
@@ -27,13 +27,17 @@ pub struct AvaeGpuConv
     pub wst int
     pub norm int
 
-## `av_mm` compiled for Metal: `wide` for tiles of `bm` keys by `bn` heads, `thin` 64 by 16 for a conv of at most 16
-## heads.
-pub struct AvaeGpuMm
-    pub wide gpu.Pipeline
-    pub thin gpu.Pipeline
+## A product's kernel for tiles of `bm` keys by `bn` heads, a threadgroup of `threads` each.
+pub struct AvaeGpuTile
+    pub p gpu.Pipeline
     pub bm int
     pub bn int
+    pub threads int
+
+## `av_mm` or `av_coop`, products over the file's own 16-bit weights: `thin` for a conv of at most 16 heads.
+pub struct AvaeGpuMm
+    pub wide AvaeGpuTile
+    pub thin AvaeGpuTile
 
 pub struct AvaeGpuSnake
     pub a gpu.Buffer
@@ -54,10 +58,10 @@ pub struct AvaeGpuBlock
     pub oc int
     pub ru List[AvaeGpuRes]
 
-## A device and its compiled products.
+## A device and its compiled products: std.gpu.conv's where there is no `mm`.
 pub struct AvaeGpuKit
     pub dev gpu.Device
-    pub cv conv.Conv
+    pub cv conv.Conv?
     pub mm AvaeGpuMm?
     ## The products over packed weights (pconv_gpu.ail): the weights are packed where this is there.
     pub pk Pconv?
@@ -103,30 +107,71 @@ fn avae_gpu_put(b gpu.Buffer, at int, xs List[f32])
 fn avae_gpu_batch() int
     (task.threads() * 2).max(4)
 
-## The kernels of acevae_gpu_simd.ail for `dev`, or none where they do not run (not Metal, or no SIMD-group matrices) or
-## `AIL_VAE_GPU_MM` is `conv`. Otherwise that names the wide tile, "32x128" (default, the fastest on an M2), "64x64", "64x128" or "32x64", and
-## `pf` in it issues a step's loads early.
+## The kernels of acevae_gpu_simd.ail for `dev` on Metal, of acevae_gpu_coop.ail on a device with cooperative matrices, or
+## none where neither runs or `AIL_VAE_GPU_MM` is `conv`. Otherwise that names the wide tile, on Metal "32x128" (default,
+## the fastest on an M2), "64x64", "64x128" or "32x64", with `pf` in it to issue a step's loads early; on tensor cores "64x128" (default) or
+## "128x128", with `half` in it to round the activations to half precision.
 fn avae_gpu_mm(dev gpu.Device) AvaeGpuMm?
     knob := env.get("AIL_VAE_GPU_MM") else ""
-    if knob.contains("conv") or not dev.msl() or dev.spirv()
+    if knob.contains("conv")
         return none
+    if dev.spirv()
+        if not dev.coop_matrix()
+            return none
+        half := knob.contains("half")
+        bm := if knob.contains("128x128") then 128 else 64
+        wide := avae_gpu_coop(dev, bm, 128, 4, 32, 0, half) else return none
+        thin := avae_gpu_coop(dev, 128, 16, 1, 16, 0, half) else return none
+        return AvaeGpuMm(wide: wide, thin: thin)
     bm := if knob.contains("64x") then 64 else 32
     bn := if knob.contains("x64") then 64 else 128
-    pf := "#define AV_WF 0\n#define AV_PF {if knob.contains("pf") then 1 else 0}\n"
-    wm := if bm == 32 and bn == 64 then 1 else 2
-    wide := dev.pipeline(
-        "#define AV_BM {bm}\n#define AV_BN {bn}\n#define AV_WM {wm}\n{pf}{AVAE_SIMD_MSL}",
+    pf := knob.contains("pf")
+    wide := avae_gpu_simd(
+        dev,
+        bm,
+        bn,
+        if bm == 32 and bn == 64 then 1 else 2,
+        0,
+        pf,
+    ) else return none
+    thin := avae_gpu_simd(dev, 64, 16, 4, 0, pf) else return none
+    AvaeGpuMm(wide: wide, thin: thin)
+
+## `av_mm` in tiles of `bm` by `bn`, `wm` SIMD groups along the keys, for weights `wf` (0 BF16, 1 f32, 2 half). Nothing, said
+## on stderr, where it does not compile.
+fn avae_gpu_simd(dev gpu.Device, bm int, bn int, wm int, wf int, pf bool) AvaeGpuTile?
+    p := dev.pipeline(
+        "#define AV_BM {bm}\n#define AV_BN {bn}\n#define AV_WM {wm}\n#define AV_WF {wf}\n#define AV_PF {if pf then 1 else 0}\n{AVAE_SIMD_MSL}",
         "av_mm",
     ) else err
         io.eprint("av_mm does not compile here, std.gpu.conv instead: {err.why}")
         return none
-    thin := dev.pipeline(
-        "#define AV_BM 64\n#define AV_BN 16\n#define AV_WM 4\n{pf}{AVAE_SIMD_MSL}",
-        "av_mm",
+    AvaeGpuTile(p: p, bm: bm, bn: bn, threads: 128)
+
+## `av_coop` in tiles of `bm` by `bn`, `wn` SIMD groups along the heads, `ck` numbers a step, for weights `wf` (0 BF16, 2
+## half); with `half` the activations are rounded.
+fn avae_gpu_coop(dev gpu.Device, bm int, bn int, wn int, ck int, wf int, half bool) AvaeGpuTile?
+    p := dev.pipeline(
+        "#define AC_BM {bm}\n#define AC_BN {bn}\n#define AC_WN {wn}\n#define AC_CK {ck}\n#define AC_WF {wf}\n#define AC_SPLIT {if half then 0 else 1}\n{AVAE_COOP_MSL}",
+        "av_coop",
     ) else err
-        io.eprint("av_mm does not compile here, std.gpu.conv instead: {err.why}")
+        io.eprint("av_coop does not compile here, std.gpu.conv instead: {err.why}")
         return none
-    AvaeGpuMm(wide: wide, thin: thin, bm: bm, bn: bn)
+    AvaeGpuTile(p: p, bm: bm, bn: bn, threads: 256)
+
+## The threads of a product of `n` keys by `heads` in tiles `t`.
+fn avae_gpu_threads(t AvaeGpuTile, n int, heads int) int
+    (n + t.bm - 1) / t.bm * ((heads + t.bn - 1) / t.bn) * t.threads
+
+## Runs `jobs`; with `AIL_VAE_TIME=gpu` each alone, with a line of its time.
+fn avae_gpu_run(dev gpu.Device, jobs List[gpu.Job]) ! gpu.GpuError
+    if (env.get("AIL_VAE_TIME") else "") != "gpu"
+        return dev.run_all(jobs)
+    for j in jobs
+        t := time.mono_ns()
+        dev.run_all([j])?
+        c := j.consts
+        io.eprint("vaejob {(time.mono_ns() - t) / 1000} us {c[1]} heads {c[2]} numbers {c[0]} keys")
 
 ## BF16 numbers for the device as bytes, and the weight norm's scales of their heads.
 pub struct AvaeGpuRaw
@@ -413,9 +458,11 @@ fn avae_gpu_kit() AvaeGpuKit ! Fail
         return Fail(msg: "no GPU: {err.why}")
     if not dev.msl()
         return Fail(msg: "{dev.name()} does not run std.gpu's MSL kernels")
+    if mm := avae_gpu_mm(dev)
+        return AvaeGpuKit(dev: dev, cv: none, mm: mm, pk: none)
     cv := conv.open(dev) else err
         return Fail(msg: "std.gpu.conv: {err.why}")
-    AvaeGpuKit(dev: dev, cv: cv, mm: avae_gpu_mm(dev), pk: none)
+    AvaeGpuKit(dev: dev, cv: cv, mm: none, pk: none)
 
 ## Residual unit `pfx` of dilation `dil`.
 fn avae_gpu_res_file(kit AvaeGpuKit, d bytes, g llm.Gguf, pfx str, dil int) AvaeGpuRes ! Fail
@@ -518,16 +565,13 @@ fn avae_gpu_job(
     off := if padded then AVAE_GPU_PAD * ost * 4 else 0
     if c.norm != 0
         if m := g.mm
-            thin := c.heads <= 16
-            bm := if thin then 64 else m.bm
-            bn := if thin then 16 else m.bn
-            tiles := ((n + bm - 1) / bm) * ((c.heads + bn - 1) / bn)
+            t := if c.heads <= 16 then m.thin else m.wide
             flags := (if snake then 1 else 0)
                 + (if res then 2 else 0)
                 + (if bias then 4 else 0)
                 + c.norm
             return gpu.Job(
-                p: if thin then m.thin else m.wide,
+                p: t.p,
                 bufs: [c.w, x, c.b, sn.a, sn.ib, c.sc, out],
                 consts: [
                     n,
@@ -545,8 +589,8 @@ fn avae_gpu_job(
                     pw,
                     c.wst,
                 ],
-                n: tiles * 128,
-                tg: 128,
+                n: avae_gpu_threads(t, n, c.heads),
+                tg: t.threads,
                 offs: [0, 0, 0, 0, 0, 0, off],
             )
     s := conv.Shape(
@@ -566,7 +610,8 @@ fn avae_gpu_job(
         res: res,
         bias: bias,
     )
-    j := g.cv.job(c.w, x, c.b, sn.a, sn.ib, out, out, s)
+    cv := g.cv else unreachable("the kit has a product")
+    j := cv.job(c.w, x, c.b, sn.a, sn.ib, out, out, s)
     gpu.Job(
         p: j.p,
         bufs: j.bufs,
@@ -703,7 +748,7 @@ pub fn vae_gpu_decode(g AvaeGpu, lat List[f32], nt int)(List[f32], List[f32]) ! 
         ))
         # The upsampled layer first, so the block's input goes back before the scratch layer is made: the last
         # block's input is a quarter of a GB at 512 frames.
-        dev.run_all(jobs) else err
+        avae_gpu_run(dev, jobs) else err
             return Fail(msg: "GPU decode: {err.why}")
         nj += jobs.len()
         jobs = []
@@ -712,7 +757,7 @@ pub fn vae_gpu_decode(g AvaeGpu, lat List[f32], nt int)(List[f32], List[f32]) ! 
         for u in bl.ru
             jobs.extend(avae_gpu_res_jobs(g.kit, u, y, z, orows, oc))
         # Then the residual units, and their scratch goes back: at most two layers of a block's size are held.
-        dev.run_all(jobs) else err
+        avae_gpu_run(dev, jobs) else err
             return Fail(msg: "GPU decode: {err.why}")
         nj += jobs.len()
         jobs = []
@@ -743,7 +788,7 @@ pub fn vae_gpu_decode(g AvaeGpu, lat List[f32], nt int)(List[f32], List[f32]) ! 
         false,
         false,
     ))
-    dev.run_all(jobs) else err
+    avae_gpu_run(dev, jobs) else err
         return Fail(msg: "GPU decode: {err.why}")
     ys := out.read_f32(rows * 2)
     x.release()
