@@ -1,0 +1,362 @@
+use llm
+
+# `serve` for an embedding or reranking model (llm/rerank.ail `Embedder`),
+# with llama-server's routes: `/v1/embeddings`, `/embeddings`, `/embedding`,
+# and for a reranker `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`.
+# The texts of every request waiting go through the model together, so many
+# clients with a text each cost what one with many texts does. Over standard
+# input a line is a request's body and its `id`; the answer is the route's.
+
+EMBED_PATHS := ["/v1/embeddings", "/embeddings", "/embedding"]
+RERANK_PATHS := ["/v1/rerank", "/v1/reranking", "/rerank", "/reranking"]
+
+## Tokens of the requests taken into one pass, at most: a small request
+## behind a very large one waits for one pass, not for all of it.
+EMBED_PASS := 16384
+
+## Tokens and numbers of vectors a request may ask for, at most: its answer
+## has to fit in memory (32,768 vectors of 1,024 numbers).
+EMBED_TOKENS := 4194304
+EMBED_NUMBERS := 33554432
+
+## The model of the server.
+struct EmbServer
+    e llm.Embedder
+    api Api
+
+## A request read: its texts' token ids and how to answer it.
+struct EmbJob
+    ids List[List[int]]
+    j Json
+    rank bool
+    ## The answer in OpenAI's form (`/v1/embeddings`, `input`).
+    oai bool
+    base64 bool
+    norm int
+    ## A reranker's documents, for `return_text`, and how many to answer.
+    docs List[str]
+    top int
+
+## An answer's status and body; also why a request has no other one.
+error struct EmbAnswer
+    status int
+    body str
+
+fn emb_error(status int, msg str) EmbAnswer
+    mut err := Json.Obj([])
+    err.set("code", num(status))
+    err.set("message", Json.Str(msg))
+    err.set(
+        "type",
+        Json.Str(if status == 501 then "not_supported_error" else "invalid_request_error"),
+    )
+    mut r := Json.Obj([])
+    r.set("error", err)
+    EmbAnswer(status: status, body: r.to_text())
+
+## One text of `input`: a string, or its token ids.
+fn emb_text(s EmbServer, v Json) List[int] ! Fail
+    if t := v.as_str()
+        return llm.encode_prompt(s.e.tk, t)
+    items := v.as_arr() else return Fail(msg: "input: expected strings or arrays of token ids")
+    mut ids := List[int]()
+    for x in items
+        # llama-server's mixed form: text and ids in one array.
+        if t := x.as_str()
+            ids.extend(llm.encode(s.e.tk, t))
+        else
+            n := llm.json_int(x) else return Fail(msg: "input: expected token ids")
+            if n < 0 or n >= s.e.tk.size
+                return Fail(msg: "input: token id {n} is out of range")
+            ids.push(n)
+    ids
+
+fn emb_embed_job(s EmbServer, j Json, v1 bool) EmbJob ! Fail
+    mut oai := v1
+    mut inp := Json.Null
+    if x := j.get("input")
+        inp = x
+    elif x := j.get("content")
+        # llama.cpp: the "content" member is not OpenAI's.
+        inp = x
+        oai = false
+    else
+        return Fail(msg: "\"input\" or \"content\" must be provided")
+    if oai and s.e.pooling == llm.POOL_NONE
+        return Fail(msg: "Pooling type 'none' is not OAI compatible. Please use a different pooling type")
+    f := j.str("encoding_format") else "float"
+    if f != "float" and f != "base64"
+        return Fail(msg: "The format to return the embeddings in. Can be either float or base64")
+    mut ids := List[List[int]]()
+    if arr := inp.as_arr()
+        if arr.any(|x| x.as_num() != none)
+            ids.push(emb_text(s, inp)?)
+        else
+            for x in arr
+                ids.push(emb_text(s, x)?)
+    else
+        ids.push(emb_text(s, inp)?)
+    if ids.is_empty()
+        return Fail(msg: "\"input\" must not be empty")
+    if ids.any(|t| t.is_empty())
+        return Fail(msg: "Input content cannot be empty")
+    tokens := ids.map(|t| t.len()).sum()
+    emb_fits(s, tokens, if s.e.pooling == llm.POOL_NONE then tokens else ids.len())?
+    EmbJob(
+        ids: ids,
+        j: j,
+        rank: false,
+        oai: oai,
+        base64: f == "base64",
+        norm: llm.member_int(j, "embd_normalize") else 2,
+        docs: [],
+        top: 0,
+    )
+
+## Whether a request of `tokens` tokens and `vectors` vectors is one to take.
+fn emb_fits(s EmbServer, tokens int, vectors int) ! Fail
+    if tokens > EMBED_TOKENS or vectors * s.e.m.dim > EMBED_NUMBERS
+        return Fail(msg: "too large to process at once ({vectors} vectors, {tokens} tokens): send it in parts")
+
+## A query or a document: a string, or `{"text": string or strings}`.
+fn emb_doc(v Json) str ! Fail
+    if t := v.as_str()
+        return t
+    if v.get("image") != none
+        return Fail(msg: "multimodal rerank input is not supported")
+    x := v.get("text") else return Fail(msg: "rerank input must be a string or an object of the form \{\"text\": ...}")
+    if t := x.as_str()
+        return t
+    mut out := ""
+    parts := x.as_arr() else return Fail(msg: "\"text\" must be a string or an array of strings")
+    for p in parts
+        t := p.as_str() else return Fail(msg: "\"text\" array elements must be strings")
+        out = "{out}{t}"
+    out
+
+fn emb_rank_job(s EmbServer, j Json) EmbJob ! Fail
+    q := emb_doc(j.get("query") else return Fail(msg: "\"query\" must be provided"))?
+    items := j.arr("documents") else j.arr("texts") else []
+    if items.is_empty()
+        return Fail(msg: "\"documents\" must be a non-empty array of strings or objects")
+    mut docs := List[str]()
+    for v in items
+        docs.push(emb_doc(v)?)
+    top := llm.member_int(j, "top_n") else docs.len()
+    if top < 0
+        return Fail(msg: "\"top_n\" must be >= 0")
+    # Every document has the query's tokens too: a long query and many
+    # documents stop here, not in memory.
+    mut ids := List[List[int]]()
+    mut n := 0
+    emb_fits(s, 0, docs.len())?
+    for d in docs
+        t := llm.rank_ids(s.e, q, d)
+        llm.check_len(s.e, t)?
+        n += t.len()
+        emb_fits(s, n, docs.len())?
+        ids.push(t)
+    EmbJob(
+        ids: ids,
+        j: j,
+        rank: true,
+        oai: false,
+        base64: false,
+        norm: -1,
+        docs: docs,
+        top: top.min(docs.len()),
+    )
+
+fn emb_job(s EmbServer, j Json, rank bool, v1 bool) EmbJob ! Fail
+    if rank
+        return emb_rank_job(s, j)
+    emb_embed_job(s, j, v1)
+
+## The job of a request to `path` with body `text`, or the answer that says
+## why there is none.
+fn emb_read(s EmbServer, path str, text str) EmbJob ! EmbAnswer
+    rank := RERANK_PATHS.contains(path)
+    if rank and s.e.pooling != llm.POOL_RANK
+        return emb_error(
+            501,
+            "This server does not support reranking: {s.e.name} is an embedding model",
+        )
+    if not rank and s.e.pooling == llm.POOL_RANK
+        return emb_error(
+            400,
+            "Pooling type 'rank' does not produce embeddings. Please use the /rerank endpoint instead",
+        )
+    j := parse_json(text) else err
+        return emb_error(400, "bad JSON: {err}")
+    b := emb_job(s, j, rank, path == "/v1/embeddings") else err
+        return emb_error(400, err.msg)
+    for ids in b.ids
+        llm.check_len(s.e, ids) else err
+            return emb_error(400, err.msg)
+    b
+
+## The numbers of `v` as a JSON array of singles.
+fn emb_array(v List[float]) str
+    "[{v.map(|x| "{x.to_f32()}").join(",")}]"
+
+fn emb_base64(v List[float]) str
+    mut b := List[u8]()
+    b.reserve(4 * v.len())
+    for x in v
+        b.push_f32_le(x)
+    bytes.from_list(b).base64()
+
+## The answers of `jobs`, all their texts in one pass.
+fn emb_answers(s EmbServer, jobs List[EmbJob]) List[EmbAnswer]
+    mut all := List[List[int]]()
+    for b in jobs
+        all.extend(b.ids)
+    vs := llm.embed_texts(s.e.m, all, s.e.pooling)
+    mut out := List[EmbAnswer]()
+    mut a := 0
+    for b in jobs
+        mine := vs[a..a + b.ids.len()]
+        a += b.ids.len()
+        out.push(EmbAnswer(
+            status: 200,
+            body: if b.rank then emb_ranked(s, b, mine) else emb_vectors(s, b, mine),
+        ))
+    out
+
+fn emb_vectors(s EmbServer, b EmbJob, vs List[List[List[float]]]) str
+    mut parts := List[str]()
+    for i, v in vs.enumerate()
+        # llama.cpp leaves the vectors of single tokens as they are.
+        norm := if s.e.pooling == llm.POOL_NONE then -1 else b.norm
+        ns := v.map(|x| llm.embd_normalize(x, norm))
+        if not b.oai
+            parts.push("\{\"index\":{i},\"embedding\":[{ns.map(emb_array).join(",")}]}")
+        elif b.base64
+            parts.push("\{\"object\":\"embedding\",\"index\":{i},\"encoding_format\":\"base64\",\"embedding\":\"{emb_base64(ns[0])}\"}")
+        else
+            parts.push("\{\"object\":\"embedding\",\"index\":{i},\"embedding\":{emb_array(ns[0])}}")
+    data := parts.join(",")
+    if not b.oai
+        return "[{data}]"
+    "\{\"object\":\"list\",{emb_usage(s, b)},\"data\":[{data}]}"
+
+## The members every list answer has: the model's name and the tokens read.
+fn emb_usage(s EmbServer, b EmbJob) str
+    n := b.ids.map(|t| t.len()).sum()
+    model := Json.Str(b.j.str("model") else s.e.name).to_text()
+    "\"model\":{model},\"usage\":\{\"prompt_tokens\":{n},\"total_tokens\":{n}}"
+
+## The documents best first: Jina's form, or with `texts` (Text Embeddings
+## Inference's name for them) that one's.
+fn emb_ranked(s EmbServer, b EmbJob, vs List[List[List[float]]]) str
+    tei := b.j.get("texts") != none
+    label := if tei then "score" else "relevance_score"
+    ss := [llm.rank_score(s.e.m, v[0]) for v in vs]
+    ord := [i for i in 0..ss.len()].sorted(by: |i| -ss[i])
+    mut parts := List[str]()
+    for i in ord[..b.top]
+        text := if tei and b.j.flag(
+            "return_text",
+            false,
+        ) then ",\"text\":{Json.Str(b.docs[i]).to_text()}" else ""
+        parts.push("\{\"index\":{i},\"{label}\":{ss[i].to_f32()}{text}}")
+    if tei
+        return "[{parts.join(",")}]"
+    "\{\"object\":\"list\",{emb_usage(s, b)},\"results\":[{parts.join(",")}]}"
+
+fn emb_respond(out Senders, ex net.Exchange, a EmbAnswer)
+    out.answer(ex, net.Response(
+        status: a.status,
+        headers: {"content-type": "application/json"},
+        body: a.body,
+    ))
+
+## Reads `ex`: its job goes to `jobs`, or it is answered here.
+fn emb_take(s EmbServer, ex net.Exchange, mut exs List[net.Exchange], mut jobs List[EmbJob], out Senders)
+    rq := ex.request
+    if not EMBED_PATHS.contains(rq.path) and not RERANK_PATHS.contains(rq.path)
+        emb_respond(out, ex, emb_error(404, "not found: {rq.path}"))
+        return
+    if rq.method != "POST"
+        emb_respond(out, ex, emb_error(405, "use POST"))
+        return
+    b := emb_read(s, rq.path, rq.body) else err
+        emb_respond(out, ex, err)
+        return
+    exs.push(ex)
+    jobs.push(b)
+
+fn emb_tokens(jobs List[EmbJob]) int
+    jobs.map(|b| b.ids.map(|t| t.len()).sum()).sum()
+
+fn emb_http(s EmbServer, srv net.Server) never
+    io.eprint("listening on http://{srv.addr()}")
+    ch := Channel[net.Exchange](64)
+    g := TaskGroup()
+    out := new_senders(g)
+    g.add(spawn accept_all(srv, ch, s.api, out))
+    while true
+        mut exs := List[net.Exchange]()
+        mut jobs := List[EmbJob]()
+        first := ch.recv() else continue
+        emb_take(s, first, mut exs, mut jobs, out)
+        while emb_tokens(jobs) < EMBED_PASS
+            next := ch.try_recv() else break
+            emb_take(s, next, mut exs, mut jobs, out)
+        if jobs.is_empty()
+            continue
+        for i, a in emb_answers(s, jobs).enumerate()
+            emb_respond(out, exs[i], a)
+
+## A request line over standard input: a body of `/v1/embeddings`, or of
+## `/v1/rerank` for a reranker, and an `id`.
+fn emb_line(s EmbServer, line str)
+    rank := s.e.pooling == llm.POOL_RANK
+    b := emb_read(s, if rank then "/v1/rerank" else "/v1/embeddings", line) else err
+        send(err.body)
+        return
+    id := b.j.get("id") else Json.Null
+    a := emb_answers(s, [b])[0]
+    send("\{\"id\":{id.to_text()},\"answer\":{a.body}}")
+
+## Serves the embedding or reranking model `f.dir` until standard input ends
+## (or forever with `--http`).
+fn serve_embed(f Flags, hello bool) never
+    t0 := time.mono_ns()
+    # Listen before loading (as `run`).
+    mut srvs := List[net.Server]()
+    if f.addr != ""
+        srv := net.serve(f.addr) else err
+            fail("cannot listen on {f.addr}: {err}")
+        srvs.push(srv)
+    e := llm.load_embedder(f.dir, -1, f.exact) else err
+        fail(err.msg)
+    s := EmbServer(e: e, api: Api(
+        tok: e.tk,
+        name: model_name(f.dir),
+        since: time.now_ms() / 1000,
+        ctx: e.ctx,
+        embd: e.m.dim,
+    ))
+    if srvs.len() > 0
+        emb_http(s, srvs[0])
+    if hello
+        mut r := Json.Obj([])
+        r.set("ready", Json.Bool(true))
+        r.set("ms_load", num(time.since_ms(t0)))
+        r.set("arch", Json.Str(e.arch))
+        r.set("embeds", Json.Bool(e.pooling != llm.POOL_RANK))
+        r.set("reranks", Json.Bool(e.pooling == llm.POOL_RANK))
+        send(r.to_text())
+    while line := io.read_line()
+        if line.trim() != ""
+            emb_line(s, line)
+    io.exit(0)
+
+@test fn emb_numbers_in_singles()
+    assert_eq(emb_array([1.0, -0.5]), "[1.0,-0.5]")
+    assert_eq(emb_base64([1.0, -0.5]), "AACAPwAAAL8=")
+    assert_eq(emb_error(501, "no").status, 501)
+    assert_eq(emb_doc(Json.Str("a")) else "", "a")
+    assert_eq(emb_doc(parse_json("\{\"text\": [\"a\", \"b\"]}") else Json.Null) else "", "ab")
+    assert_eq(emb_doc(Json.Null) else "refused", "refused")

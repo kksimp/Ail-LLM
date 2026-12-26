@@ -1,0 +1,286 @@
+use std.fs
+
+# MLX's small floats (`quantization` `mode` `mxfp4`, `mxfp8` or `nvfp4`): a
+# matrix is its weights and a scale byte for each group of a row, with no
+# biases. The weights are written once more as the model loads
+# (mlx_inkling.ail's `ink_rows`), as types that GGUF files have too, and the
+# matrix then runs as a GGUF file's does:
+#
+# - MXFP4 (E2M1, a power of two for 32 weights): GGUF's MXFP4, the same bytes
+#   in another order.
+# - NVFP4 (E2M1, an E4M3 scale for 16): Q6_K, value for value, where a row is
+#   whole blocks of 256 and each block's scales fit; else BF16.
+# - MXFP8 (E4M3, a power of two for 32): BF16, value for value.
+#
+# A matrix's kind is told from its bytes and scales, so a file may mix them,
+# also with matrices of MLX's usual kind. Those are copied as they are, but
+# for codes of 1, 2, 3, 5 and 6 bits, which widen as in mlx_wide.ail, and BF16
+# scales and biases beside a Q6_K matrix, which become F16: a model reads all
+# its scales by one table, and Q6_K's are F16.
+
+FP_MODES := ["mxfp4", "mxfp8", "nvfp4"]
+
+## Whether a configuration's `quantization` `q` names one of the modes, for
+## the file or for a matrix.
+fn mlx_fp_mode(q Json) bool
+    if FP_MODES.contains(q.str("mode") else "")
+        return true
+    ms := match q
+        Json.Obj(all) => all
+        _ => []
+    ms.any(|kv| FP_MODES.contains(kv.value.str("mode") else ""))
+
+## Whether the matrix `base` of `h` is small floats.
+fn mlx_fp_is(h Map[str, TensorInfo], base str) bool
+    s := h.get("{base}.scales") else return false
+    (s.dtype == "U8" or s.dtype == "F8_E4M3") and not h.contains("{base}.biases")
+
+## The parts of a directory that no graph here reads: not written.
+FP_SKIP := ["visual", "vision_", "audio_", "sound_", "multi_modal"]
+
+fn fp_rows(t TensorInfo) int
+    if t.shape.len() < 2 then 1 else t.shape[..t.shape.len() - 1].fold(1, |a, b| a * b)
+
+## What is written of `d` (header `h`), and the names of the small-float
+## matrices among it. `gs` and `cut` as for `mlx_wide_plan`.
+fn mlx_fp_plan(d bytes, h Map[str, TensorInfo], gs MlxGroups, cut bool) (List[InkOut], Set[str]) ! Fail
+    mut names := h.keys()
+    names.sort(by: |k| h[k].off)
+    mut outs := List[InkOut]()
+    mut fps := Set[str]()
+    # The scales and biases of MLX's usual kind, and whether F16 holds them.
+    usual := [k for k in names if (k.ends_with(".scales") or k.ends_with(".biases")) and h[k].dtype == "BF16"]
+    held := [fp_f16_holds(d, h[k]) par for k in usual]
+    mixed := held.any(|x| not x)
+    for name in names
+        if FP_SKIP.any(|s| name.contains(s))
+            continue
+        t := h[name]
+        rows := fp_rows(t)
+        if t.nbytes == 0
+            continue
+        rb := t.nbytes / rows
+        if own := name.strip_suffix(".scales")
+            if mlx_fp_is(h, own)
+                continue
+        if own := name.strip_suffix(".global_scale")
+            if mlx_fp_is(h, own)
+                continue
+        base := name.strip_suffix(".weight") else ""
+        mut o := InkOut(name: name, dtype: t.dtype, shape: t.shape, op: INK_COPY, rows: rows, out: rb, wo: t.off, rb: rb)
+        if base == "" or not mlx_fp_is(h, base)
+            bits := if base == "" then 0 else mlx_bits(h, base, gs)
+            to := mlx_wide_bits(bits)
+            if to > 0
+                last := t.shape.len() - 1
+                if t.shape[last] % bits != 0 or rb % (64 / to * bits / 8) != 0
+                    return Fail(msg: "{name}: rows of {t.shape[last]} words do not hold whole groups of {bits}-bit weights")
+                o.op = INK_WIDE
+                o.bits = bits
+                o.low = mlx_low(bits, cut)
+                o.shape[last] = t.shape[last] * to / bits
+                o.out = rb / bits * to
+            outs.push(o)
+            continue
+        fps.add(base)
+        s := h["{base}.scales"]
+        o.so = s.off
+        o.sb = s.nbytes / rows
+        mut cols := 2 * rb
+        if rb == 32 * o.sb
+            cols = rb
+            o.op = INK_MX
+            o.dtype = "BF16"
+            o.out = 2 * cols
+        elif rb == 16 * o.sb
+            o.op = INK_M4
+            # A single row is read as a vector.
+            o.dtype = if rows == 1 then "BF16" else "MXFP4"
+            o.out = if rows == 1 then 2 * cols else 17 * o.sb
+        elif rb == 8 * o.sb
+            o.op = INK_NV
+            if g := h.get("{base}.global_scale")
+                o.gs = [v / 2688.0 for v in floats_of(d, bf16_table(), g, name)?]
+            # Only the experts' down matrices take zeros after a row
+            # (`Moe.dpad`).
+            whole := cols % 256 == 0 or cols % 64 == 0 and t.shape.len() == 3 and (base.ends_with(".down_proj") or base.ends_with(".fc2"))
+            o1 := o
+            n := (rows + 255) / 256
+            fit := [whole and rows > 1 and ink_nv_fits([d], o1, i * 256, rows.min((i + 1) * 256)) par for i in 0..n]
+            if not mixed and fit.all(|x| x)
+                o.dtype = "Q6_K"
+                o.out = (cols + 255) / 256 * 210
+            elif o.gs.is_empty()
+                o.dtype = "BF16"
+                o.out = 2 * cols
+            else
+                o.dtype = "F32"
+                o.out = 4 * cols
+        else
+            return Fail(msg: "{name}: rows of {rb} bytes with {o.sb} scales are not MXFP4, MXFP8 or NVFP4")
+        o.shape = t.shape
+        o.shape[t.shape.len() - 1] = if o.dtype == "Q6_K" then (cols + 255) / 256 * 256 else cols
+        outs.push(o)
+    if outs.any(|o| o.dtype == "Q6_K")
+        for i in 0..outs.len()
+            if usual.contains(outs[i].name)
+                outs[i].op = INK_F16
+                outs[i].dtype = "F16"
+    (outs, fps)
+
+## Whether F16 holds the BF16 numbers of `t`: none is 65,536 or more.
+fn fp_f16_holds(d bytes, t TensorInfo) bool
+    for i in 0..t.nbytes / 2
+        if (d.u16_le(t.off + 2 * i) & 0x7fff) >= 143 * 128
+            return false
+    true
+
+## The weights of the MLX file `d` at `path` (header `h`) with its small
+## floats written as above; none where it has none.
+fn mlx_fp_weights(path str, d bytes, h Map[str, TensorInfo], gs MlxGroups, cut bool) MlxWeights? ! Fail
+    if not h.keys().any(|k| k.ends_with(".scales") and mlx_fp_is(h, k.strip_suffix(".scales") else k))
+        return none
+    outs, fps := mlx_fp_plan(d, h, gs, cut)?
+    mut low := Map[str, int]()
+    for o in outs
+        if o.low != 4
+            low[(o.name.strip_suffix(".weight") else "")] = o.low
+    m := fs.metadata(path) else return Fail(msg: "cannot read {path}")
+    f := InkFile(ds: [d], h: Map[str, InkSrc](), used: Set[str](), outs: outs, by: Map[str, int]())
+    v, mapped := ink_file(f, if cut then "fph" else "fp", "{m.size}-{m.modified_ms}")?
+    MlxWeights(d: v, h: read_header(v)?, mapped: mapped, own: false, low: low, fp: fps)
+
+## The small-float matrix `src` of `h` as `name` in `g`, with its bias; one of
+## a single row (a shared expert's gate) as a vector.
+fn mlx_fp_put(mut g Gguf, d bytes, bf List[float], h Map[str, TensorInfo], src str, name str) ! Fail
+    r := need(h, "{src}.weight")?
+    if fp_rows(r) == 1
+        v := floats_of(d, bf, r, src)?
+        put_vec(mut g, "{name}.weight", v)
+    else
+        g.tensors["{name}.weight"] = r
+        g.names.push("{name}.weight")
+    if b := h.get("{src}.bias")
+        put_vec(mut g, "{name}.bias", floats_of(d, bf, b, src)?)
+
+## The stacked experts `src`.`st` as `{p}.ffn_gate_exps`, up and down; false
+## where they are not small floats.
+fn mlx_fp_experts(mut g Gguf, h Map[str, TensorInfo], fps Set[str], src str, st str, p str, n int) bool ! Fail
+    plain := h.contains("{src}.{st}.fc2.weight")
+    down := "{src}.{st}.{if plain then "fc2" else "down_proj"}"
+    if not fps.contains(down)
+        return false
+    parts := if plain then [("fc1", "up"), ("fc2", "down")] else [("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")]
+    for k in parts
+        r := need(h, "{src}.{st}.{k.0}.weight")?
+        if not fps.contains("{src}.{st}.{k.0}") or r.shape.len() != 3 or r.shape[0] != n
+            return Fail(msg: "{src}.{st}.{k.0}: expected {n} stacked matrices of small floats, as the others of the layer")
+        if h.contains("{src}.{st}.{k.0}.bias")
+            return Fail(msg: "{src}: experts with biases are not supported")
+        g.tensors["{p}.ffn_{k.1}_exps.weight"] = r
+        g.names.push("{p}.ffn_{k.1}_exps.weight")
+    # `moe_norm` reads the configuration's.
+    set_int(mut g, "mlx.fp_experts", 1)
+    true
+
+## Rows `a` to `b - 1` of the tensor `t` of the file.
+fn fp_cut(t TensorInfo, a int, b int) TensorInfo
+    rb := t.nbytes / fp_rows(t)
+    TensorInfo(dtype: t.dtype, shape: [b - a, t.shape[t.shape.len() - 1]], off: t.off + a * rb, nbytes: (b - a) * rb)
+
+## A matrix of each kind, `n` rows of 256 weights, as `ink_test_dir` lays a
+## directory: any bytes, scales near 1.
+fn fp_test_file() InkFile
+    code := |i int| ((i * 73 + i / 7 * 31 + 5) % 256).to_u8()
+    u8s := |v int, n int| [(v + i % 5).to_u8() for i in 0..n]
+    ink_test_dir([
+        ("a.weight", "U32", [4, 32], [code(i) for i in 0..512]),
+        ("a.scales", "U8", [4, 8], u8s(120, 32)),
+        ("b.weight", "U32", [4, 32], [code(i + 9) for i in 0..512]),
+        ("b.scales", "U8", [4, 16], u8s(52, 64)),
+        ("c.weight", "U32", [4, 32], [code(i + 3) & 119 for i in 0..512]),
+        ("c.scales", "U8", [4, 4], u8s(125, 16)),
+        ("visual.x", "BF16", [2], [0.to_u8() for _ in 0..4]),
+        ("n.weight", "BF16", [2], [0.to_u8(), 63.to_u8(), 0.to_u8(), 64.to_u8()]),
+        ("o.weight", "U32", [1, 32], [code(i + 5) for i in 0..128]),
+        ("o.scales", "U8", [1, 8], u8s(121, 8)),
+        # NVFP4 with rows of 192: no whole blocks.
+        ("w.weight", "U32", [2, 24], [code(i + 1) for i in 0..192]),
+        ("w.scales", "U8", [2, 12], u8s(44, 24)),
+    ])
+
+## Beside an NVFP4 matrix, one of 5-bit codes with BF16 scales: the codes
+## widen and the scales become F16. One F16 can't hold: no Q6_K.
+@test fn small_floats_beside_the_usual_kind() !
+    small := fp_test_file()
+    b := small.h["b.weight"].t
+    s := small.h["b.scales"].t
+    raw := small.ds[0]
+    list := |t TensorInfo| [raw[t.off + i] for i in 0..t.nbytes]
+    for top in [0x3f80, 0x47c0]
+        # Two rows of 64 codes, all 10101 and 01010 in turn; scales of 2^-7.
+        f := ink_test_dir([
+            ("b.weight", "U32", b.shape, list(b)),
+            ("b.scales", "U8", s.shape, list(s)),
+            ("z.weight", "U32", [2, 10], [[0x55, 0x55, 0x55, 0x55, 0x55][i % 5].to_u8() for i in 0..80]),
+            ("z.scales", "BF16", [2, 1], [0.to_u8(), 0x3c.to_u8(), 0.to_u8(), 0x3c.to_u8()]),
+            ("z.biases", "BF16", [2, 1], [(top & 255).to_u8(), (top >> 8).to_u8(), 0.to_u8(), 0.to_u8()]),
+        ])
+        d := f.ds[0]
+        mut h := Map[str, TensorInfo]()
+        for k, x in f.h
+            h[k] = x.t
+        gs := MlxGroups(group: 64, by: Map[str, int](), low: Map[str, int]())
+        outs, fps := mlx_fp_plan(d, h, gs, false)?
+        assert_eq(fps.len(), 1)
+        mut g := f
+        g.h = Map[str, InkSrc]()
+        g.outs = outs
+        v, _m := ink_file(g, "fp", "")?
+        o := read_header(v)?
+        fits := top == 0x3f80
+        assert_eq(o["b.weight"].dtype, if fits then "Q6_K" else "BF16")
+        assert_eq(o["z.scales"].dtype, if fits then "F16" else "BF16")
+        assert_eq(v.u16_le(o["z.scales"].off), if fits then 0x2000 else 0x3c00)
+        assert_eq(o["z.weight"].shape, [2, 16])
+        assert_eq([v.u8(o["z.weight"].off + i) for i in 0..4], [21, 10, 21, 10])
+
+@test fn small_floats_keep_their_values() !
+    f := fp_test_file()
+    d := f.ds[0]
+    mut h := Map[str, TensorInfo]()
+    for k, s in f.h
+        h[k] = s.t
+    gs := MlxGroups(group: 64, by: Map[str, int](), low: Map[str, int]())
+    outs, fps := mlx_fp_plan(d, h, gs, false)?
+    assert_eq(fps.len(), 5)
+    mut g := f
+    g.h = Map[str, InkSrc]()
+    g.outs = outs
+    v, _m := ink_file(g, "fp", "")?
+    o := read_header(v)?
+    assert(not o.contains("visual.x") and not o.contains("a.scales"))
+    assert_eq([o["{k}.weight"].dtype for k in ["a", "b", "c", "w", "n"]], ["MXFP4", "Q6_K", "BF16", "BF16", "BF16"])
+    e2m1 := |b int| NV_VALUES[b & 15].to_float() / 2.0
+    for k in ["a", "b", "c", "w", "o"]
+        t := o["{k}.weight"]
+        cols := t.shape[1]
+        q := h["{k}.weight"].off
+        s := h["{k}.scales"].off
+        for r in 0..t.shape[0]
+            mut row := List[float]()
+            if t.dtype == "BF16"
+                row = bf16_list(v, bf16_table(), t.off + 2 * r * cols, cols)
+            else
+                mut m := test_glin(t.off, t.shape[0], cols, if k == "a" then FMT_MXFP4 else FMT_Q6_K, 0, 0)
+                m.group = ggroup(m.fmt)
+                row = dequant_row(v, m, f16_table(), r)
+            for j in 0..cols
+                i := r * cols + j
+                want := if k == "c"
+                    e4m3(d.u8(q + i)) * 2.0.pow((d.u8(s + i / 32) - 127).to_float())
+                elif k == "a" or k == "o"
+                    e2m1(d.u8(q + i / 2) >> (4 * (i % 2))) * 2.0.pow((d.u8(s + i / 32) - 127).to_float())
+                else
+                    e2m1(d.u8(q + i / 2) >> (4 * (i % 2))) * e4m3(d.u8(s + i / 16))
+                assert_eq(row[j], want)

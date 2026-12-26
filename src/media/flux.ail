@@ -1,6 +1,6 @@
 # Text to image with the 4-step image model (`ail-llm flux`): a text encoder, a transformer run as
 # a flow-matching Euler sampler, and a VAE decoder, from the reference runner's 4-bit MLX folder
-# (text_encoder/, transformer/, vae/, tokenizer/), on the CPU.
+# (text_encoder/, transformer/, vae/, tokenizer/), on the CPU or with `--gpu` on the GPU.
 
 use llm
 
@@ -43,12 +43,17 @@ pub fn flux_run(
     verbose bool,
     gpu bool,
 ) List[f32] ! Fail
+    if gpu
+        done := flux_grun(model, ids, nreal, noise, lh, lw, steps, verbose) else err
+            io.eprint("{err.msg}; the picture is made on the CPU")
+            return flux_run(model, ids, nreal, noise, lh, lw, steps, verbose, false)
+        return done
     # Each stage in its own function, so its weights are garbage once it returns (an 8 GB machine
     # holds one stage's matrices at a time).
     t0 := time.mono_ns()
     pe := flux_encode(model, ids, nreal)?
     t1 := time.mono_ns()
-    lat := flux_denoise(model, pe, ids.len(), noise, lh, lw, steps, gpu)?
+    lat := flux_denoise(model, pe, ids.len(), noise, lh, lw, steps)?
     t2 := time.mono_ns()
     img := flux_decode(model, lat, lh, lw)?
     t3 := time.mono_ns()
@@ -92,15 +97,9 @@ fn flux_denoise(
     lh int,
     lw int,
     steps int,
-    gpu bool,
 ) List[f32] ! Fail
     nimg := lh * lw
     cs, sn := flux_rope_tables(flux_ids(ntxt, lh, lw), ntxt + nimg)
-    if gpu
-        done := flux_gdenoise(model, pe, ntxt, noise, nimg, steps, cs, sn) else err
-            io.eprint("{err.msg}; the picture's steps run on the CPU")
-            return flux_denoise(model, pe, ntxt, noise, lh, lw, steps, false)
-        return done
     m := flux_load_dit("{model}/transformer")?
     ctx := flux_dit_context(m, pe, ntxt)
     sig := flux_sigmas(nimg, steps)
@@ -111,26 +110,50 @@ fn flux_denoise(
         lat = [lat[j] + dt * v[j] for j in 0..lat.len()]
     lat
 
-## `flux_denoise` with the transformer's blocks on the GPU (`--gpu`).
-fn flux_gdenoise(
+## `flux_run` on the GPU (`--gpu`): the text encoder, the transformer and the VAE's decoder, each with its weights only while
+## it runs. One task reads the model's files ahead of them (AIL_FLUX_AHEAD=off: none).
+fn flux_grun(
     model str,
-    pe List[f32],
-    ntxt int,
+    ids List[int],
+    nreal int,
     noise List[f32],
-    nimg int,
+    lh int,
+    lw int,
     steps int,
-    cs List[f32],
-    sn List[f32],
+    verbose bool,
 ) List[f32] ! Fail
-    g := flux_gdit_open("{model}/transformer", ntxt, nimg, cs, sn)?
-    ctx := flux_dit_context(g.m, pe, ntxt)
-    sig := flux_sigmas(nimg, steps)
-    mut lat := noise
+    # The group is waited for on a failure too.
+    g := TaskGroup[int]()
+    if (env.get("AIL_FLUX_AHEAD") else "") != "off"
+        g.add(spawn adit_read_ahead(flux_ahead_spans(model)))
+    ntxt := ids.len()
+    nimg := lh * lw
+    t0 := time.mono_ns()
+    k := flux_gk_open(ntxt + nimg)?
+    t1 := time.mono_ns()
+    pe := flux_gencode(k, "{model}/text_encoder", ids, nreal)?
+    t2 := time.mono_ns()
+    cs, sn := flux_rope_tables(flux_ids(ntxt, lh, lw), ntxt + nimg)
+    sig := [s.to_f32() for s in flux_sigmas(nimg, steps)]
+    mut m := flux_gdit_open(k, "{model}/transformer", ntxt, nimg, steps, cs, sn)?
+    m.condition(pe, [s.to_float() * 1000.0 for s in sig[..steps]])?
+    pe.release()
+    flux_gput(m.lat, noise)
+    t3 := time.mono_ns()
     for i in 0..steps
-        v := flux_gdit_forward(g, lat, nimg, ctx, sig[i].to_f32().to_float() * 1000.0)?
-        dt := (sig[i + 1].to_f32() - sig[i].to_f32())
-        lat = [lat[j] + dt * v[j] for j in 0..lat.len()]
-    lat
+        t := time.mono_ns()
+        m.step(i, (sig[i + 1] - sig[i]).to_float())?
+        if verbose
+            io.eprint("[flux] step {i + 1} of {steps}: {time.since_ms(t)} ms")
+    lat := [v.to_f32() for v in m.lat.read_f32(nimg * 128)]
+    m.release()
+    t4 := time.mono_ns()
+    img := flux_gvae(k, "{model}/vae", lat, lh, lw)?
+    t5 := time.mono_ns()
+    if verbose
+        io.eprint("[flux] {k.how()}")
+        print("kernels {(t1 - t0) / 1000000} ms, text encoder {(t2 - t1) / 1000000} ms, transformer's weights {(t3 - t2) / 1000000} ms and {steps} steps {(t4 - t3) / 1000000} ms, VAE {(t5 - t4) / 1000000} ms")
+    img
 
 fn flux_decode(model str, lat List[f32], lh int, lw int) List[f32] ! Fail
     flux_vae_decode(flux_load_vae("{model}/vae")?, lat, lh, lw)
@@ -139,9 +162,10 @@ fn flux_decode(model str, lat List[f32], lh int, lw int) List[f32] ! Fail
 FLUX_TOKENS := 512
 
 ## The token ids of `prompt` as the reference runner gives them to the text encoder: the user turn
-## of the chat template with thinking off, cut at `FLUX_TOKENS`, then the padding token up to it.
+## of the chat template with thinking off, cut at `FLUX_TOKENS`, then the padding token up to it. With `room` not 0 the
+## padding stops at the first multiple of 32 that holds the prompt and is at least `room`.
 ## Returns the ids and how many are the prompt's.
-pub fn flux_tokens(model str, prompt str)(List[int], int) ! Fail
+pub fn flux_tokens(model str, prompt str, room int)(List[int], int) ! Fail
     tk := llm.load_tokenizer("{model}/tokenizer/tokenizer.json")?
     text := "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     mut ids := llm.encode(tk, text)
@@ -151,7 +175,8 @@ pub fn flux_tokens(model str, prompt str)(List[int], int) ! Fail
     pad := llm.encode(tk, "<|endoftext|>")
     if pad.len() != 1
         return Fail(msg: "{model}: the tokenizer has no <|endoftext|> token to pad with")
-    while ids.len() < FLUX_TOKENS
+    full := if room == 0 then FLUX_TOKENS else ((nreal.max(room) + 31) / 32 * 32).min(FLUX_TOKENS)
+    while ids.len() < full
         ids.push(pad[0])
     (ids, nreal)
 
@@ -170,7 +195,7 @@ pub fn flux_png(img List[f32], h int, w int) bytes ! Fail
         return Fail(msg: "image: {err.why}")
     png.encode(pic) else return Fail(msg: "cannot encode the PNG")
 
-## `ail-llm flux MODEL_DIR PROMPT [-o OUT.png] [--seed N] [--width W] [--height H] [--steps N] [--verbose]`.
+## `ail-llm flux MODEL_DIR PROMPT [-o OUT.png] [--seed N] [--width W] [--height H] [--steps N] [--text-tokens N] [--gpu] [--verbose]`.
 pub fn flux_cmd(args List[str]) List[str] ! Fail
     if args.len() < 3
         return Fail(msg: "flux needs MODEL_DIR and PROMPT")
@@ -183,6 +208,7 @@ pub fn flux_cmd(args List[str]) List[str] ! Fail
     mut steps := 4
     mut verbose := false
     mut gpu := false
+    mut room := 0
     mut i := 3
     while i < args.len()
         a := args[i]
@@ -206,6 +232,11 @@ pub fn flux_cmd(args List[str]) List[str] ! Fail
         elif a == "--steps"
             steps = v.to_int() else return Fail(msg: "--steps N")
             i += 1
+        elif a == "--text-tokens"
+            room = v.to_int() else 0
+            if room < 1 or room > FLUX_TOKENS
+                return Fail(msg: "--text-tokens N: 1 to {FLUX_TOKENS}")
+            i += 1
         elif a == "--verbose"
             verbose = true
         elif a == "--gpu"
@@ -218,7 +249,7 @@ pub fn flux_cmd(args List[str]) List[str] ! Fail
     if steps < 1
         return Fail(msg: "flux: --steps must be 1 or more")
     t0 := time.mono_ns()
-    toks := flux_tokens(model, prompt)?
+    toks := flux_tokens(model, prompt, room)?
     lh := h / 16
     lw := w / 16
     n := lh * lw
@@ -226,7 +257,8 @@ pub fn flux_cmd(args List[str]) List[str] ! Fail
     nz := flux_noise(seed, 128 * n)
     noise := [nz[c * n + t] for t in 0..n for c in 0..128]
     img := flux_run(model, toks.0, toks.1, noise, lh, lw, steps, verbose, gpu)?
-    fs.write_bytes(out, flux_png(img, h, w)?) else return Fail(msg: "cannot write {out}")
+    png := flux_png(img, h, w)?
+    fs.write_bytes(out, png) else return Fail(msg: "cannot write {out}")
     ["{out}: {w}x{h}, seed {seed}, {steps} steps, {(time.mono_ns() - t0) / 1000000} ms"]
 
 ## The shifted schedule of 4 steps for 256 image tokens, as the reference runner prints it.

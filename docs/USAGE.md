@@ -447,7 +447,7 @@ Qwen 4 MoE's (`qwen4_moe`) and Qwen4-Exp's (`qwen4_exp`) files run as llama.cpp'
 does (`src/llm/mlx_q4.ail`, `src/llm/q4x.ail`), in either layout they come in: the checkpoint's
 own, as mlx-vlm writes it (norms stored less 1, the n-gram table in equal shards), and mlx-lm's
 (a table a head). The n-gram table stays in the mapped file, a row read at a time. The predictor
-(`mtp.*`) and the vision tower are not read; weights may have 2 to 6 or 8 bits (below). Checked against
+(`mtp.*`) and the vision tower are not read; weights may have 1 to 6 or 8 bits (below). Checked against
 mlx-vlm 0.8.6 on tiny random models only: no published file fits the machine it was checked on.
 
 Gemma 2's files (`gemma2`) run with the window of every other layer (4,096 tokens), as in llama.cpp and
@@ -457,6 +457,9 @@ Gemma 4's files (`gemma4`, `gemma4_unified`, `gemma4_text`), with or without exp
 llama.cpp's `gemma4` does (`src/llm/mlx_gemma4.ail`); their vision and audio parts are not read.
 The table of per-layer embeddings (E2B, E4B) stays in the mapped file, a row read at a time.
 
+Gemma 3n's files (`gemma3n`) run as llama.cpp's `gemma3n` does (`src/llm/mlx_gemma3n.ail`,
+`src/llm/gemma3n.ail`); their vision and audio parts are not read.
+
 Mistral 3's files (`mistral3`, its vision tower not read, and `ministral3`) run as llama.cpp's
 `mistral3` does (`src/llm/mlx_mistral3.ail`), with YaRN's rotation. Past the original context
 (16,384 tokens for Ministral 3) the model scales its queries by a temperature of the position,
@@ -464,6 +467,62 @@ from MLX and GGUF files alike. Only the CPU does that, so `--gpu-ctx` may not pa
 
 Muse Glimmer's files (`muse_glimmer`, 1 and 1.5, the vision tower not read) run as llama.cpp's
 `muse-glimmer` does (`src/llm/mlx_glimmer.ail`, `src/llm/glimmer.ail`).
+
+Flint's files (`flint`, its own int4 export too, whose codes are stored as bytes), Nanbeige 4's (`nanbeige`, its
+layers run `num_loops` times over), Spark X2.5's and 2.6's (`spark2_5`), Mellum 2's (`mellum`) and Apertus'
+(`apertus`) are described in `src/llm/mlx_next.ail`. Qwen 3's files may have a YaRN rotation (Bonsai's 1-bit ones do).
+
+GLM 4's files (`glm4`), the text model of GLM 4.1V to 4.6V (`glm4v`, without its pictures), StarCoder 2's
+(`starcoder2`), Command R's and Aya's (`cohere`, but not those with query and key norms), Command R7B's (`cohere2`)
+and EXAONE 3's and 4's (`exaone`, `exaone4`) are described in `src/llm/mlx_older.ail`.
+
+Qwen 3.5 files with Hadamard-folded 2-bit weights (`prism_hadamard_qwen35`: Ternary Bonsai 2 and 2.5) run as the
+folded GGUF files do (`src/llm/mlx_fold.ail`), with one block size and one list of signs for each width.
+
+Directories with no quantization load as well, with every matrix in BF16, F16 or F32, read in place and run
+with the products of a GGUF file's F16 matrices: mlx-lm's `convert` without `-q`, and Hugging Face's original files
+of the plain decoders above and of Qwen 3.5 (several files: `join` first). They are larger and slower than 4-bit
+files. Refused by name: originals whose experts are stored one by one (mlx-lm's `convert` stacks them), files
+quantized by another tool, and Qwen 4, Inkling 2 and Mistral Large 5 directories with no quantization.
+
+Phi 3's, 3.5's and 4's files (`phi3`), Hunyuan's dense models' (`hunyuan_v1_dense`), LFM2's (`lfm2`,
+its mixture `lfm2_moe`, and the text of `lfm2_vl`) and LFM3's (`lfm3`, and the text of `lfm3_vl`) are described in
+`src/llm/mlx_small.ail`.
+Seed-OSS's files (`seed_oss`), OLMo 2's and 3's (`olmo2`, `olmo3`), ERNIE 4.5's and its mixture's (`ernie4_5`,
+`ernie4_5_moe`), SmolLM 3's (`smollm3`), GLM 4.5's to 4.7's (`glm4_moe`) and MiniMax M2's (`minimax`, `minimax_m2`)
+are described in `src/llm/mlx_plain.ail`. A directory with no `tokenizer.json` and a BPE `tokenizer.model` (ERNIE's)
+takes its tokens from that (`src/llm/tok_spm_file.ail`).
+Files with LongRoPE (Phi 3's, 3.5's and 4's long-context ones, GGUF and MLX; `src/llm/longrope.ail`) have two sets
+of rotation factors. A text of up to the original context (4,096 tokens) takes the short ones, a longer one the long
+ones at every position, as in Hugging Face. When a chat or an output grows past that length its text is read
+again once, so the next token waits for that; its numbers are then those of the whole text read at once, also for
+`serve`'s kept prompts. llama.cpp chooses by the size of its context instead (`-c`): it gives the same numbers with
+a context of 4,096 for short texts and a larger one for long texts. mlx-lm always takes the long ones, so its short texts
+may differ. `--gpu-token` holds at most the original context for these files; past it the CPU goes on.
+
+GLM 4.7 Flash's files (`glm4_moe_lite`) and DeepSeek 2's and 3's (`deepseek_v2`, `deepseek_v3`) run as
+llama.cpp's `deepseek2` does, with the heads' matrices stacked (`embed_q`, `unembed_out`) or in one
+(`kv_b_proj`); see `src/llm/mlx_mla.ail`. Unlike llama.cpp's graph, DeepSeek 3's picks its experts
+from its best groups (`n_group`), as mlx-lm and Hugging Face do; DeepSeek 2's larger model, whose
+groups are chosen otherwise, is refused. Laguna's files (`laguna`) with a gate a head are described in
+`src/llm/mlx_laguna.ail`. Their full layers rotate with YaRN's own magnitude, as mlx-lm and llama.cpp
+have it, whatever `attention_factor` says.
+
+Nemotron-H's files (`nemotron_h`, dense and its mixtures) and Granite 4.0's (`granitemoehybrid`) are
+described in `src/llm/mlx_ssm.ail`. mlx-lm limits the step of Granite's Mamba layers to at least 0.001
+where the configuration gives no limit; Hugging Face, llama.cpp and this program do not, so its text
+may differ.
+
+Ling 3's files (`bailing_hybrid`, the ones with `short_conv_kernel_size`) run as llama.cpp's
+`bailingmoe3` does (`src/llm/mlx_ling.ail`), in both layouts they come in: mlx-lm's names, and the older
+ones with `kv_b_proj` whole. The limits of the SwiGLU (`expert_swiglu_limit_list`, which Ling 3.1 flash has) are applied
+as llama.cpp does; mlx-lm 0.32.2 and the model's published code leave them out, so their text may differ. The draft layers (`mtp.*`)
+are not read. Ling 2.5, which has the same type and another attention, is refused.
+
+MiniMax M3's files (`minimax_m3_vl`, the text part) run as llama.cpp's `minimax-m3` does
+(`src/llm/mlx_mm3.ail`, `src/llm/mm3.ail`), its sparse attention among it. The vision tower and the
+projectors are not read. Join the published files' parts with `ail-llm join` first. Checked against
+mlx-lm 0.32.2 on tiny random models, and the published files' layouts; no published file has been run.
 
 Inkling 2's files (`inkling2`, `inkling2_loop`) run as llama.cpp's graphs of the same names do
 (`src/llm/mlx_inkling.ail`, `src/llm/inkling.ail`), from a directory of one file or several (no
@@ -475,12 +534,31 @@ the file (NVFP4 by 1.46 times, MXFP8 by 1.94). The vision tower and the draft he
 Checked against mlx-vlm 0.8.6 on tiny random models only, and the published files' layouts against
 the original checkpoint's numbers.
 
-MLX weights of 2, 3, 5 and 6 bits, in any model type and mixed freely in a file, are widened as the
-model loads (`src/llm/mlx_wide.ail`): 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
+NemoChonk's files (`mistral_large5`) as oMLX's quantizer writes them run as llama.cpp's graph does
+(`src/llm/mlx_nemo.ail`, `src/llm/nemo.ail`): a trunk of 4 or 8 bits and experts in MXFP4, whose
+values are kept, or in 4 or 8 bits. They too are written once more as the model loads, in about the
+file's size, and `AIL_LLM_WIDEN_CACHE` keeps that copy. The vision tower and the predictor (`mtp.*`)
+are not read. Experts of 3 bits and other quantizers' tensor names are refused by name. Checked
+against the GGUF path on tiny random models, and the published 4-bit file's layout against the
+original release's numbers; no published file has been run.
+
+MLX weights of 1, 2, 3, 5 and 6 bits, in any model type but those two and mixed freely in a file, are widened as the
+model loads (`src/llm/mlx_wide.ail`): 1, 2 and 3 bits to 4, 5 and 6 to 8, every value kept. The widened
 file takes the disk and the memory of a 4- or 8-bit one. It is a temporary file, or one kept for later loads
 in the directory `AIL_LLM_WIDEN_CACHE` names, or in memory with `AIL_LLM_WIDEN_MEM=1` or where the
 disk has no room. 5- and 6-bit weights keep their lowest 1 or 2 bits apart from the other 4, so
 `--act 8` rounds them about as it does 8-bit ones.
+Leave `--act 8` off for 1- and 2-bit weights (it is off unless given, in `serve` and the chat window too): their
+scales are large, so rounding the inputs shows; on a 2-bit file it changed the first token of 3 of 4 prompts.
+
+MLX's small floats (`quantization.mode` `mxfp4`, `mxfp8` or `nvfp4`) run in every model type whose
+4-bit files do, but for Qwen 4 (`src/llm/mlx_fp.ail`). The weights are written once more as the model
+loads, where the widened files above go and kept in the same way, every value the same: MXFP4 as
+GGUF's MXFP4 (1.0 times the file), NVFP4 as Q6_K (1.46 times) and MXFP8 as BF16 (1.94 times). Q6_K
+takes rows of whole blocks of 256; an NVFP4 matrix whose rows are not (Nemotron's 2,688) becomes BF16
+too, 3.5 times the file. Experts have to be stacked, as mlx-lm writes them. A file may also hold
+matrices of the usual kind, of 1 to 6 or 8 bits, widened as above; beside Q6_K their bf16 scales and
+biases become F16, and those below 2^-17 are rounded to a multiple of 2^-24.
 
 8-bit MLX matrices (whole files, or the ones mlx-lm keeps at 8 bits in a 4-bit mixture: the
 router, Granite's `o_proj` and `down_proj`) are read in place by the 4-bit kernels
@@ -637,6 +715,10 @@ read from a copy goes in other passes than one read from the start, so a near ti
 other way. On an M2, a 4B model and prompts of about 3,076 tokens that share 3,057 (2026-12-22): in `serve` the first
 token came after 12.4 s, 4.5 s for the second prompt and 0.11 to 0.16 s from the third on; started anew with
 `--prefix-file` (174 MB) a whole reply took 4.1 to 4.5 s from the third on, 16.1 s without.
+`serve --prefix-dir DIR` keeps such files for a server that is started again: once two prompts have parted after
+512 tokens or more, what they share is written after the answer (`src/llm/gq35_dir.ail`), and a new `serve` reads it
+from there at the first prompt that starts with it. Each kind of prompt has a file, six at most (the one used longest ago
+goes); use one directory for each model, since files made with other weights or `--gpu-token` precision are removed. It only saves time: without the directory the answers are the same.
 In greedy runs the device picks the next token's embedding row itself, so each step is
 committed while the one before it runs (`AIL_LLM_Q35_PIPE=0`: one at a time, as `chat` does).
 `AIL_LLM_Q35_STREAM="GU=8,4,4,1 HEAD=8,4,4,4"` sets `gemv_s`'s shape for some kinds of product
@@ -902,6 +984,20 @@ mode (the default with `--act 8`, `AIL_LLM_CPU_ATT=f32`) it runs on AIL's `atten
 block's tiles alike (the same bits); in the exact mode a prompt block's tiles use `scores_q8_0` and
 `mix_q8_0` with the same bits as one token at a time.
 
+A model with sliding-window layers (Gemma 2, 3 and 4, gpt-oss, EXAONE and others) keeps, on those layers,
+only the prompt's first 1,024 positions (4,096 in `serve`) and its last ones: the window and 256 before it. A
+query never reads the ones between, so the output is the same, in every form of the cache.
+`AIL_LLM_WIN_HEAD=N` sets the first positions kept, for `serve` with texts that share a longer beginning, and
+`AIL_LLM_WIN_HEAD=-1` keeps everything. In `serve`, a request that shares only a middle part of an earlier long text
+reads again from the first positions on. `--save-cache`, `--prefix-dir` and the GPU forms `--gpu-token`,
+`--gpu-layers` and `--gpu-moe` keep everything (`src/llm/winkv.ail`).
+
+DeepSeek V4 and V4.1 keep a history of their own, which takes `--kv i8` too where the keys and the indexer's keys
+are a multiple of 32 numbers (8 bits and one half-precision scale for each 32). On these the positions behind the
+window leave after each part of a prompt, and of every compressed block only its keys stay, packed in the cache's form
+(`src/llm/dshist.ail`). The output is the same. A request that goes back further than about 256 positions before the
+window reads its text again from the start; `AIL_LLM_WIN_HEAD=-1` keeps everything here too.
+
 Measured on the M2's CPU (1.5B MLX 4-bit, exact mode, prompt then decode tok/s, 2026-12-06):
 
 | prompt | f16 cache | `kf16` | `q8_0` |
@@ -1024,6 +1120,7 @@ few large outlier channels; smaller groups help, and keeping the keys in half pr
 leaves only the values' rounding, which moves the logits about as much as the f16 cache
 itself does. Hence `kf16` was the default until AIL's `q8_0` kernels made the half-memory
 form fast (2026-12-12, tables above); it stays the default for heads that `q8_0` does not fit.
+Its cost over a longer text, beside llama.cpp's own 8-bit cache: [QUALITY.md](QUALITY.md).
 
 ## 8-bit activations, an opt-in mode (`--act 8`)
 
@@ -1044,6 +1141,7 @@ holds five tokens, and larger blocks are as fast or faster on the float block ke
 What rounding takes from a group's inputs is known exactly (`sum(x) - sx * sum(xi)`), so
 the mode gives it back at the middle weight, 7.5; only each input's rounding error times
 its weight's distance from the middle is left. That cut the drift about 15 times.
+What it costs on each format, beside llama.cpp: [QUALITY.md](QUALITY.md).
 
 It is faster and it is not the reference any more: the logits move by about 0.4, so greedy
 output can leave the default's where two tokens are close. Inside the mode everything
@@ -1221,6 +1319,34 @@ prompt and whether top-1 agrees, then both modes' median prompt and decode speed
 Finally, inside the mode, it checks that lookup and a half-wrong `--draft` give the
 tokens of `--no-lookup`.
 
+## Scoring a text (`perplexity`)
+
+```sh
+ail-llm perplexity MODEL_DIR|FILE.gguf TEXT_FILE [-c N] [--chunks N] [--act 8|16|exact] [--q6 fast]
+    [--kv f16|f64|i8] [--stepwise] [--kl-divergence-base FILE [--kl-divergence]]
+```
+
+How well a model predicts a text, counted as llama.cpp's `llama-perplexity` counts it: the text is cut into chunks of
+`-c` tokens (512), each read from an empty cache with its first token replaced by BOS where the model has one, and every
+token of a chunk's second half is scored. `--chunks N` stops after N chunks. One line a chunk gives the running
+perplexity. Lower is better, and numbers compare only between runs over the same text, `-c` and tokenizer.
+
+`--kl-divergence-base FILE` also writes the log-probabilities of every scored position to FILE, and with
+`--kl-divergence` the run is compared with such a file instead: the text comes from the file, and the report gives the mean
+divergence from it, its largest values, and how often both runs' likeliest token is the same. FILE is in llama.cpp's
+format, so either program reads the other's. It holds two bytes a vocabulary entry a scored position: about 77 MB a
+chunk of 512 with 150,000 tokens of vocabulary.
+
+To see what a file and a mode cost, write FILE once from the full-precision model, then compare each:
+
+```sh
+ail-llm perplexity f16.gguf wiki.txt --chunks 8 --kl-divergence-base f16.kl
+ail-llm perplexity q4.gguf --kl-divergence-base f16.kl --kl-divergence --act 8
+```
+
+`--stepwise` reads the text a token at a time, as decoding does; `--q6 fast` always does, since only one-token steps use
+that mode. The numbers of every mode, beside llama.cpp's: [QUALITY.md](QUALITY.md).
+
 ## Task shape knobs (timing only, same bits)
 
 `AIL_LLM_TASKS=N` sets the rows a task of each product's parallel loop takes (`0`: 128),
@@ -1342,6 +1468,13 @@ A model can be one GGUF file in place of a model directory, in every command:
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```
+
+A file whose parts do not fit each other or its settings is refused as it loads, with the name of the part
+(`layer 1's ffn_down: 512 rows of 384, expected 256 of 384`), before anything is computed (src/llm/fit.ail).
+`python3 tools/fuzz/files.py BIN` damages small valid files at random and reports every load that ends in
+anything but an answer or such a message (`--base FILE.gguf...` starts from files of your own, `--kept` runs
+the smallest input of each thing it found); `python3 tools/fuzz/server.py BIN` sends a server malformed
+requests, stalled connections, long answers left unread and requests written to hurt.
 
 A model that comes in parts (llama.cpp's `gguf-split`) opens by the path of any of them: the others must
 lie beside it under their own names. The parts are mapped as one view; on Windows they are read into memory
@@ -1531,17 +1664,61 @@ against the Q4_0 widening: `--act 8` 9.1-9.8 -> 20.3-20.6 and 6.1-6.2 -> 18.0-19
 -> 8.2-8.6 and 3.5-3.9 -> 6.1, peak memory 3.85 -> 2.48 GB; llama.cpp on the same box: pp64 36,
 tg48 20.5. `tools/check.sh` all match; the tokens equal llama.cpp's.
 
-PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten as Q4_0, value for value
-(`ptq1_as_q4_0`), 72 bytes for the 28.
+PTQ1_0 matrices (28 bytes for 128 weights, a scale each) are rewritten value for value as TQ2_H,
+a form only for memory: 2-bit codes and the same scale, 34 bytes for the 28 (`src/llm/tq2h.ail`),
+so that a 27B file of 6 GB takes about 7. So are PQ2_0 ones (34 bytes, also a 2-bit code a weight),
+which only PrismML's fork of llama.cpp has (its Ternary Bonsai files). With `--act 8` they become
+Q4_0 instead (`ptq1_as_q4_0`, `bits_q4_0`), 72 bytes, whose kernels read a prompt about twice as
+fast, as long as the weights then fill no more than three quarters of the memory available
+(8 GiB where the system doesn't say). `AIL_LLM_PTQ=small` or `AIL_LLM_PTQ=q4_0` picks one of the
+two always; a run with weights on a GPU has Q4_0.
 
-The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0 the
-same way (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18, and so does PQ2_0 (34 bytes for 128,
-72 as Q4_0), which only PrismML's fork of llama.cpp has (its Ternary Bonsai files). NVFP4 matrices (36 bytes for 64
+The 1- and 2-bit types Q1_0 (18 bytes for 128 weights) and Q2_0 (18 bytes for 64) become Q4_0,
+value for value (`bits_q4_0`), 72 bytes for the 18 and 36 for the 18. NVFP4 matrices (36 bytes for 64
 weights) become Q6_K, 210 bytes for the 144 of 256 weights, value for value, and F8_E4M3 ones
 F16 (`src/llm/smallfp.ail`). The `.scale` tensor beside either (one number, one an expert or one a
 row) is multiplied into each block's scale (or F8_E4M3's weights) as they are rewritten, rounded to
 half precision. A matrix whose scales half precision can't hold becomes F32 instead, which takes
 more memory at load.
+
+The types of ROCmFPX and Super Roc files (`src/llm/rocmfp.ail`), which llama.cpp doesn't have, are
+rewritten the same way, value for value, with their `.scale` tensors: ROCmFP4 (GGUF type 101, 17
+bytes for 32 4-bit floats) as Q5_0, 22 bytes; its form with two scales (type 100, 18 bytes) as Q6_K,
+26.25 bytes, or F16 where Q6_K can't hold the scales; and the 8-bit one (type 103, 33 bytes) as Q8_0,
+34 bytes. So a 30B ROCmFP4 file of 15 GB takes about 20.
+
+ATX files (`src/llm/atx.ail`), made for the llamAmpere fork, store 16 rows together with their
+columns turned by a Hadamard matrix: GGUF types 116, 117 and 114 (3, 4 and 5 bits a weight), 129 and
+130 (3 and 4 bits with fewer scales) and 155 (2.5 bits) are read from overlapping 16-bit states, type
+131 (6.5 bits) from pairs of levels. The experts run from the file as they are, in both modes on the same
+kernels. The other matrices become Q8_0 as the file loads, value for value, and what reads the same
+inputs is turned with them, so a file with such matrices (Qwen 4's, not Inkling 2's) is written out
+once at each load. `AIL_LLM_ATX=q8_0` makes the experts Q8_0 too: about twice as fast to decode, for
+twice the memory or more.
+
+The dense Qwen 3.8 files (`src/llm/atx_dense.ail`) use types of 640, 512 or 128 columns a block: 126
+(1.75 bits a weight), 122 and 128 (2 bits), 118 and 125 (2.5 bits), 123 (3 bits) and 124 (4 bits), and
+111 and 112 (3 and 4 bits, 32 rows of 1024 columns a block). Where a file's 2-D ATX matrices would take
+over 4 GiB as Q8_0 they run from the file as they are, which needs only the file's own memory and is
+about four times slower; under that they become Q8_0 as above. `AIL_LLM_ATX=file` or `q8_0` chooses
+one for any size. Types 110 and 151 can't be read yet.
+
+VTQ and FITQ files (`src/llm/vtq.ail`), also of a fork of llama.cpp, keep 128 weights of a row with a
+half-precision scale, their columns turned by signs and a Hadamard matrix:
+
+| Bits a weight | 2 | 2.5 | 3 | 3.5 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| FITQ, GGUF type | 58 | 59 | 60 | 61 | 62 | 63 |
+| VTQ, GGUF type | 64 | 65 | 66 | 67 | 68 | 69 |
+| Bytes for 128 weights | 34 | 42 | 50 | 58 | 66 | 82 |
+
+Each product turns its own input, so nothing else in the model changes. The experts run from the file;
+the 2-D matrices are turned back and become Q8_0 as the file loads (rounded to 8 bits) unless they
+would take over 4 GiB, when they run from the file too, several times slower. `AIL_LLM_VTQ=file` or
+`q8_0` chooses for all of them. The layouts were worked out from the files against the models they
+were made from, not from the fork's code. These files also name some things in their own way, which
+`src/llm/vtq_names.ail` reads: Muse Glimmer's, Gemma 4's and Llama's settings, and NVFP4 scales called
+`.weight.scale2`.
 
 Under `AIL_LLM_TQ2=widen`, TQ1_0 and TQ2_0 experts are widened at load to Q2_K, value for
 value: each block's 2-bit codes are Q2_K's (TQ1_0's base-3 digits repacked into that order), every scale
@@ -1560,6 +1737,8 @@ read are let go, so a load never holds much more than the widened weights. A 1.5
 box (400-token prompt, 64 tokens): IQ3_S peaks at 1.5 GB instead of 4.2, IQ1_M 1.5 instead of
 3.7, Q5_0 1.8 instead of 5.6, TQ2_0 1.1 instead of 2.6, Q4_1 1.2 instead of 3.0, and the output
 is the same. Where a mapped file cannot be removed (Windows) the next load removes it.
+The file holds only the tensors that change; it is mapped behind the model's own file and the others
+stay there. On Windows, and with `AIL_LLM_WIDEN_WHOLE=1`, it holds the whole model as rewritten.
 So a load may write up to `AIL_LLM_WIDEN_MAX` MiB to that directory for a mixture's experts, and more
 for a larger file whose matrices widen: `TMPDIR` (`TEMP` on Windows) moves it to another disk, and
 `AIL_LLM_WIDEN=0` turns off the widening of IQ3_S, IQ4_NL and Q5_0. The file is written only when it
@@ -1622,6 +1801,44 @@ router twice (OLMoE decode -22%). It stays opt-in. In that over-memory case llam
 (`--repack 0`, mapped) gives prompt 4.4 / decode 2.2 tok/s against our 4.8 to 6.1 / 2.4 to 2.7.
 Mapping a file larger than memory and swap on Linux needs kksimp/ail PR 2797.
 
+### A mixture larger than memory
+
+When the mapped file is larger than the memory there is for it (on Linux `MemAvailable`, or the
+process's control group limit where that is lower), the CPU path changes three things
+(src/llm/moeread.ail). None changes a number.
+
+- Each layer asks the system for all its picked experts at once, as soon as the router has named
+  them, in pieces of 512 KiB. Page faults alone keep a few reads in flight, and a solid-state disk
+  gives several times more with many. `AIL_LLM_MOE_ASK=1` always asks, `0` never.
+- The file is not read ahead at the start (`AIL_LLM_AHEAD`): that pushed out pages in use.
+- A prompt goes in passes of 1,024 tokens where a third of the memory holds one, since each pass
+  reads nearly every expert once. `AIL_LLM_MOE_PASS=N` sets the tokens of a pass.
+
+Decode, with about half the file fitting (a control group limit and the rest of the memory held by
+another process; `--act 8`, `--no-lookup`, 4 threads, a prompt of about 220 tokens, cold cache, cloud x86,
+2026-12-23, medians of 3, llama.cpp 8e74468 with `--no-repack`, tok/s). The disk is shared, so these
+are for comparison within a row only:
+
+| model | file / memory | before | now | llama.cpp |
+|---|---|---|---|---|
+| OLMoE 1B-7B Q4_K_M | 4.2 / 2.2 GB | 4.1 | 5.9 | 2.4 |
+| gpt-oss 20B MXFP4 | 12.1 / 6 GB | 2.4 | 2.8 | 1.0 |
+| Qwen3 30B A3B Q4_K_M | 18.6 / 9.2 GB | 2.7 | 4.9 | 1.3 |
+
+MLX mixtures ask for each picked matrix's weights, scales and biases. OLMoE 1B-7B in MLX 4-bit
+(3.9 GB, the same limit of 2.2 GB, 32 tokens, medians of 3): decode 5.1 tok/s before, 8.0 now, a prompt of 223
+tokens 54 and 65 tok/s.
+
+OLMoE's prompt of 1,339 tokens took 41 and 24 s before, 22 and 17 s now (two pairs), and about
+300 MB more memory of its own.
+
+Tried and left out: asking for the next layer's guessed experts too (`AIL_LLM_MOE_PREFETCH=1`,
+`AIL_LLM_MOE_PF_N=5`) was no faster beyond the noise, nor was asking for the whole next layer in a
+prompt. Holding each layer's most picked experts in memory would read about a fifth less than Linux's own
+choice of pages does (picks of 400 tokens of OLMoE replayed through both rules), but
+means locking memory on a machine that is short of it. macOS and Windows keep the old behaviour:
+the hint does nothing on Windows and is untimed on macOS.
+
 ## State-space models (Mamba and its hybrids)
 
 GGUF files of `mamba`, `mamba2`, `jamba`, `granitehybrid` (Granite 4.0 H) and `falcon-h1` run
@@ -1646,7 +1863,8 @@ each `d` from 2^k to 2^(k+1) - 1. What that means:
   the scan of each state-space layer, each gated delta net and RWKV's wkv run a run at a
   time, a part of the heads a task over every token, with the state changed in place and
   only the states the cache can go back to kept (the run's last few, and its marks or
-  checkpoints). The same numbers as token by token. RWKV's and the gated delta net's
+  checkpoints). A prompt with a Mamba-2 layer goes so from 2 tokens, one with a Mamba-1
+  layer from 5, the others past one pass (`rec_run_min`, src/llm/prefill.ail). The same numbers as token by token. RWKV's and the gated delta net's
   states (and LFM2's histories) are cells the cache hands on, not copied each pass: before,
   every pass copied every layer's history of every position, so Qwen3.5 0.8B decoded 2.4
   tok/s after a 400-token prompt (14.4 now). Cloud x86-64, 4 cores, `--act 8`, prompts of
@@ -1728,10 +1946,16 @@ projections where it has them (`dense_2`, `dense_3`), then normalized.
 | `--gpu-layers exact` | the products on the GPU, the same bits as the CPU (below) |
 
 Each line of TEXT is embedded on its own (llama-embedding's default separator); with more
-than one, the lines show the first 16 numbers. Every text's tokens go through each product of
-a layer together (each text attends only within itself, at its own positions), so many texts
-in one call cost one pass over the weights per layer. The ids of each text go to standard error.
-Architectures: `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU), `modern-bert`
+than one, the lines show the first 16 numbers. The ids of each text go to standard error.
+Texts are sorted by length and packed into groups of about 128 tokens, a group a core
+(`src/llm/encf.ail`), so 100 texts in one call take far less time than 100 calls; the last
+few groups are dealt out evenly, or split over all cores when there are too few texts for
+that. Each text attends only within itself, at its own positions, so its vector does not
+depend on the others. A text of more tokens than the file's `context_length` is refused.
+`--exact` and `--gpu-layers` keep the older layer by layer path (`src/llm/enc.ail`), as does
+a matrix the fast one has no kernel for.
+Architectures: `qwen3` and `qwen2` files run as encoders (Qwen3-Embedding: causal, last
+token), `bert` (MiniLM, BGE), `nomic-bert`, `jina-bert-v2` (ALiBi, GeGLU), `modern-bert`
 (alternating local windows, its own rotation base for them), `t5encoder` and
 `gemma-embedding` (`src/llm/enc.ail`: one encoder with the norms after or before each block,
 LayerNorm or RMSNorm, learned positions, rotation, ALiBi or relative buckets, by the file's
@@ -1744,9 +1968,10 @@ and each vector against `llama-embedding`'s (cosine at least 0.9999), with
 
 llama.cpp rounds each product's inputs to its weights' format on the CPU (Q8_0 blocks for
 Q8_0 and the 4- and 5-bit formats, Q8_K for the K-quants, half precision for F16) and
-looks GELU up in a half-precision table; `embed` does the same by default
-([src/llm/llround.ail](../src/llm/llround.ail)), and `--exact` keeps the products exact.
-For a quantized file that rounding alone moves the vector by about 1e-4 in cosine, and
+looks GELU up in a half-precision table; `embed` rounds to 8 bits by default too, with this
+program's own `--act 8` rounding, and `--exact` keeps the products exact.
+For a quantized file that rounding alone moves the vector by 1e-4 to 5e-4 in cosine (a Q8_0
+file's vectors are as near its F16 file's as llama.cpp's own: nomic 0.99799 and 0.99800), and
 llama-embedding's own vectors move as much between its flash-attention settings, so
 the graph is checked exactly on the file's weights: `llama-quantize --allow-requantize
 IN OUT F32` writes them out as F32 for llama.cpp, and `LLAMA_MODEL=OUT
@@ -1772,6 +1997,21 @@ A batch is one upload of every token's packed inputs and one output buffer, the 
 them at offsets; on Vulkan, whose built-in kernels ignore those offsets at this AIL
 (kksimp/ail#2471), each chunk of five tokens has buffers of its own instead
 (`AIL_LLM_GPU_OFFS=1` takes the offsets there, for an AIL with the fix).
+
+### Reranking (`rerank`)
+
+`rerank` scores each line of a text as an answer to a query, best first, with a cross-encoder
+(`bge-reranker`, Jina's and ModernBERT's rerankers, Qwen3-Reranker): the score, the line's
+number from 0 and the line. The numbers are those of llama.cpp's rank pooling: the query and
+the document as one text, joined as llama-server joins them (or by the file's own `rerank`
+template), one token's state through the file's classification head.
+
+```sh
+./run.sh rerank bge-reranker-v2-m3-Q8_0.gguf "what is a panda?" "hi
+The giant panda is a bear species endemic to China."
+```
+
+`serve` answers both over HTTP and standard input: [Serve](#serve).
 
 ## Decision models (`decide`)
 
@@ -1951,7 +2191,8 @@ own pages, no copy). Where a device cannot run those kernels (a Vulkan device wi
 groups of 32 or 64 lanes), or with `AIL_LLM_WHISPER_GPU_W=f32`, the weights are widened to
 single precision at load, twice their size in the file (2.5 GB for 32 layers of 1,280).
 `AIL_LLM_WHISPER_GPU_W=half` reads them where they lie and also rounds the activations a product
-reads to half precision. Sums are
+reads to half precision. `AIL_LLM_WHISPER_GPU_W=split`, for an NVIDIA card's tensor cores, takes each
+activation as two halves, 22 of single precision's 24 bits, and is faster there. Sums are
 single precision in the GPU's order, so the numbers are not the CPU encoder's bits. A window the
 GPU fails runs on the CPU, with a line on standard error. `AIL_LLM_WHISPER_GPU_CHECK=1` also
 runs the CPU encoder on every window and prints how far apart they are. The attention
@@ -1972,6 +2213,22 @@ whose decoder fails on the GPU is decoded on the CPU, with a line on standard er
 `AIL_LLM_WHISPER_GPU_DEC=0` keeps the decoder on the CPU, and that is the default where the
 half-precision products cannot run: the single-precision product works through 128 tokens however
 few there are (`=1` runs it anyway). `AIL_LLM_WHISPER_GPU_ENC=0` keeps the encoder on the CPU.
+
+On Metal a step also checks guesses of the next tokens. Where a decode's last tokens (two or more, a time
+counting as any other time) were already in this window's text, in the window before or in an
+earlier try at this window, the tokens that followed there go into the same pass, as many as matched and at
+most 7. Those the decode picks itself save a step each, the rest are dropped, so the text is
+the one a token a step gives. It pays where a chorus or a loop repeats and
+does nothing for plain speech. `AIL_LLM_WHISPER_DRAFT=N` allows at most N guesses, 0 none, and turns them on elsewhere.
+The GPU there does not wait for the CPU between steps either: it picks the likeliest token itself and
+starts on it while the CPU applies Whisper's rules to the same numbers; where the CPU picks another, that pass
+is run again. On an M2 the two take 90 s of a song from 14.6 to 11.8 s, with the same words and times. `AIL_LLM_WHISPER_AHEAD=0` turns this off, `=1` turns it on elsewhere.
+`AIL_LLM_WHISPER_GPU_MUL=R,TMxTN` runs the products of the encoder and of a step with several tokens on
+Metal kernels of their own ([src/media/whisper_gpu_mul.ail](../src/media/whisper_gpu_mul.ail)) in place of
+`std.gpu.dense`'s, in the shapes given (`2,32x32`: 2 rows
+a threadgroup for a few tokens, tiles of 32 tokens by 32 rows for a window), and `=2,32x32p` also puts the
+encoder's matrices in the order its tiles read them, a second copy of them in memory (1.2 GB for 32 layers of 1,280).
+On an M2 a matrix product for 2 to 4 tokens takes about as long as for one.
 
 Greedy decoding takes one token a step through `decode_tok1`
 ([src/media/whisper_dec.ail](../src/media/whisper_dec.ail)): each decoder layer's matrices,
@@ -2004,7 +2261,8 @@ only change the time. On the synthetic 1.5B-shaped model (4 cloud cores, under l
 tokens with a right draft took 12.6 s against 30.9 s, and 25.2 s with a draft right for
 the first half. A block has a fixed cost of several steps today, so a caller's draft goes
 in blocks of 32 tokens and up, while a draft from repeats rides in the lanes of one pass
-over the weights: the chosen token and up to 4 drafted ones (7 with `--act 8`), with one
+over the weights: the chosen token and up to 4 drafted ones (15 with `--act 8`, 31 for a
+mixture of experts there), with one
 head pass for all of them ([src/llm/spec.ail](../src/llm/spec.ail)). With half-precision
 scales (or a bf16 file's copies, above) such a pass folds every matrix's sums in AIL's
 `rows_u4i8` for all its tokens in one call (the expressions and order of the fold it
@@ -2014,21 +2272,27 @@ replaces, so the same bits; bf16 scales without copies keep the fold in `scale_r
 Repeats are found through an index of every 3 tokens of the prompt and output, and of
 reference text that is drafted from but never fed, so it costs no prompt time:
 `--draft-file FILE` (repeatable; server: `--draft-file` at start and `"draft_files": [PATH..]`
-in a request), such as the project's other files or the file before an edit. After a draft
+in a request, over HTTP only where the server was started with `--allow-draft-files`), such as the project's other files or the file before an edit. After a draft
 is chosen whole the next one follows the same place; when the model leaves it for a token
 or two (a rename, an inserted word) drafting finds the place again a few tokens on and
 learns what the model wrote instead, so later drafts from there carry the new name.
 `ail-llm replay MODEL_DIR PROMPT --out "IDS" [--draft-file FILE]... [--trace]` replays
 drafting over the ids of a plain run without the model: passes, drafted and chosen tokens,
 and an estimate of the passes' cost (`--no-resync`: drafting as before the index).
+`AIL_LLM_PASS_COSTS=2:138,4:215,8:345,16:590` weighs a machine's own costs, as a run's
+`pass costs:` line gives them, in place of the table's.
 
 How much of a guess from repeats to feed is an expected gain: draft `d` tokens when
-`(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps, where `p` comes
+`(1 + p + ... + p^d)` beats the cost of a pass of `1 + d` tokens in steps by 15% (less is
+within the error of the chances, and plain prose then loses nothing), where `p` comes
 from the match length (a match of 16 tokens is a copy) and the record of recent guesses,
 drafted or not, and the costs are timed on the machine as it runs, from the passes fed
 (a table is only the prior; the costs are cached by model, mode and threads; a size not
 timed twice in the run, or not for 64 passes, is weighed 15% cheaper, so a size read too
-dear is fed and timed again; every 64th likely guess left out for dear passes is fed too).
+dear is fed and timed again; with `--act 8` cached costs are trusted from the start, a
+reading of one size moves those that share its lanes, 5 to 8, 9 to 16 and 17 to 32, and
+stderr shows the largest of each; every 64th likely guess left out for dear passes is fed
+too).
 `AIL_LLM_TIME_PASSES=new` starts from the table, `0` also keeps no cache, `bench` times
 every size up front. Drafts from shorter matches may lose at most 2% of the tokens chosen
 and two steps, net, over a generation. `./run.sh draftbench MODEL_DIR [N] [--reps R] [--act 8]` runs 14 editor
@@ -2052,8 +2316,8 @@ the best decode tok/s counts; the drafted and plain runs must give the same ids.
 | 1.5B Q8_0 | 23.5-25.8 | 23.6-24.6 | 13.9-14.6 | 14.7-20.8 |
 | 1B Q4_K_M | 39.0-46.6 | 39.6-40.2 | 23.8-25.4 | 24.8-29.0 |
 
-Drafts add up to 16% (new code) and lose at most 3% (chat). That box is compute-bound at
-decode (llama.cpp: 6.2, 11.0 and 20.7 tok/s at 1, 2 and 4 threads), so a drafted token
+(Older than drafts of 15 and 31 tokens.) Drafts add up to 16% (new code) and lose at most
+3% (chat). That box is compute-bound at decode (llama.cpp: 6.2, 11.0 and 20.7 tok/s at 1, 2 and 4 threads), so a drafted token
 costs its share of the kernels' integer work: a pass of 2 tokens costs 1.56 steps, 4
 tokens 2.2-2.3, 5 to 8 about 3.2 (the kernels' lanes come in 4, 8 and 16), against
 llama.cpp's own batches of 2, 4 and 8 at 1.25, 1.84 and 2.74 of its slower step. Running a
@@ -2062,6 +2326,11 @@ mode a pass of 2 costs 2 to 3 steps (Q4_K_M) and 4.5 (Q8_0, whose three planes h
 multi-token kernel), so the timed costs keep drafts to long copies there. A history of
 earlier outputs as reference text, replayed over the 18 draftbench and defaultbench prompts
 with the other 17 outputs, came out level (-4% to +10% a prompt), so it is not kept.
+
+`python3 tools/draftbench/taskbench.py BIN MODEL.gguf --template chatml --server LLAMA_SERVER -- --act 8`
+compares the default task by task (edits, summaries with quotes, JSON from a table, prose as
+the control; `tools/draftbench/tasks/`) with `--no-lookup` and with `llama-server`'s n-gram
+settings; `--base OLD_BIN` adds an older build.
 
 Drafts also come from the output's form ([src/llm/forms.ail](../src/llm/forms.ail)), with
 the same policy and a record and loss budget of their own, and only with drafts on
@@ -2416,7 +2685,9 @@ With `"stream": true` the answer comes as Server-Sent Events, in the OpenAI form
 line with the next piece of `choices[0].text` after each pass, a last one with
 `finish_reason`, `ids` and `usage`, then `data: [DONE]`. A request whose client leaves is
 stopped at the next piece, and a client that reads nothing for 2 seconds while its socket is
-full is dropped.
+full is dropped. A client that reads slowly or not at all holds up nobody else: what a stream
+has past its first 16 KB (some 80 tokens), and every other answer longer than that, a task of
+its own writes, which looks for new text every 15 ms.
 
 One JSON object per line on standard input:
 
@@ -2433,7 +2704,22 @@ names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the 
 come from `generation_config.json`; `"sample": true` samples with those defaults alone (the
 command line's `--sample`). `"stepwise": true` feeds the prompt one token at a time (the same
 cache and logits; the default is the server's `--stepwise`), and `"helper": false` keeps the
-`--helper` model out of the request. With `--http ADDR` the same engine answers
+`--helper` model out of the request.
+
+OpenAI's and llama.cpp's sampling members work too, and each makes the request sample unless
+`temperature` is 0: `presence_penalty` and `frequency_penalty` come off a token's logit once and
+once a use, over the last `repeat_last_n` tokens (64; 20 with `"sample_order": "mlx"`; -1 for
+all), and `logit_bias` adds to the logits of the tokens it names, by id or by text (`{"id": bias}`
+or `[[id or text, bias], ..]`, `false` bans one). `"ignore_eos": true` goes on to `max_tokens`. A
+member that is null counts as not named.
+
+`"logprobs": N` (chat: `"logprobs": true, "top_logprobs": N`) gives each output token's
+`{"id", "token", "bytes", "logprob"}` and those of the N likeliest in `choices[0].logprobs.content`,
+of the model's own probabilities (before bias, penalties and temperature); a stream has them in the
+event of the text they made. Such a request computes every logit, on the CPU, and drafts as others
+do.
+
+With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
 
@@ -2445,9 +2731,55 @@ template, by rendering a turn whose parts are known (`src/llm/calls.ail`), so a 
 code. A call of a tool the request doesn't have stays in `content`. With `"stream": true` thoughts
 and content come as `chat.completion.chunk` events while they are written, held back only where a
 marker may have begun, and each call whole at the end (`--gpu-token` sends all of it at the end).
-`tool_choice` may be `auto` or `none`: nothing makes the model call a tool. Send the message back
-in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
+`tool_choice` may be `auto`, `none`, `required` (the answer must call a tool), a function or
+`allowed_tools`; `"parallel_tool_calls": false` allows a forced answer one call only. Send the
+message back in `messages` with the tool's result (`{"role": "tool", "tool_call_id", "content"}`) for the next
 turn.
+
+An answer can be bound to a form, and then every token follows it (`src/llm/grammar.ail`):
+
+| Member | The output is |
+|---|---|
+| `"response_format": {"type": "json_object"}` | a JSON object |
+| `"response_format": {"type": "json_schema", "json_schema": {"schema": {..}}}` | JSON of that schema (`src/llm/schema.ail`): objects with their keys in the schema's order, arrays and tuples, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `$ref` in the same document, the lengths of strings and arrays, the bounds of integers, `pattern`, and the formats `date`, `time`, `date-time` and `uuid` |
+| `"json_schema": {..}` | the same, llama-server's name for it |
+| `"grammar": "root ::= .."` | what a GBNF grammar allows (llama.cpp's notation, without its rules on token ids) |
+| `"tool_choice": "required"` | a call of one of the `tools`, its arguments of the tool's schema, in the markers of the model's own chat template |
+
+In a chat the model may think first, and the form binds what comes after the thought; `grammar`
+binds the whole text. The model picks as always and picks again only when the form refuses the
+token, so a bound answer decodes about as fast as a free one, with drafts, sampling and shared
+passes. An answer cut off by `max_tokens` is not whole JSON. What a schema says beyond the list
+above (the bounds of a `number`, `multipleOf`, `uniqueItems`, a `pattern` with a look-ahead) is not
+enforced, as in llama.cpp.
+
+These routes answer as llama.cpp's server does (`tools/apicheck.py BIN LLAMA_SERVER MODEL.gguf`
+compares the two), all but the last at once, also while a prompt is being read:
+
+| Route | Answer |
+|---|---|
+| `GET /health` | `{"status": "ok"}` once the model is loaded |
+| `GET /v1/models` | the model's name, with its vocabulary, context and width in `meta` |
+| `POST /tokenize` | `{"tokens": [..]}` of `content` (a text, or a list of texts and token ids). `"add_special": true` adds the tokens the model's prompts start and end with, `"parse_special": false` takes a control token's text as plain text, `"with_pieces": true` gives `{"id", "piece"}`, the piece as bytes when they are not whole characters |
+| `POST /detokenize` | `{"content": ".."}` of `tokens` |
+| `POST /apply-template` | `{"prompt": ".."}`, the text a chat request's `messages` and `tools` make |
+
+An embedding model or a reranker gets a server of its own (`src/serve/serve_embed.ail`), with
+llama-server's routes, answers and errors:
+
+| route | request | answer |
+|---|---|---|
+| `POST /v1/embeddings` | `input`: a text, token ids, or a list of either; `encoding_format`: `float` or `base64` | `data[].embedding`, `usage` |
+| `POST /embedding`, `/embeddings` | `input` or `content`, `embd_normalize` | `[{index, embedding: [[..]]}]` |
+| `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` | `query`, `documents` (or `texts`), `top_n` | `results[].index`, `relevance_score`, best first |
+| `GET /health`, `GET /v1/models`, `POST /tokenize`, `/detokenize` | as below | as below |
+
+The texts of all waiting requests go through the model together, up to 16,384 tokens a pass.
+One request may ask for 4,194,304 tokens and for vectors of 33,554,432 numbers together (32,768
+vectors of 1,024); a larger one gets status 400 and has to come in parts.
+Over standard input a line is the body of `/v1/embeddings` (or `/v1/rerank` for a reranker)
+with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes `--http`,
+`--hello` and `--act exact` (exact products, as `embed --exact`).
 
 The server takes the command line's model flags, at startup, for every request:
 
@@ -2456,7 +2788,7 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
     [--bf16-fold kernel|ail] [--full-head] [--stepwise]
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
     [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh [--gpu-ctx N]]
-    [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--ahead N]
+    [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--allow-draft-files] [--ahead N]
     [--helper MODEL_DIR|mtp [--helper-k K] [--helper-p P] [--helper-threads N]
         [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
     [--hello] [--cancel-file PATH]
@@ -2497,6 +2829,12 @@ the silence context at that step, `cover_noise_strength` starts the schedule par
 `repainting_start`/`end` keep the source outside the region (latents and samples).
 Models are picked from `--models` by each file's `general.architecture`, as acestep.cpp does.
 
+A run of several tracks (several requests, or a request's `synth_batch_size` seeds) does the text side of every request
+first, then every track's DiT steps, then every track's audio, so the DiT is loaded once and a request's text side is
+made once for all its seeds. The source and the reference audio are encoded once a run, and only once where both are the
+same audio, as when a piece of a song is made again in its own sound. Each file has the bytes of a run of its own.
+The files are written once every track's latents are made.
+
 | option | what it does |
 |---|---|
 | `--request R.json...` | one or more requests |
@@ -2504,8 +2842,26 @@ Models are picked from `--models` by each file's `general.architecture`, as aces
 | `--ref-audio WAV` | reference audio for the timbre |
 | `--vae-chunk N`, `--vae-overlap N` | the VAE's tiles in latent frames (1024, 64) |
 | `--device CPU\|MTL0` | anything but CPU puts the DiT's products on the GPU (`ace-dit --gpu`); where no GPU can be opened, or it lacks the kernels, a line on standard error says so and the song is made on the CPU |
+| `--parts` | each window of audio written as the VAE decodes it, so it can be played before the song is finished (below) |
 | `--dump DIR` | acestep.cpp's dumps: `noise.bin`, `context.bin`, `enc_hidden.bin`, `dit_output.bin` |
 | `--act f32\|8` | the text side's products (encoders, detokenizer): `f32`, the default, in single precision, near what acestep.cpp's Metal build does; `8` rounds their inputs to 8 bits as its CPU build does. The DiT is not changed by it: 8-bit activations on the CPU, single precision on the GPU. `--exact`, the old name of `f32`, is still accepted |
+| `--predict-steps` | part of a long schedule's steps predicted instead of run: see the music DiT's option below. Off by default; it changes the song slightly |
+
+With `--parts`, `NAME0.part0.wav`, `NAME0.part1.wav`... are written beside the request while the
+VAE decodes, and each has a line on standard error once the file is whole:
+
+```
+[Part] 0 start=0 samples=245760 gain=1.000000 ms=21043 path=NAME0.part0.wav
+[Parts] final gain 0.997719
+```
+
+`start` and `samples` are in frames at 48 kHz; the parts follow each other with no overlap and cover
+the song. The first part is about 5 s of audio. With several tracks in a run the parts come after the DiT has made
+every track's latents. `NAME0.wav` is the same bytes as without `--parts`. Its
+level is set from the whole song, which the early parts can't know: each part has the gain of the audio
+decoded so far, never above 1 and never above the part before. A part times `final gain / gain` has the
+finished file's level (within one 16-bit step, where nothing clips). Lines and files come once a
+request and batch entry; a song the GPU fails on is decoded again on the CPU and writes its parts again.
 
 `--no-fa`, `--no-batch-cfg`, `--clamp-fp16` and `--adapters` are accepted and ignored. Not
 yet: MP3 output (`output_format` must be `wav16`, `wav24` or `wav32`), adapters, solvers
@@ -2549,10 +2905,12 @@ the text encoder computes, and a small GPU job takes the DiT's pages over before
 one song to the next, so without it the condition encoder and the first step wait for the disk page by page.
 M2, medians of 5 runs each: a 30 s song 15.4 -> 13.0 s, first step 2.1-2.4 -> 0.53-0.55 s, same bytes, peak memory 1.69 GB. `AIL_ACE_GPU_WARM=off` turns it off.
 
-With `--device MTL0` the text, lyric and timbre encoders and the detokenizer run on the GPU too, each stack whole
-([src/llm/enc_gpu.ail](../src/llm/enc_gpu.ail)); `ace-front --device MTL0` runs them alone. Products are in single
+The text, lyric and timbre encoders and the detokenizer can run on the GPU too, each stack whole
+([src/llm/enc_gpu.ail](../src/llm/enc_gpu.ail)): `AIL_ACE_ENC_GPU=on` with `--device MTL0`. It is off by default, because on
+a Mac with 8 GB they pushed other programs into swap (0.4 to 1.1 GB for a 30 s song; two whole songs with the encoders on the CPU added none).
+`ace-front --device MTL0` runs them alone. Products are in single
 precision. `--act 8`, a GPU without the kernels or a failed run leaves them on the CPU, with a note.
-`AIL_ACE_ENC_GPU` takes words: `off` (the CPU), `x` (products with half-precision inputs), `plain` (attention with
+`AIL_ACE_ENC_GPU` takes words: `on` (all), `text` (the encoders), `detok` (the detokenizer), `off` (the CPU, also for `ace-front`), `x` (products with half-precision inputs), `plain` (attention with
 keys and values in single precision), `prof` (each stack's time).
 
 ## The music DiT (`ace-dit`)
@@ -2580,7 +2938,35 @@ so the two compare file by file.
 | `--noise-only` | write that noise and stop |
 | `--cover-steps N` | cover mode's switch: from step N on, the context `context_switch.bin` (and the encoder states `enc_switch.bin` where the dump has it) in place of the cover ones, the null pass unchanged (`AditSwitch`) |
 | `--exact` | activations in single precision (default: 8-bit, as acestep.cpp's Q8_0 products quantize them): 30 s turbo result within 40.9 dB of the f32 forward (8-bit and acestep.cpp: 15.8 dB), about 4x slower |
-| `--gpu` | the layers' Q8_0 products on the GPU (`src/media/ace_dit_gpu.ail`: std.gpu's batched float product, matrices mapped from the file, f32 activations); norms, attention and the sampler stay on the CPU. Needs an AIL with Q8_0 in `quant.gemm_k_pipeline` |
+| `--gpu` | a step's passes on the GPU from the latents to the velocity (`src/media/ace_dit_gfull.ail`: matrices mapped from the file, f32 activations); the timestep embeddings (made once a song), the guidance and the sampler stay on the CPU. Where those kernels don't build, the layers' Q8_0 products alone (`ace_dit_gpu.ail`). `AIL_ACE_GPU_SPLIT=1` prints each step's time before, in and after the GPU's work. `AIL_ACE_GPU_COOP="mm attn"` takes the products and the attention on an NVIDIA card's tensor cores, which no GPU has run yet |
+| `--predict-steps` | of a schedule of 20 steps or more, run the model for the first third of the steps, then for fewer and fewer (25 of 50), and take the others' velocities from the last two runs (`src/media/ace_dit_predict.ail`); see below |
+
+**Predicted steps.** With guidance 7 and 50 steps, 25 runs of the model in place of 50. Between runs the velocity follows
+the line through the last two; the part guidance multiplies follows its own line less far. After each run the steps
+predicted before it are taken again with velocities between the two runs, which costs no run. How far the final latents
+are from the same song with every step run, computed with a PyTorch forward of the same weights (bf16 products; 30 s
+songs, some from three different starting noises):
+
+| song | predicted steps |
+|---|---|
+| pop | 31.0, 28.3, 29.3 dB |
+| rap | 32.1, 27.3, 30.9 dB |
+| ambient piano | 33.6, 35.3, 32.7 dB |
+| jazz trio, string quartet | 32.6, 34.1 dB |
+| house, reggae | 31.3, 33.9 dB |
+| country, metal | 25.9, 22.8 dB |
+| punk rock, 60 s | 32.4 dB |
+| country, 3 min | 30.4 dB |
+| covers: folk from pop, metal from rap (with a switch halfway) | 32.2, 28.3 dB |
+| repaints: 10 s of pop, 10 s of ambient piano | 22.2, 21.2 dB |
+
+A list of 22 runs that left out more of the early steps averaged 25.9 dB on the 20 shorter songs, 16.5 on the worst. A list
+that follows each song's own prediction errors did about as well as this one for the same number of runs (29.0 dB, 22.1 on the worst; this one 29.9 and 21.2).
+
+For scale: changing the starting noise by one part in a thousand moves the rap song to 26.7 dB and the ambient one to
+37.6; single precision in place of bf16 products moves the pop song to 15.2. Fewer steps in place of predicted ones make
+another song: 25 steps are 4.8 dB from 50. So does predicting from the start: every second null-condition pass left out
+from the first step on gives 4.7 dB.
 
 A step is 24 layers: AdaLN from the timestep, self-attention (rope, 16 query heads over 8
 key heads, every other layer a window of 128 frames either side), cross-attention to the
@@ -2683,7 +3069,15 @@ The inputs and outputs are there twice: while the device runs a segment, the CPU
 next one's input, puts it in line and turns the one before's output into samples (one
 complex FFT for both channels, the spectrograms turned frame by frame on the device).
 
-On Metal every product with weights is `dmg_mm` (`src/media/demucs_gpu_simd.ail`): 8 x 8
+On Metal most products run over packed weights (`src/media/demucs_gpu_pack.ail`): each threadgroup is one
+SIMD group that makes 32 positions by 32 rows, its inputs and weights straight from the device, with no
+threadgroup memory. The weights are packed once at load. A product ends in what follows it where that needs
+no pass of its own: GELU, a gated unit, the scaled sum onto the residual. Keys and values are written in the
+fragments the attention reads, so it has no threadgroup memory either. A residual branch's widening
+product, 8 times as many numbers as it is made from and twice its layer's, is made twice and never stored: once for the mean and
+deviation of each line, once for the norm, gate and scaled sum onto the layer.
+
+The other products (few filters, or channels that are no multiple of 8) are `dmg_mm` (`src/media/demucs_gpu_simd.ail`): 8 x 8
 SIMD-group fragments over a tile of 64 keys by 64, 32 or 16 heads, the shape of MLX's
 `BlockMMA`, with a 2-D key, so the strided, dilated and 3x3 convolutions read their taps with
 zero padding straight from channels-last activations and the transposed convolutions are
@@ -2695,7 +3089,12 @@ norm and the adds are plain kernels, four numbers a thread where the channels al
 weights are the file's halves, activations f32; values that die inside a layer share buffers
 by role. A segment that fails on the device runs on the CPU.
 
-- `AIL_DEMUCS_GPU` takes words, to compare: `plain` (the kernels without SIMD groups), `half`
+- `AIL_DEMUCS_GPU` takes words, to compare. For the packed kernels: `loose` (none of them), `nocv` (not the
+  convolutions), `wide` (the residual branches' widest layer stored, as below), `fl` (not the attention), `kv16` (keys and values in half precision), `hid16` (the
+  feed-forward step's inner numbers in half precision), `winN` (that step `N` tokens at a time), `trN` and `nbN` (the
+  attention's rows of 8 a SIMD group, 1 to 4, and its fragments of 8 positions a block, 2 or 4; 2 of each unless given), `panN` (the
+  products' strips of 32 rows a pass over all positions, 4 unless given, 0 all).
+  For the others: `plain` (the kernels without SIMD groups), `half`
   (the products' keys rounded to halves in the tile), `pf` (a step's loads ahead of the
   step before's products), `ftr1` (attention's rows a SIMD group: 8, not 16), `fbk16`, `fbk64`
   (its positions a block, not 32; `fbk64` is too big for an M2). On an M2 (four rounds, 180 s) `pf ftr1`,
@@ -2704,7 +3103,7 @@ by role. A segment that fails on the device runs on the CPU.
   658 MB, the same output bytes (on an M2 the peak memory footprint falls from 1.93 to 1.53 GB).
 - `DM_PROF=1` prints the load's parts, each segment's times (input, device, wait, output) and the
   stems' writing, `DM_PROF=kernels` also the device time of one segment by kernel, each job run alone.
-- `tools/media/demucs_gpu_sim.sh` runs the two Metal kernels as C++ against a
+- `tools/media/demucs_gpu_sim.sh` and `tools/media/demucs_pack_sim.sh` run the Metal kernels as C++ against a
   double-precision reference on any host, for every shape of product the network has.
 
 Against the CPU path on Mesa's lavapipe (a CPU Vulkan driver, `AIL_GPU=vulkan`: the plain
@@ -2733,7 +3132,7 @@ time and then across the bands (8 heads of 16, rotary positions, gated output, G
 feed-forward), a final norm, and a mask per band that multiplies the input spectrum.
 
 ```sh
-./run.sh dereverb MODEL.onnx voice.wav dry.wav
+./run.sh dereverb MODEL.onnx voice.wav dry.wav [--gpu]
 ```
 
 The audio is processed as the engine does (`neural_dereverb`): each channel padded by 4.35 s
@@ -2754,6 +3153,16 @@ Speed on 4 x86-64 cores (AVX-512, a shared cloud machine, 2026-12-22), a 6 s voi
 21.8-30.7 s and 2.2 GB for the engine on onnxruntime. Most of what is left is the dense
 product kernel, which works in 256-bit registers.
 
+`--gpu` (`src/media/dereverb_gpu.ail`) runs the network on the GPU, from each band's columns of
+the spectrum to each band's mask; the STFT, the mask and the inverse STFT stay on the CPU, and
+without a GPU that takes the kernels (or when it fails) the CPU path runs, with a line on standard
+error. On Metal the products take the file's half-precision weights, packed ahead into the order the
+SIMD groups read them (`src/media/packed_gpu.ail`; `AIL_AUDIO_GPU=dense`: `std.gpu.dense`, not packed); elsewhere,
+or with `AIL_AUDIO_GPU=plain`, they are `std.gpu.conv`'s plain product in single precision. The sums
+are in the GPU's order: on Mesa's lavapipe (a CPU Vulkan driver) a 6 s voice comes out at 110 dB
+SNR against the CPU path. On an 8 GB M2 (2026-12-24, medians of three rounds in turn) a 20 s voice takes 9.8 s with
+`--gpu` against 27.1 s on the CPU (`dense` 10.6 s, `plain` 13.5 s), with a peak footprint of 907 against 603 MB, and
+comes out at 139 dB against the CPU path.
 
 ## Voice conversion (`seedvc`)
 
@@ -2769,6 +3178,7 @@ Its five networks are read from one single-precision safetensors file that
 ./run.sh seedvc convert seedvc.safetensors source.wav reference.wav out.wav [--steps 30] [--shift 0] [--seed 0] [--gpu]
 ./run.sh seedvc run seedvc.safetensors jobs.json [--gpu]   # the engine's worker (vc_run.py's jobs file)
 ./run.sh seedvc sim seedvc.safetensors reference.wav a.wav [b.wav ...]   # voice match (vc_sim.py): {"sims": [...]}
+./run.sh seedvc train seedvc.safetensors job.json [--gpu]   # fine-tuning on one voice (vc_train.py's job file)
 ```
 
 `DIT.pth` is the converter's checkpoint (`net.cfm`, `net.length_regulator`; a fine-tuned one
@@ -2855,6 +3265,26 @@ A whole step of a 6 s clip takes 4.5 s there (10.5 s before 2026-12-22): 1.7 s f
 the content encoder, which always runs a whole 30 s window, and 1.3 s for the trainer. The training loads no vocoder,
 packs the diffusion transformer once, lets the pitch tracker go after the clips are read and keeps the content
 encoder's packed weights between steps: a run peaks at 3.9 GB (4.7 GB before). `SV_PROF=1` prints each step's parts.
+
+With the real weights and 12 clips of 5 to 29 s (one LibriSpeech speaker, 10.9 s on average; 2026-12-23, the same 4
+cores) a step takes 7.8 s on average: 2.9 s for the other voice's sound, 1.6 s for its content, 1.5 s forward, 1.5 s
+backward. `tools/media/seedvc_step_ref.py` times the reference's step in PyTorch on the same clips with the real
+weights, all but the tone-color converter: 4.0 s (the speech encoder twice, 0.9 s each, since the reference reads the
+clip's own content, pitch and speaker style again every step; pitch 0.4 s; forward 0.9 s; backward 0.6 s; the update
+0.1 s). A product alone is close: `mm32_conv` over 1,600 tokens of 768 by 2,048 rows runs at 205-230 GMAC/s on the
+four cores, PyTorch's at 240-270.
+
+`ail-llm seedvc train WEIGHTS JOB.json --gpu` (or `"gpu": true` in the job) runs two parts on the system's GPU, as the
+reference trains on it: the speech encoder (`seedvc_content_gpu.ail`, up once for the run: the clips' own content
+and every step's other voice) and the estimator's frozen layers (`SvGpu.low`: the layers below the trainable ones
+in one pass, their last state and the skips the trainable layers take read back). The tone-color converter, the
+trainable layers, their gradients and the update stay on the CPU. A device that cannot run them, or a pass that fails
+(`SV_GPU_FAIL=content`, `SV_GPU_FAIL=dit` to try it), goes back to the CPU with a line on stderr; the last line says
+`"gpu": true` when either part ran there. The device's sums are f32 in its own order, over half-precision weights where
+its products read those, so the losses are not the CPU run's bits. On Mesa's lavapipe (single precision, real
+weights, one 5 s clip, 11 steps) the smoothed loss is 0.43428455 against the CPU's 0.43428460, and no trained weight
+ends more than 1.5e-5 from the CPU run's (the largest move in 11 steps is 1.1e-4). `SV_GPU_CHECK=1` prints how far
+each window's content is from the CPU's (114-116 dB there). Not timed on a real GPU yet.
 `tools/media/seedvc_random.py` writes random checkpoints of every part at the real
 shapes for testing where the real ones are not at hand.
 
@@ -2896,8 +3326,15 @@ weights rounded to half precision and rearranged on the device (240 MB). On an M
 takes 508 ms with them and 704 ms with `std.gpu.dense`'s (`SV_GPU_PACK=0`), with the same output
 (2026-12-22). `SV_GPU_HALF=1` takes `std.gpu.dense`'s with inputs in half precision too;
 elsewhere, or with `SV_GPU_W=f32`, they are `std.gpu.conv`'s over single-precision ones (480 MB).
-On Metal the attention is `std.gpu`'s flash attention over half-precision keys and values;
-`SV_GPU_ATT=f32` takes the single-precision one, which other devices always use. `convert` and
+Two of the packed products end in what follows them: the queries, keys and values are turned and written in the
+fragments the attention reads, and the gated unit is multiplied out. The attention is then one SIMD group a threadgroup that
+reads everything from the device. `SV_GPU_FUSE` changes this: `0` for none of it, or words, `att glu t2 b2` unless given
+(`att` the attention, `glu` the gated unit, `tN` and `bN` the attention's rows of 8 queries, 1 to 4, and fragments of 8 positions a
+block, 2 or 4; `xh`, `qh` and `vh` half precision for the products' inputs, the queries, and the keys and values in
+the attention). On a quiet M2 (2026-12-24, three pairs in turn) a pass over a 10 s clip takes 466 ms, 507 with `0`; the diffusion of a
+whole conversion 14.4 s and 15.6 s; the footprint is 1.24 and 1.31 GB; the waveforms are 56.7 dB apart, and with `glu` alone the same.
+Without `att` the attention on Metal is `std.gpu`'s flash attention over half-precision keys and values;
+`SV_GPU_ATT=f32` takes the single-precision one, which other devices always use (`SV_GPU_FUSE=0 SV_GPU_ATT=f32` on Metal). `convert` and
 `run` put the vocoder (below), the content encoder, the pitch tracker and the length regulator on
 the same device. `SV_PROF=gpu` runs the last pass again with each job alone and prints the
 device time of each kind of job. A window
@@ -2987,11 +3424,14 @@ whole, 100.4 dB pieces against PyTorch `float32`):
 
 `--gpu` on `convert` and `run` puts the vocoder on the GPU too (`src/media/seedvc_voc_gpu.ail`:
 Metal, Vulkan or CUDA through AIL's `std.gpu`); without it nothing changes. Each convolution, the
-upsampling ones included, is one job of a windowed product. On Metal that is the music VAE's SIMD-group kernel
-([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, which every
-width of the network fills. `SV_GPU_MM` changes it: `96` for 96-channel tiles, `pf` to issue loads early (slower on an M2),
-`half` for weights rounded to half precision (59 dB from PyTorch instead of 95, and no faster on an M2; half their memory),
-`conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
+upsampling ones included, is one job of a windowed product. On Metal that is `av_pk`
+([pconv_gpu.ail](../src/media/pconv_gpu.ail)) over weights packed once at load. `SV_GPU_SLICE=6000000` runs each of
+the six stages in windows of its rows whose layers take about that many bytes: the same samples, 1-20% slower on an M2, with a
+sixth less memory. `SV_GPU_MM` changes the product: `packed` and
+a tile in 8 x 8 fragments (`packed 4x4`; 3 of rows by 6 of channels otherwise) or `half` for weights rounded to half precision
+(59 dB from PyTorch instead of 95; half their memory), `mm` for the music VAE encoder's kernel
+([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, `96` for that with
+96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
 64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
 device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
@@ -3001,14 +3441,13 @@ gives the vocoder pieces of 384 frames (`SV_GPU_PIECE`, 100 MB of layers) in pla
 worked out twice, and the seams are fewer (in PyTorch, 96-frame pieces are 51 dB from the clip vocoded whole, 288 are 58
 and 432 are 64).
 
-| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_mm` | `std.gpu.conv` before |
-|---|---|---|
-| the clip whole | 2.25 s | 4.14 s |
-| in 96-frame pieces | 2.91 s | 5.34 s |
-| inside `convert --gpu`, 30 steps | 2.55 s | 5.35 s |
-| peak of that conversion | 1,398 MB | 1,388 MB |
+| vocoder, 10 s clip, Apple M2 (10 GPU cores) | `av_pk` | `av_mm` | `std.gpu.conv` |
+|---|---|---|---|
+| the clip whole | 1.27 s | 2.24 s | 4.14 s |
+| in 96-frame pieces | 1.59 s | 2.89 s | 5.34 s |
+| peak of the process | 889 MB | 821 MB | about 800 MB |
 
-(Medians of 3; 94.7 dB from PyTorch. Inside a conversion the pieces are of 384 frames now, 96 before.)
+(Medians of 3; 94.6 dB from PyTorch. Inside `convert --gpu` it took 2.55 s with `av_mm`; `av_pk` has not been timed there.)
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
@@ -3099,7 +3538,7 @@ from its PyTorch file by `pt2st` (below; no Python); the tokenizer is the folder
 
 ```sh
 ./run.sh pt2st MODEL_DIR/pytorch_model.bin MODEL_DIR/model.safetensors   # once
-./run.sh clap MODEL_DIR song.wav [--prompts prompts.json]
+./run.sh clap MODEL_DIR song.wav [--prompts prompts.json] [--gpu]
 ```
 
 It prints the engine's JSON line: up to three 10 s clips (at 20, 45 and 70 % of a song longer
@@ -3124,6 +3563,14 @@ Speed on 4 x86-64 cores (AVX-512), three clips: the whole run 2.3-2.5 s, PyTorch
 (1.3 s limited to AVX2); the audio side 1.2 s, PyTorch 0.49-0.64 s (0.62-0.76 s with AVX2),
 where the gap is the thin products of the first stages (128 and 256 inputs a token). Peak
 memory 0.97 GB, PyTorch 1.25 GB.
+
+`--gpu` (`src/media/clap_gpu.ail`) runs both encoders on the GPU; the features, the embeddings and
+the two projection heads stay on the CPU, and it falls back to the CPU path as `dereverb --gpu` does.
+Metal takes the products in half precision, packed as for `dereverb --gpu`; elsewhere and with `AIL_AUDIO_GPU=plain`
+in single. On lavapipe (single precision) every score is within 7e-7 of the CPU path's and the JSON
+is the same on two test songs. On an M2 in half precision the tags and effects are the CPU path's on two clips and no
+score moves by more than 0.01; after a warm-up a 25 s clip takes 0.29 s and a 75 s clip 0.36 s (`dense` 0.30 and 0.38 s).
+
 ## Word alignment (`fa-serve`)
 
 `fa-serve` is the music engine's fine word aligner (`engine/fa.py`; `src/media/w2v.ail`,
@@ -3163,7 +3610,8 @@ On the CPU every number between two steps is a single, and every product is one 
 (type.bytes.103) that reads its input where it lies. The convolutions are the same product: a
 window's taps are one row of it, so no window is copied out. The weights are packed once at load
 into panels of 16 rows, a few at a time, and their file pages given back (`fs.drop`), so they are
-in memory once. A task takes 48 rows by 256 outputs. The first convolution's group norm is over
+in memory once; a layer's queries, keys and values are one product. A task takes up to 48 rows by
+256 outputs, and the steps write into a few lists in turn, so none is cleared for each step. The first convolution's group norm is over
 time, so its blocks of 256 frames are made again for each pass of the norm instead of keeping the
 whole output, and the last pass takes a block straight through the second convolution. Attention
 is one fused pass a head (`attend_full_f32`). GELU uses a rational erf in vector lanes (Eigen's
@@ -3178,17 +3626,19 @@ within the reference's 0.001 rounding.
 
 `--gpu` ([src/media/w2v_gpu.ail](../src/media/w2v_gpu.ail)) runs the whole model on the system's GPU
 through `std.gpu` (Metal, Vulkan or CUDA), from the 16 kHz samples to the letters' scores; the softmax and
-the alignment stay on the CPU. Where no GPU can be opened, a line on standard error says so and the CPU does it all. The first convolution's output is made in parts and never held whole, since
-its norm is over the window. On Metal the products, the convolutions but the first, and the attention run on
-the SIMD-group kernels of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), with the weights in
-half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
+the alignment stay on the CPU. Where no GPU can be opened, a line on standard error says so and the CPU does it all. The first convolution's output is never held whole, since its
+norm is over the window: one kernel makes and sums it, and one norms it. On Metal the products and the convolutions
+but the first run on the packed kernels of [src/media/packed_gpu.ail](../src/media/packed_gpu.ail)
+(`AIL_W2V_GPU=nopack`: on those of [src/media/demucs_gpu_simd.ail](../src/media/demucs_gpu_simd.ail), as the
+attention does), with the weights in half precision (the scores move by about 0.001 at root mean square) and everything else in single. On another
 device, with `AIL_W2V_GPU=plain`, or where those kernels do not compile, `std.gpu`'s plain ones run with the
 file's own singles. The CPU's panels are not made. A window the GPU fails runs on the CPU, with a line on
 standard error, and so do all after it: the GPU is not asked again, and the CPU's model is loaded once.
 `AIL_W2V_GPU=fail3` fails the third window to test that. `AIL_W2V_PROF=1` prints the load, `AIL_W2V_PROF=gpu` runs each job alone and prints where a
 window's time goes. `AIL_W2V_GPU=pf` issues a step's loads ahead (slower on an M2).
 
-M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off, which takes another 6-7% off the alignment):
+M2, medians of 3, against PyTorch 2.10 on its CPU (before `pf` was turned off and the products were packed: the
+alignment now takes 1.38 and 1.08 s, medians of 5):
 
 | clip | `--gpu`: align, whole run, peak memory | PyTorch |
 |---|---|---|
@@ -3257,20 +3707,33 @@ On an RTX 3070 (CUDA, Linux under WSL2) with AIL's 128 x 128 conv tiles (kksimp/
 decodes in 5.48 s (acestep.cpp's CUDA build: 5.84 s for the whole run, load included; our CPU path on 12 cores:
 64 s), 106 dB from the CPU path.
 
-On Metal the product is `av_mm` (`src/media/acevae_gpu_simd.ail`) instead: the same jobs in 8 x 8 SIMD-group fragments,
-32 keys by 128 heads a tile (64 by 16 for the last conv). The weights stay the file's own BF16 numbers, half the device memory
+On Metal the product is `av_pk` (`src/media/pconv_gpu.ail`): 8 x 8 SIMD-group fragments, 32 keys by 32 heads a
+SIMD group, over weights packed once at load, with no threadgroup memory. A conv writes the snake of its sums, so each is
+computed once (`src/media/acevae_gpu_pk.ail`). And a block runs in windows of its rows whose layers take about 8 MB each
+(`AIL_VAE_GPU_SLICE` sets the bytes, 0 for whole layers) and stay in the GPU's cache; only a block's output is ever whole. A
+window makes 39 rows a side more than it keeps, the reach of the block's convs, so the audio is the same to the bit.
+The encoder does the same: a window starts at the conv that makes a block's rows and ends at the snake its downsampler reads,
+and of the last conv's 128 heads only the 64 of the mean are computed.
+`tools/media/pconv_gpu_sim.sh` checks the kernels as C++ against double precision on any host.
+
+With `AIL_VAE_GPU_MM` set to a tile the product is `av_mm`
+(`src/media/acevae_gpu_simd.ail`): the same jobs over whole layers, 32 keys by 128 heads a tile (64 by 16 for the last conv).
+With either the weights stay the file's own BF16 numbers, half the device memory
 (162 instead of 322 MB), and the weight norm's scale is a factor beside them: of a head's sum, or for a transposed conv
 of the input channel, so nothing is rounded. `AIL_VAE_GPU_MM` takes another tile (`64x64`, `64x128`, `32x64`; with `pf` a
 step's loads are issued early, 15-32% slower there) or `conv` for `std.gpu.conv`. `tools/media/avae_gpu_sim.sh` checks the kernel as C++
 against double precision on any host.
 
-| Apple M2, 10 GPU cores | `std.gpu.conv` | `av_mm` | CPU |
+| Apple M2, 10 GPU cores | `av_pk` | `av_mm` | `std.gpu.conv` |
 |---|---|---|---|
-| decode 30 s | 5.23 s, 1,371 MB | 3.52 s, 1,210 MB | |
-| decode 180 s | 31.6 s, 1,451 MB | 21.4 s, 1,280 MB | |
-| encode 30 s | 5.38 s, 1,119 MB | 3.66 s, 975 MB | 28.3 s, 1,146 MB |
+| decode 30 s | 1.72 s, 655 MB | 3.66 s, 1,212 MB | 5.23 s, 1,371 MB |
+| decode 180 s | 10.5 s, 778 MB | 22.1 s, 1,285 MB | 31.6 s, 1,451 MB |
+| encode 30 s | 1.75 s, 790 MB | 3.76 s, 965 MB | 5.38 s, 1,119 MB |
+| encode 180 s | 10.4 s, 910 MB | 22.6 s, 1,071 MB | not timed |
 
-(The middle run of 3; decode 180 s 2, the CPU 1. Weights loaded before; peak is the whole process.) `av_mm`'s audio is 112 dB from
+The CPU encodes 30 s in 28.3 s.
+(The middle run of 3, 180 s the mean of 2; the last column on another day. Weights loaded before; peak is the whole process.)
+`av_pk`'s audio is 118 dB and its latents 98 dB from `av_mm`'s, whose audio is 112 dB from
 `std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
@@ -3320,10 +3783,11 @@ gives the reference runner's picture.
 | `--seed N` | the noise's seed (0) |
 | `--size N` | a square picture N wide (1024); `--width W --height H` for others, multiples of 16 |
 | `--steps N` | sampler steps (4, the model's) |
+| `--text-tokens N` | pad the prompt to N tokens and no fewer than it needs, in steps of 32 (512, the reference's): less work a step, another picture |
 | `--verbose` | each stage's time |
-| `--gpu` | the transformer's steps on the GPU; where no GPU can be opened, a line on standard error says so and the CPU does them |
+| `--gpu` | every stage on the GPU (below); where no GPU can be opened, a line on standard error says so and the CPU does them |
 
-The 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
+On the CPU the 4-bit matrices are repacked once at load as Q4_0 blocks (MLX's `s * q + b` is
 `s * (q - 8) + (b + 8 * s)`; the second part is a product of the inputs' group sums), so the
 products run on AIL's Q4_0 kernels. The transformer's inputs are 8-bit a block of 32; the text
 encoder's are 16-bit (two digit planes): with 8-bit inputs its padding tokens, which the
@@ -3336,6 +3800,24 @@ text encoder's taps 60-90 dB SNR, one transformer step 36.5 dB, the VAE 41 dB, t
 picture 31.9 dB 8-bit PSNR. Speed on 4 x86-64 cores at 256x256: 111 s (text encoder 23 s,
 four steps 82 s, VAE 5 s), peak 3.1 GB; PyTorch with bfloat16 weights limited to AVX2 480 s
 (text encoder 56 s, four steps 420 s, VAE 3 s), and 23 s with the box's AMX units.
+
+`--gpu` (`src/media/flux_gk.ail` and the `flux_*gpu.ail` files) runs every stage on the GPU, on Metal with 4-bit matrices
+unpacked once a product in the transformer, std.gpu's MLX-shaped product (`gemm_x`) in the other stages, and flash attention, each stage's weights there only while it runs. The text encoder
+uses a layer once, so two sets of buffers take turns: one is filled from the file while the other computes. The
+transformer's first step loads each block while the ones before it compute. With a `GemmX` shape the transformer runs its MLPs 512 tokens at a time (packed: all at once); the VAE runs its convolutions (Winograd F(4x4, 3x3), as `esrgan --gpu`) in
+strips, so at 1024x1024 the buffers beside the weights stay near half a gigabyte for the transformer and 1.2 GB for
+the VAE. On an NVIDIA card's tensor cores the transformer unpacks each 4-bit matrix once a product and takes all tokens at
+once, with about 0.1 GB more of buffers. Where no GPU can be opened, or a stage fails on it, a line on standard error says so and the CPU makes the
+picture. A task reads the model's files ahead of the stages (`AIL_FLUX_AHEAD=off`: none). Where a file keeps its
+matrices on 16 bytes Metal reads the file's own pages; where not, they are copied once.
+
+| variable | what it does |
+|---|---|
+| `AIL_FLUX_GEMM` | the transformer's 4-bit product: on Metal `packed` with the kilobytes of a panel's tokens, `h` for half fragments (`packed 4096 h`, the default there): `src/media/flux_packed.ail`, which unpacks a matrix once a product; or a shape of std.gpu's `GemmX` (`64 64 32 hmma nopf`, which the text encoder and the VAE take); `u4f` for the older one; on tensor cores `32` for tiles of 32 tokens, not 64 |
+| `AIL_FLUX_ATT=half` | on tensor cores, the attention's queries and weights rounded to half precision: faster, less exact |
+| `AIL_WINO_MUL` | the convolutions' product here and in `esrgan --gpu`: `plain`, or a SIMD-group tile (on Metal `64 64 16` here and `64 32 16` in the upscaler by default; `src/media/wino_simd.ail`); an NVIDIA card takes tensor cores unless it is `plain` |
+| `AIL_FLUX_GPU_PLAIN=1` | plain kernels for the products and the attention, as on a device without 32-lane SIMD groups; slow, for checking (`whole`: with the transformer's work in the order of the tensor cores) |
+| `AIL_FLUX_PROF=1` | the VAE's memory; `gpu`: what each kind of kernel took on the device, run one at a time |
 
 ## Picture upscaling (`esrgan`)
 
@@ -3358,7 +3840,7 @@ build/ail-llm esrgan path/to/models/realesrgan-x4plus cover.png cover4x.png --gp
 picture's: the 3x3 convolutions are Winograd F(4x4, 3x3) in halves with f32 products, and each feature map of a
 dense block is transformed once for all the convolutions that read it. It runs RRDBNet x4 models (the `x4plus` files)
 and says so for any other. A 1024x1024 picture takes 0.53 GB on the device. `AIL_ESRGAN_GPU_F32=1` keeps every number in
-f32 (twice the memory), to compare. `--stored` writes the PNG uncompressed: a 4096x4096 picture takes seconds to
+f32 (twice the memory), to compare. `AIL_ESRGAN_PROF=gpu` runs a job at a time and says what each kernel took. `--stored` writes the PNG uncompressed: a 4096x4096 picture takes seconds to
 compress, which is wasted when the caller reads it back and deletes it.
 
 Against the reference program on the CPU's Vulkan (lavapipe, `-t 64`) on its 220x220 sample:
@@ -3377,15 +3859,23 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | name | meaning |
 |---|---|
 | `ace-synth-gpu` | `ace-synth --device MTL0` runs the whole step and the decoder on the GPU and gives its buffers back (#498: a 30 s and a 180 s Draft both peaked at 1.7 GB on an M2). Earlier builds take `--device MTL0` too, but a 30 s Draft peaked at 12 GB |
+| `ace-synth-parts` | `ace-synth --parts` writes each decoded window as it is made, with a `[Part]` line for each |
+| `clap-gpu` | `clap --gpu` |
 | `demucs-gpu` | `demucs --gpu` |
+| `dereverb-gpu` | `dereverb --gpu` |
 | `esrgan-gpu` | `esrgan --gpu` |
 | `esrgan-stored` | `esrgan --stored` |
 | `fa-serve-gpu` | `fa-serve --gpu` |
+| `flux-gpu` | `flux --gpu` runs the text encoder and the VAE on the GPU too, not only the transformer |
 | `q35-greedy` | `--gpu-token q35` answers a greedy request (`--temp 0`, the default) in `--chat` and `serve`. Earlier builds answer token 0 (`!!!!`) every time; sampled requests (`--temp` above 0) and `ail-llm q35` were right |
 | `q35-prefix-file` | `--prefix-file` with `--gpu-token q35`, to keep a prompt's start between runs |
 | `q35-serve-starts` | `serve --gpu-token q35` goes on from where two prompts part, and keeps the starts of several kinds |
 | `seedvc-gpu` | `seedvc run --gpu` |
+| `serve-prefix-dir` | `serve --gpu-token q35 --prefix-dir DIR`, to keep the starts of prompts between runs of `serve` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `serve-grammar` | `serve`: `response_format`, `json_schema`, `grammar`, and `tool_choice` `required` or a function |
+| `serve-logprobs` | `serve`: `logprobs`, `top_logprobs`, `frequency_penalty`, `logit_bias`, `repeat_last_n` and `ignore_eos` |
+| `serve-tokenize` | `serve --http`: `/health`, `/v1/models`, `/tokenize`, `/detokenize` and `/apply-template` |
 | `chat-completions` | `serve --http`: `POST /v1/chat/completions`, with thoughts and tool calls taken out of the answer |
 | `chat-tools` | `--messages` and `serve`: `tools`, `tool_calls` and `chat_template_kwargs` in chat prompts |
 | `whisper-gpu` | `whisper --gpu`: the audio encoder and decoder on the GPU |
@@ -3419,17 +3909,23 @@ commands, copies and deletes no model, and stops with under 10 GB free or with D
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
 src/serve/serve_chat.ail /v1/chat/completions
+src/serve/serve_shape.ail response_format, grammar and tool_choice of a request
+src/serve/serve_api.ail /health, /v1/models, /tokenize, /detokenize and /apply-template
 src/serve/serve_t5.ail `serve` for a T5 file: completions, no cache
 src/serve/serve_decide.ail `serve` for a decision model: `POST /v1/systemone`
 src/llm/st.ail         safetensors header
 src/media/esrgan.ail   `ail-llm esrgan`: Real-ESRGAN x4 from ncnn's model files, in tiles
 src/media/esrgan_gpu.ail  the same network on the GPU (`--gpu`)
+src/media/wino_simd.ail  its product on Metal's SIMD-group matrices, also the image decoder's (`AIL_WINO_MUL`)
+src/media/flux_packed.ail  the transformer's products on Metal over unpacked matrices
+src/media/flux_coop.ail  the same product and `flux --gpu`'s attention on NVIDIA's tensor cores
 src/media/whisper.ail  the speech recognizer: weights, audio encoder, decoder with cross-attention
 src/media/whisper_run.ail  `ail-llm whisper`: long-form transcription, logit filters, fallback, word timestamps
 src/media/whisper_text.ail its byte-pair vocabulary, special tokens, words
 src/media/whisper_ops.ail  products over half-precision rows, layer norm, GELU, attention, log-mel, WAV input
 src/media/whisper_gpu.ail  the audio encoder on the GPU (`whisper --gpu`)
 src/media/whisper_gpu_dec.ail  the decoder on the GPU: up to six decodes of a window a pass, the word times' pass
+src/media/whisper_gpu_mul.ail  the two's matrix products on Metal (tools/media/whisper_mul_sim.sh checks them as C++)
 src/media/whisper_dec.ail  the decoder's one-token step: weights looked up once, q/k/v in one region
 src/llm/gguf.ail       GGUF header: metadata and the tensor table (`ail-llm gguf FILE` prints them)
 src/llm/gguf_model.ail a model from a GGUF file: config from the metadata, layers, norms
@@ -3451,13 +3947,22 @@ src/llm/quark.ail      Quark: value residuals, short convolutions beside the win
 src/llm/folded.ail     Hadamard-folded weights (`prism.hadamard.*`): the inputs' turn before each product
 src/llm/trellis.ail    the trellis formats of Gyro files (TQ2_T, TQK6 to TQP7), their codebook in `trellis_table.ail`
 src/llm/trellis_k.ail  their products for `--act 8`
+src/llm/ptq1s.ail      PTQ1_S, the ternary type of Pack of Pups' experts, and PTQ1_0 tables read in place
+src/llm/fq4.ail        FQ4_G256, the 4-bit type of Betelgeuse's Muse Glimmer file
+src/llm/forktypes.ail  type numbers with several meanings, told apart by the tensors' sizes
+src/llm/stq.ail        STQ1_0, the ternary type of AngelSlim's Hy4 files, its products by `rows_tq2_0`
+src/llm/i2s.ail        I2_S, bitnet.cpp's ternary type, and its BitNet files (`bitnet-b1.58`, `bitnet-25`)
+src/llm/hyv4.ail       Hy4 preview files under the name `hyv4`: the header renamed to `hy_v4`
 src/llm/snloop.ail     SenseNova Loop: Qwen 3.5's layers, some run twice, with residual streams (`sensenova_loop`)
 src/llm/rnano.ail      Raon-1 nano: per-layer inputs and its folded files (`raon1nano`), beside g5n.ail
 src/llm/relay.ail      Matilda Quokka: Qwen 3.5's layers with an affine map between two of them (`quokka`)
 src/llm/mallard.ail    Obit Mallard: Qwen 3.5 with attention from compressed latents and an indexer (`mallard`)
 src/llm/olala.ail      Olala: Mamba-3 and tensor-product attention over states of one length (`olala`)
+src/llm/ds41_config.ail DeepSeek V4.1 files with the keys of config.json and Engram's tables in 8-bit floats
+src/llm/ergo_logits.ail Ergo files that keep the logits of their residual scales: the header renamed, the scales made from them
 src/llm/mistral5.ail   NemoChonk files under the name `mistral5`: the header renamed to `nemochonk`, merges from the token order
 src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed attention beside picked latent attention (`ernie5_5`)
+src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
@@ -3491,12 +3996,16 @@ src/llm/sample.ail     the sampling chain and its seeded random generator
 src/llm/stop.ail       stop rules on the generated text
 src/llm/chat.ail       chat templates: messages, tools and calls as each template takes them
 src/llm/calls.ail      an answer taken apart: thoughts, content and tool calls, in the form learned from the chat template
+src/llm/grammar.ail    GBNF grammars followed a byte at a time, which bind an output (`GenOpts.grammar`)
+src/llm/schema.ail     JSON schemas and regular expressions as grammars
+src/llm/forced.ail     the grammar of a whole chat answer: a tool call, or JSON after a thought
 src/llm/generate.ail   the generation loop that the command line and the server share
 src/llm/gate.ail       the checker gate (`--gate`): each finished AIL line checked, an error spliced or banned, the cache kept
 src/llm/gate_cmd.ail   `ail-llm gate` and `ail-llm closure`: one gated completion against a re-prompt, the survey of false errors
 src/media/ace_dit.ail  `ail-llm ace-dit`: the music DiT, its sampler, guidance and noise
 src/media/seedvc_gpu.ail `seedvc --gpu`: the voice converter's diffusion network on the GPU
 src/media/seedvc_content_gpu.ail its speech encoder there, on whisper_gpu.ail's
+src/media/pconv_gpu.ail Metal's convolutions over packed weights, and the windows of a stage (`tools/media/pconv_gpu_sim.sh` checks them)
 src/media/packed_gpu.ail Metal's products over packed half-precision weights (`tools/media/packed_gpu_sim.sh` checks them)
 src/media/seedvc_pitch_gpu.ail its pitch tracker's convolutions there
 src/media/seedvc_reg_gpu.ail its length regulator there
@@ -3506,6 +4015,7 @@ src/media/demucs_ops.ail the splitter's pieces: WAV, safetensors, FFT, products,
 src/media/torchfile.ail `ail-llm pt2st`: PyTorch checkpoints (zip or legacy form) read in AIL, written as safetensors
 src/media/demucs_gpu.ail `demucs --gpu`: the splitter's network on the GPU, one list of jobs a segment
 src/media/demucs_gpu_simd.ail its Metal kernels: products and attention over SIMD groups (`tools/media/demucs_gpu_sim.sh` checks them)
+src/media/demucs_gpu_pack.ail its Metal kernels over packed weights, and their attention (`tools/media/demucs_pack_sim.sh` checks them)
 src/llm/media.ail      products for the media models: GGUF weights by name, 8-bit token-batched matmuls
 src/llm/guided.ail     checker-guided decoding (`--check-guided`): picks masked by the compiler's guide, forced runs, head rows
 src/ail.pkg            the root package's manifest: the guide's package (build/guide-lite, which run.sh copies from .ail-src)
@@ -3521,6 +4031,7 @@ tools/trace-prompt.txt the trace's fixed prompt text
 tools/ahead.py         work ahead over --http: paced sessions, off against on, equality
 tools/share.py         concurrent requests over --http: K clients, solo against shared, tok/s, latency, equality
 tools/servecheck.py    serve under load: 3 clients against one-shot runs, memory mappings left behind
+tools/apicheck.py      serve against llama.cpp's server: the same requests to both, equal answers
 tools/modecheck.py     how far an opt-in mode moves tokens and logits from the default, and the speeds
 tools/kvcheck.py       `--kv i8` against f16: exactness, tokens, long prompts' memory and speed
 tools/samebits.py      same-bits test: logits and tokens of a tiny built-in model, hashed (samebits.expect)
@@ -3532,6 +4043,7 @@ docs/GATE.md           the checker gate: use, what it does, measured against a r
 tools/gate/            the gate's 20 tasks, run.sh and summary.py
 tools/guide/           checker-guided decoding measured: 10 AIL-writing prompts, plain against guided (run.sh, measure.py)
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
+docs/QUALITY.md        what each format and mode costs in quality, beside llama.cpp, and how to repeat it
 docs/USAGE.md          this file
 docs/BENCHMARKS.md     the measured tables: machine, models, commands
 docs/REFERENCE.md      every timed run: machine, commit, AIL commit, prompt, current against reference

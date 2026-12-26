@@ -1,4 +1,5 @@
 use std.env
+use std.fs
 use std.task
 use std.time
 # Batched prompt processing: a block of prompt tokens goes through each layer
@@ -82,7 +83,7 @@ fn ffn_act(m Model, l Layer, h List[List[float]]) List[List[float]]
         return kffn(m, l, h)
     if l.gate.fmt != FMT_MLX and not (l.gate.accel and l.gate.rows * h[0].len() >= ACCEL_MIN)
         return gffn(m.d, l.gate, l.up, m.bf, h, m.cfg.act32)
-    if l.gate.fmt != FMT_MLX or (l.gate.accel and l.gate.rows * h[0].len() >= ACCEL_MIN) or mlx_mixed([l.gate, l.up])
+    if l.gate.fmt != FMT_MLX or (l.gate.accel and l.gate.rows * h[0].len() >= ACCEL_MIN) or packs_mixed([l.gate, l.up])
         gu := matmuls(m.d, [l.gate, l.up], m.bf, h)
         return [swiglu_row(gu[0][f], gu[1][f], m.cfg.act32) par for f in 0..m.cfg.ffn]
     bx := block_for(h, l.gate)
@@ -221,10 +222,12 @@ fn prefill_block(m Model, mut c Cache, toks List[int]) List[List[float]]
 
 ## `prefill_block`, adding each stage's time to `tm` unless it is empty.
 fn prefill_block_tm(m Model, mut c Cache, toks List[int], mut tm List[int]) List[List[float]]
+    lr_fit(m, mut c, toks)
     pos := c.pos
     nt := toks.len()
-    cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in m.inv_freq]
-    sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
+    inv := lr_inv(m, c)
+    cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in inv]
+    sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in inv]
     mut x := transpose([scale_emb(m, dequant_row(m.d, m.embed, m.bf, tok)) for tok in toks])
     for li in 0..m.cfg.n_layers
         tight_at(m, li)
@@ -259,11 +262,13 @@ fn kv_block(
 ## (`layer_fwd`, the numbers it gets in the block), or for none. Returns the
 ## last token's hidden state, or an empty list without `last`.
 fn prefill_block_last(m Model, mut c Cache, toks List[int], last bool) List[float]
+    lr_fit(m, mut c, toks)
     pos := c.pos
     nt := toks.len()
+    inv := lr_inv(m, c)
     nl := m.cfg.n_layers
-    cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in m.inv_freq]
-    sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in m.inv_freq]
+    cs := [[((pos + t).to_float() * f).cos() for t in 0..nt] for f in inv]
+    sn := [[((pos + t).to_float() * f).sin() for t in 0..nt] for f in inv]
     mut x := transpose([scale_emb(m, dequant_row(m.d, m.embed, m.bf, tok)) for tok in toks])
     mut off := List[int]()
     for li in 0..nl - 1
@@ -401,15 +406,34 @@ fn even_take(left int, cm int) int
     nb := (left + cm - 1) / cm
     (((left + nb - 1) / nb + 15) / 16 * 16).min(cm)
 
+## The next run of `left` tokens of a recurrent prompt in long runs of `k`: a last run of at most `short` tokens
+## (fewer than `rec_run_min`) would go in a pass, which holds every token's states and the ones before it, so the
+## last two runs share their tokens. The same bits.
+fn rec_take(left int, k int, short int) int
+    if left > k and left <= k + short and left / 2 > short
+        return (left / 2 + 15) / 16 * 16
+    left.min(k)
+
+@test fn a_recurrent_prompt_leaves_no_short_tail()
+    assert_eq(rec_take(1000, 256, 32), 256)
+    assert_eq(rec_take(259, 256, 32), 144)
+    assert_eq(rec_take(115, 256, 32), 115)
+    assert_eq(rec_take(289, 256, 32), 256)
+    # Runs no longer than two short ones stay as they are.
+    assert_eq(rec_take(65, 64, 32), 64)
+
 ## Feeds `toks` at `c.pos..` and returns the last hidden state of each (`all`)
 ## or of the last only. Runs longer than `passes_max` go in blocks of up to
 ## `CHUNK`, the rest in passes of `steps_max`: the same bits either way, so the
 ## choice is only one of speed.
 fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     n := toks.len()
+    if m.long != none
+        c.lr_aim = c.lr_aim.max(c.pos + n)
     # A prompt of a recurrent or hybrid model: long runs (`steps_hidden_long`).
     long := not all and rec_long(m)
     k := if long then rec_pass() else feed_pass(m)
+    rmin := rec_run_min(m)
     # The blocks run the plain decoder (`arch_blocks`); other models go in
     # passes, which run every option.
     # With EAGLE-3 taps (`Model.taps`) every token goes through the passes,
@@ -417,7 +441,8 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     # Models with q and k norms take only the token-major blocks
     # (`arch_glue`); a run `glue_ok` refuses goes in passes.
     blk := arch_blocks(m)
-    pm := if (blk or glue_ok(m, chunk_max(m))) and m.taps.layers.is_empty() then feed_max(m) else 1 << 30
+    pm := if (blk or glue_ok(m, chunk_max(m)))
+        and m.taps.layers.is_empty() then feed_max(m) else 1 << 30
     cm := chunk_max(m)
     mut out := List[List[float]]()
     mut tm := List[int]()
@@ -430,7 +455,10 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
     mut pall := 0
     mut ptoks := 0
     mut i := 0
+    # The tokens whose embeddings were read since the table last left memory.
+    mut looked := 0
     while i < n
+        i0 := i
         left := n - i
         # A tail that would go in passes (at most `pm` tokens past a block)
         # joins the block: 128 + 4 tokens measured 55 ms for the 4 in passes
@@ -461,22 +489,18 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
                 out = [[xf[end - i - 1] for xf in x]]
             i = end
         else
-            end := i + left.min(k)
+            end := i + (if long then rec_take(left, k, rmin - 1) else left.min(k))
             if not tm.is_empty() and pns.is_empty()
                 pns = [0 for _s in 0..PASS_STAGES.len()]
             p0 := time.mono_ns()
             c.tail_off = not all and end < n and (env.get("AIL_LLM_TAIL_OFF") else "") != "0"
-            hs := if long and end - i > steps_max(m.act8) then steps_hidden_long_ns(
-                m,
-                mut c,
-                toks[i..end],
-                mut pns,
-            ) else if all then steps_hidden_ns(m, mut c, toks[i..end], mut pns) else steps_hidden_last(
-                m,
-                mut c,
-                toks[i..end],
-                mut pns,
-            )
+            hs := if long
+                and end - i >= rmin then steps_hidden_long_ns(
+                    m,
+                    mut c,
+                    toks[i..end],
+                    mut pns,
+                ) else if all then steps_hidden_ns(m, mut c, toks[i..end], mut pns) else steps_hidden_last(m, mut c, toks[i..end], mut pns)
             c.tail_off = false
             pall += time.mono_ns() - p0
             ptoks += end - i
@@ -485,6 +509,12 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
             else
                 out = [hs.last() else []]
             i = end
+        win_drop(m, mut c)
+        hist_drop(m, mut c)
+        looked += i - i0
+        if looked >= EMBED_DROP
+            embed_let_go(m)
+            looked = 0
     glue_gc_end(m, gcs)
     if timed > 0 and not tm.is_empty()
         io.eprint(tm_line(tm, timed))
@@ -496,6 +526,18 @@ fn feed_run(m Model, mut c Cache, toks List[int], all bool) List[List[float]]
             line = "{line}; {PASS_STAGES[s]} {pns[s] / 1000000}"
         io.eprint("{line}; other {rest / 1000000} (ms)")
     out
+
+## Tokens of a prompt after which the embedding table's pages leave memory (`embed_let_go`).
+EMBED_DROP := 256
+
+## Takes the pages of the token embeddings out of memory (std.fs.43) where nothing but the lookup reads them
+## (`Model.embed_only`). One row is a few kilobytes, but the system maps 64 KiB or more around it, so a prompt of
+## 4,000 tokens held nearly the whole table: 230 MiB of Qwen2.5 0.5B in F16. A row read again comes from the
+## system's file cache.
+fn embed_let_go(m Model)
+    lo, hi := m.embed_only
+    if hi > lo and m.d_map
+        fs.drop(m.d, lo, hi - lo)
 
 ## A run of a recurrent model of more tokens than this is a prompt to the collector (`rec_gc_start`), not a draft.
 REC_GC_MIN := 32
@@ -527,6 +569,19 @@ fn rec_long(m Model) bool
         and not is_g3n(m)
         and not is_g4(m)
         and m.layers.all(|l| l.q.fmt != FMT_MLX or rec_mlx_ok(l))
+
+## The fewest tokens of a prompt that go in a long run (`rec_long`); fewer go
+## in a pass, which steps the scan token by token and keeps every token's
+## states. For Mamba-2's scan, whose states are the largest, a run of 2 already
+## costs less, and 13 tokens of Granite 4.0 H 350M half the time and 300 MB
+## less memory (4 cloud cores); Mamba-1's pays from 5 (at 4 Jamba 900M lost
+## 12%). The others measured level up to a pass's size.
+fn rec_run_min(m Model) int
+    mut n := steps_max(m.act8) + 1
+    for l in m.layers
+        if s := l.ssm
+            n = n.min(if s.v2 then 2 else 5)
+    n
 
 ## Whether a layer of an MLX file goes in long runs: its products in 4 bits
 ## on the CPU (`krun_ok`).
@@ -592,7 +647,11 @@ pub fn bench_blocks(m Model, reps int) List[str]
                 bp = bp.min(t2 - t1)
             truncate(mut c, 64)
         lines.push("block of {k}: {best / 1000} us, {best * 100 / step_ns} % of a step; passes: {bp / 1000} us, {bp * 100 / step_ns} %")
-    for k in 1..steps_max(m.act8) + 1
+    mut ks := [k for k in 1..steps_max(m.act8) + 1]
+    for k in [24, 32, 48, 64]
+        if k <= pass_max(m)
+            ks.push(k)
+    for k in ks
         mut best := 1000000000000
         for _r in 0..reps
             t0 := time.mono_ns()
@@ -605,7 +664,8 @@ pub fn bench_blocks(m Model, reps int) List[str]
     l := m.layers[0]
     x := [(0.37 * i.to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.dim]
     av := [(0.11 * i.to_float()).cos() for i in 0..m.cfg.ffn]
-    for k in [1, 2, 3, 5]
+    # A mixture's layer has no such matrices.
+    for k in (if has_moe(l) then List[int]() else [1, 2, 3, 5])
         mut bp := 1000000000000
         mut bd := 1000000000000
         mut bk := 1000000000000
@@ -645,12 +705,16 @@ pub fn bench_blocks(m Model, reps int) List[str]
     lines.push("feed_hidden equals step_hidden: {fsame}")
     # Each of layer 0's matrices and the head, for a pass's tokens and alone.
     xk := [
-        [(0.37 * (i + 13 * t).to_float()).sin() * (1.0 + (i % 7).to_float()) for i in 0..m.cfg.ffn]
+        [
+            (0.37 * (i + 13 * t).to_float()).sin() * (1.0 + (i % 7).to_float())
+            for i in 0..m.cfg.ffn.max(m.cfg.dim)
+        ]
         for t in 0..toks.len()
     ]
     mut fmts := List[str]()
     mut ksame := true
-    for g in [[l.q, l.k, l.v], [l.o], [l.gate, l.up], [l.down], [m.head]]
+    ffn := if has_moe(l) then List[List[QLin]]() else [[l.gate, l.up], [l.down]]
+    for g in [[l.q, l.k, l.v], [l.o], [m.head]].concat(ffn)
         for q in g
             name := fmt_name(q.fmt)
             if not fmts.contains(name)
@@ -830,7 +894,9 @@ pub fn bench_glue(m Model, reps int, steps bool, at int) List[str]
                 t0 := time.mono_ns()
                 hs := steps_hidden_ns(m, mut c, toks, mut ns)
                 t1 := time.mono_ns()
-                ps := heads_pick(m, hs)
+                mut ps := List[int]()
+                for h in hs.chunks(steps_max(m.act8))
+                    ps.extend(heads_pick(m, h))
                 t2 := time.mono_ns()
                 truncate(mut c, pos)
                 if ps.len() > 0 and t1 - t0 < bt
@@ -844,6 +910,8 @@ pub fn bench_glue(m Model, reps int, steps bool, at int) List[str]
                 line = "{line}; {PASS_STAGES[s]} {best[s] / 1000} ({best[s] * 100 / bt} %)"
             lines.push("{line}; other {rest / 1000} ({rest * 100 / bt} %)")
     l := m.layers[0]
+    if has_moe(l)
+        return lines
     # The packing of a pass's inputs alone: the model's width (q, k, v; o;
     # gate, up) and the MLP's (down), on the pool and on one thread.
     for k in sizes
@@ -917,3 +985,15 @@ pub fn bench_glue(m Model, reps int, steps bool, at int) List[str]
                 best = best.min(time.mono_ns() - t0)
         lines.push("kernel, gate rows, one thread, {nv} vectors in {out.len() / (base.min(l.gate.rows) * gpr)} lanes: {best / 1000} us")
     lines
+
+## The shortest prompt that goes in a long run: 2 tokens with a Mamba-2 layer
+## in the model, 5 with a Mamba-1 layer, else one more than a pass takes.
+@test fn a_short_prompt_goes_in_a_run_by_its_state_space_layers()
+    mut m := test_model32(32, 2, 1, 1, 32, 32)
+    assert_eq(rec_run_min(m), steps_max(m.act8) + 1)
+    mut s := test_ssm()
+    m.layers[1].ssm = s
+    assert_eq(rec_run_min(m), 5)
+    s.v2 = true
+    m.layers[1].ssm = s
+    assert_eq(rec_run_min(m), 2)

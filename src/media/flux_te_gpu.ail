@@ -1,0 +1,246 @@
+# The image model's text encoder on the GPU (`flux --gpu`). A layer runs once, so its matrices are not kept: two sets of
+# buffers take turns, one being filled from the file while the device computes with the other. The products and the
+# attention are flux_gk.ail's, the norms and rotations std.gpu.dit's, all in single precision between the products.
+use std.gpu
+
+## A layer's matrices and norms on the device.
+struct FluxGTLayer
+    q FluxGMat
+    k FluxGMat
+    v FluxGMat
+    o FluxGMat
+    gate FluxGMat
+    up FluxGMat
+    down FluxGMat
+    ln1 gpu.Buffer
+    ln2 gpu.Buffer
+    qn gpu.Buffer
+    kn gpu.Buffer
+
+## A layer's matrices and norms in the file.
+struct FluxTFile
+    ls List[FluxLin]
+    ln1 List[f32]
+    ln2 List[f32]
+    qn List[f32]
+    kn List[f32]
+
+fn flux_tfile(d FluxDir, i int) FluxTFile ! Fail
+    p := "layers.{i}"
+    FluxTFile(
+        ls: [
+            d.lin("{p}.self_attn.q_proj")?,
+            d.lin("{p}.self_attn.k_proj")?,
+            d.lin("{p}.self_attn.v_proj")?,
+            d.lin("{p}.self_attn.o_proj")?,
+            d.lin("{p}.mlp.gate_proj")?,
+            d.lin("{p}.mlp.up_proj")?,
+            d.lin("{p}.mlp.down_proj")?,
+        ],
+        ln1: d.vec("{p}.input_layernorm.weight")?,
+        ln2: d.vec("{p}.post_attention_layernorm.weight")?,
+        qn: d.vec("{p}.self_attn.q_norm.weight")?,
+        kn: d.vec("{p}.self_attn.k_norm.weight")?,
+    )
+
+fn flux_gtlayer(k FluxGk, f FluxTFile) FluxGTLayer ! Fail
+    l := f.ls
+    FluxGTLayer(
+        q: k.empty_mat(l[0])?,
+        k: k.empty_mat(l[1])?,
+        v: k.empty_mat(l[2])?,
+        o: k.empty_mat(l[3])?,
+        gate: k.empty_mat(l[4])?,
+        up: k.empty_mat(l[5])?,
+        down: k.empty_mat(l[6])?,
+        ln1: k.buf(f.ln1.len())?,
+        ln2: k.buf(f.ln2.len())?,
+        qn: k.buf(f.qn.len())?,
+        kn: k.buf(f.kn.len())?,
+    )
+
+fn FluxGTLayer.mats(self) List[FluxGMat]
+    [self.q, self.k, self.v, self.o, self.gate, self.up, self.down]
+
+fn FluxGTLayer.fill(self, f FluxTFile) ! Fail
+    for i, m in self.mats().enumerate()
+        m.fill(f.ls[i])?
+    flux_gput(self.ln1, f.ln1)
+    flux_gput(self.ln2, f.ln2)
+    flux_gput(self.qn, f.qn)
+    flux_gput(self.kn, f.kn)
+
+fn FluxGTLayer.release(self)
+    for m in self.mats()
+        m.release()
+    for b in [self.ln1, self.ln2, self.qn, self.kn]
+        b.release()
+
+## The buffers of `nt` tokens.
+struct FluxGTRun
+    k FluxGk
+    nt int
+    nreal int
+    ## Numbers a token, the heads and the key heads.
+    c int
+    nh int
+    nkv int
+    mlp int
+    x gpu.Buffer
+    n gpu.Buffer
+    ## Products before their norm and rotation, then the attention's output.
+    p gpu.Buffer
+    pk gpu.Buffer
+    qf gpu.Buffer
+    kf gpu.Buffer
+    kh gpu.Buffer
+    vh gpu.Buffer
+    gu gpu.Buffer
+    sw gpu.Buffer
+    y gpu.Buffer
+    zeros gpu.Buffer
+    ones gpu.Buffer
+    cs gpu.Buffer
+    sn gpu.Buffer
+    pe gpu.Buffer
+
+fn FluxGTRun.rms(self, w gpu.Buffer) gpu.Job
+    self.k.dk.rms_mod(self.x, w, self.zeros, self.n, self.c, 0.000001, 0, 0, self.nt, [])
+
+fn FluxGTRun.add(self) gpu.Job
+    self.k.dk.add_gated(self.x, self.y, self.ones, self.c, 0, self.nt, [])
+
+## The jobs of layer `l`; `tap` is which of the kept states its output is, or -1.
+fn FluxGTRun.jobs(self, l FluxGTLayer, tap int) List[gpu.Job]
+    k := self.k
+    dk := k.dk
+    nt := self.nt
+    qw := self.nh * FLUX_HD
+    kw := self.nkv * FLUX_HD
+    rep := self.nh / self.nkv
+    n := FluxAt(b: self.n)
+    y := FluxAt(b: self.y)
+    mut js := [
+        self.rms(l.ln1),
+        k.prod(l.q, n, nt, FluxAt(b: self.p), qw, 0),
+        k.prod(l.k, n, nt, FluxAt(b: self.pk), kw, 0),
+        dk.norm_rope_h(self.p, l.qn, self.cs, self.sn, self.qf, qw, 0, self.nh, FLUX_HD, 0.000001, 0, nt, []),
+        dk.norm_rope_h(self.pk, l.kn, self.cs, self.sn, self.kf, kw, 0, self.nkv, FLUX_HD, 0.000001, 0, nt, []),
+        dk.half(self.kf, self.kh, kw, 0, kw, nt),
+        k.prod(l.v, n, nt, FluxAt(b: self.pk), kw, 0),
+        dk.half(self.pk, self.vh, kw, 0, kw, nt),
+        # The prompt's tokens see the tokens up to themselves; the padding sees the prompt only.
+        k.attend(self.qf, self.kh, self.vh, self.p, self.nkv, rep, 0, self.nreal, 0, self.nreal),
+    ]
+    if self.nreal < nt
+        js.push(k.attend(
+            self.qf,
+            self.kh,
+            self.vh,
+            self.p,
+            self.nkv,
+            rep,
+            self.nreal,
+            nt - self.nreal,
+            self.nreal - 1,
+            self.nreal,
+        ))
+    js.extend([
+        k.prod(l.o, FluxAt(b: self.p), nt, y, self.c, 0),
+        self.add(),
+        self.rms(l.ln2),
+        k.prod(l.gate, n, nt, FluxAt(b: self.gu), 2 * self.mlp, 0),
+        k.prod(l.up, n, nt, FluxAt(b: self.gu), 2 * self.mlp, self.mlp),
+        dk.swiglu(self.gu, self.sw, 2 * self.mlp, 0, self.mlp, self.mlp, 0, nt),
+        k.prod(l.down, FluxAt(b: self.sw), nt, y, self.c, 0),
+        self.add(),
+    ])
+    if tap >= 0
+        js.push(dk.cols(
+            self.x,
+            self.pe,
+            self.c,
+            0,
+            self.c,
+            FLUX_TE_TAPS.len() * self.c,
+            tap * self.c,
+            nt,
+        ))
+    js
+
+## `flux_te_forward` on the device from the folder `dir`: the states of `ids` (the first `nreal` the prompt's) after the
+## kept layers, side by side, in a buffer the caller releases.
+pub fn flux_gencode(k FluxGk, dir str, ids List[int], nreal int) gpu.Buffer ! Fail
+    d := flux_open_dir(dir)?
+    e := d.lin("embed_tokens")?
+    first := flux_tfile(d, 0)?
+    nt := ids.len()
+    c := e.cols
+    if first.qn.len() != FLUX_HD
+        return Fail(msg: "flux --gpu: heads of {first.qn.len()} numbers, not {FLUX_HD}")
+    qw := first.ls[0].rows
+    kw := first.ls[1].rows
+    mlp := first.ls[4].rows
+    cs, sn := flux_te_rope(nt, FLUX_HD)
+    r := FluxGTRun(
+        k: k,
+        nt: nt,
+        nreal: nreal,
+        c: c,
+        nh: qw / FLUX_HD,
+        nkv: kw / FLUX_HD,
+        mlp: mlp,
+        x: k.vec([flux_lin_row(e, id) par for id in ids].flatten())?,
+        n: k.buf(nt * c)?,
+        p: k.buf(nt * qw)?,
+        pk: k.buf(nt * kw)?,
+        qf: k.buf(nt * qw)?,
+        kf: k.buf(nt * kw)?,
+        kh: k.buf(nt * kw / 2)?,
+        vh: k.buf(nt * kw / 2)?,
+        gu: k.buf(nt * 2 * mlp)?,
+        sw: k.buf(nt * mlp)?,
+        y: k.buf(nt * c)?,
+        zeros: k.vec([0.0.to_f32() for _ in 0..c])?,
+        ones: k.vec([1.0.to_f32() for _ in 0..c])?,
+        cs: k.vec(cs)?,
+        sn: k.vec(sn)?,
+        pe: k.buf(nt * FLUX_TE_TAPS.len() * c)?,
+    )
+    sets := [flux_gtlayer(k, first)?, flux_gtlayer(k, first)?]
+    mut going := List[gpu.Prepared]()
+    for i in 0..FLUX_TE_TAPS[2].min(flux_layers())
+        # The set of the layer before last is free once that layer is done.
+        if going.len() == 2
+            k.dev.wait_prepared(going.remove_at(0), 0) else err
+                return flux_gerr(err)
+        l := sets[i % 2]
+        l.fill(if i == 0 then first else flux_tfile(d, i)?)?
+        tap := FLUX_TE_TAPS.index_of(i + 1) else -1
+        p := k.dev.submit_chunks([r.jobs(l, tap)], 0) else err
+            return flux_gerr(err)
+        going.push(p)
+    for p in going
+        k.dev.wait_prepared(p, 0) else err
+            return flux_gerr(err)
+    for l in sets
+        l.release()
+    for b in [
+        r.x,
+        r.n,
+        r.p,
+        r.pk,
+        r.qf,
+        r.kf,
+        r.kh,
+        r.vh,
+        r.gu,
+        r.sw,
+        r.y,
+        r.zeros,
+        r.ones,
+        r.cs,
+        r.sn,
+    ]
+        b.release()
+    r.pe

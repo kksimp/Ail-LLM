@@ -209,6 +209,10 @@ def main():
     seed = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 1
     if arch in ("inkling2", "inkling2_loop"):
         return inkling(arch, out, vocab_from, seed)
+    if arch in ENCODERS:
+        return encoder(arch, out, vocab_from, seed)
+    if arch in ("rwkv7", "arwkv7"):
+        return rwkv7(arch, out, vocab_from, seed)
     if arch == "sensenova_loop":
         return snloop(out, vocab_from, seed, "--fixed" in sys.argv)
     if arch in ("quokka", "mallard"):
@@ -217,6 +221,8 @@ def main():
         return olala(out, vocab_from, seed)
     if arch == "ernie5_5":
         return ernie5(out, vocab_from, seed)
+    if arch == "maxwell-moe":
+        return maxwell(out, vocab_from, seed)
     if arch == "raon1nano":
         return rnano(out, vocab_from, seed)
     if arch == "nemochonk":
@@ -631,6 +637,146 @@ def inkling(arch, out, vocab_from, seed):
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+
+
+class Tiny:
+    """A file of architecture `arch` with the vocabulary of `vocab_from`: settings by `k`, random
+    F32 matrices and vectors by `t`."""
+
+    def __init__(self, arch, out, vocab_from, seed):
+        self.arch, self.rng, self.w = arch, np.random.default_rng(seed), gguf.GGUFWriter(out, arch)
+        src = gguf.GGUFReader(vocab_from)
+        self.vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+        for name, f in src.fields.items():
+            if name.startswith("tokenizer."):
+                if f.types[0] == gguf.GGUFValueType.ARRAY:
+                    self.w.add_key_value(name, f.contents(), gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+                else:
+                    self.w.add_key_value(name, f.contents(), f.types[0])
+
+    def k(self, **settings):
+        for name, v in settings.items():
+            self.w.add_key_value(f"{self.arch}.{name.replace('__', '.')}", v, kind(v))
+
+    def t(self, name, *shape, one=False):
+        a = self.rng.standard_normal(shape)
+        self.w.add_tensor(name, (1.0 + 0.1 * a if one else a / np.sqrt(shape[-1])).astype(np.float32))
+
+    def end(self):
+        self.w.write_header_to_file()
+        self.w.write_kv_data_to_file()
+        self.w.write_tensors_to_file()
+        self.w.close()
+
+
+ENCODERS = ("bert", "nomic-bert", "jina-bert-v2", "modern-bert", "t5encoder", "gemma-embedding")
+
+
+def encoder(arch, out, vocab_from, seed):
+    """An encoder: 2 layers, 64 wide, 4 heads of 16, an MLP of 96, 128 positions."""
+    f = Tiny(arch, out, vocab_from, seed)
+    dim, nh, hd, ffn, nl, ctx = 64, 4, 16, 96, 2, 128
+    t5, gemma, modern = arch == "t5encoder", arch == "gemma-embedding", arch == "modern-bert"
+    post = not (t5 or gemma or modern)
+    f.k(context_length=ctx, embedding_length=dim, block_count=nl, feed_forward_length=ffn, attention__head_count=nh,
+        attention__causal=False, pooling_type=1)
+    f.k(**{"attention__layer_norm_rms_epsilon" if t5 or gemma else "attention__layer_norm_epsilon": 1e-6})
+    if t5:
+        f.k(attention__relative_buckets_count=32)
+    if gemma or modern:
+        f.k(attention__sliding_window=8, rope__freq_base=10000.0, rope__freq_base_swa=1000.0)
+    if gemma:
+        f.k(attention__head_count_kv=2, attention__key_length=hd, attention__value_length=hd)
+    f.t("token_embd.weight", f.vocab, dim)
+    if post:
+        f.t("token_types.weight", 2, dim)
+        f.t("token_embd_norm.weight", dim, one=True)
+        f.t("token_embd_norm.bias", dim)
+    if arch == "bert":
+        f.t("position_embd.weight", ctx, dim)
+    if modern:
+        f.t("token_embd_norm.weight", dim, one=True)
+    if not post:
+        f.t(("enc." if t5 else "") + "output_norm.weight", dim, one=True)
+    if gemma:
+        f.t("dense_2.weight", 80, dim)
+        f.t("dense_3.weight", dim, 80)
+    for i in range(nl):
+        p = f"enc.blk.{i}" if t5 else f"blk.{i}"
+        nkv = 2 if gemma else nh
+        if modern or arch == "nomic-bert":
+            f.t(f"{p}.attn_qkv.weight", 3 * nh * hd, dim)
+        else:
+            for n, rows in (("q", nh * hd), ("k", nkv * hd), ("v", nkv * hd)):
+                f.t(f"{p}.attn_{n}.weight", rows, dim)
+                if arch in ("bert", "jina-bert-v2"):
+                    f.t(f"{p}.attn_{n}.bias", rows)
+        o = "attn_o" if t5 else "attn_output"
+        f.t(f"{p}.{o}.weight", dim, nh * hd)
+        f.t(f"{p}.ffn_up.weight", 2 * ffn if modern or arch == "jina-bert-v2" else ffn, dim)
+        f.t(f"{p}.ffn_down.weight", dim, ffn)
+        if arch in ("nomic-bert", "t5encoder", "gemma-embedding"):
+            f.t(f"{p}.ffn_gate.weight", ffn, dim)
+        if arch == "bert":
+            for n, rows in ((o, dim), ("ffn_up", ffn), ("ffn_down", dim)):
+                f.t(f"{p}.{n}.bias", rows)
+        if post:
+            for n in ("attn_output_norm", "layer_output_norm"):
+                f.t(f"{p}.{n}.weight", dim, one=True)
+                f.t(f"{p}.{n}.bias", dim)
+        else:
+            if i > 0 or not modern:
+                f.t(f"{p}.attn_norm.weight", dim, one=True)
+            f.t(f"{p}.ffn_norm.weight", dim, one=True)
+        if gemma:
+            for n in ("attn_q_norm", "attn_k_norm"):
+                f.t(f"{p}.{n}.weight", hd, one=True)
+            for n in ("post_attention_norm", "post_ffw_norm"):
+                f.t(f"{p}.{n}.weight", dim, one=True)
+        if t5 and i == 0:
+            f.t(f"{p}.attn_rel_b.weight", 32, nh)
+    f.end()
+
+
+def rwkv7(arch, out, vocab_from, seed):
+    """RWKV 7, or ARWKV 7 with its MLP and no gate: 3 layers, 64 wide, 4 heads of 16, LoRAs of 8."""
+    f = Tiny(arch, out, vocab_from, seed)
+    dim, hs, ffn, nl, lo, mlp = 64, 16, 96, 3, 8, arch == "arwkv7"
+    f.k(context_length=4096, embedding_length=dim, block_count=nl, feed_forward_length=ffn, wkv__head_size=hs,
+        attention__head_count=0, token_shift_count=1 if mlp else 2, attention__decay_lora_rank=lo, attention__iclr_lora_rank=lo,
+        attention__value_residual_mix_lora_rank=lo, attention__gate_lora_rank=0 if mlp else lo)
+    f.k(**{"attention__layer_norm_rms_epsilon" if mlp else "attention__layer_norm_epsilon": 1e-5})
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output.weight", f.vocab, dim)
+    for n in ("output_norm",) if mlp else ("token_embd_norm", "output_norm"):
+        f.t(f"{n}.weight", dim, one=True)
+        if not mlp:
+            f.t(f"{n}.bias", dim)
+    for i in range(nl):
+        p = f"blk.{i}"
+        for n in ("attn_norm", "ffn_norm") if mlp else ("attn_norm", "attn_norm_2", "time_mix_ln"):
+            f.t(f"{p}.{n}.weight", dim, one=True)
+            if not mlp:
+                f.t(f"{p}.{n}.bias", dim)
+        for n in "wav" + ("" if mlp else "g"):
+            if n != "g":
+                f.t(f"{p}.time_mix_{n}0.weight", dim)
+            f.t(f"{p}.time_mix_{n}1.weight", lo, dim)
+            f.t(f"{p}.time_mix_{n}2.weight", dim, lo)
+        f.t(f"{p}.time_mix_lerp_fused.weight", 5 if mlp else 6, 1, 1, dim)
+        for n in ("k_k", "k_a", "r_k"):
+            f.t(f"{p}.time_mix_{n}.weight", dim, one=True)
+        for n in ("key", "value", "receptance", "output"):
+            f.t(f"{p}.time_mix_{n}.weight", dim, dim)
+        if mlp:
+            f.t(f"{p}.ffn_gate.weight", ffn, dim)
+            f.t(f"{p}.ffn_up.weight", ffn, dim)
+            f.t(f"{p}.ffn_down.weight", dim, ffn)
+        else:
+            f.t(f"{p}.channel_mix_lerp_k.weight", 1, 1, dim)
+            f.t(f"{p}.channel_mix_key.weight", ffn, dim)
+            f.t(f"{p}.channel_mix_value.weight", dim, ffn)
+    f.end()
 
 
 def nemochonk(out, vocab_from, seed, bias):
@@ -1074,6 +1220,92 @@ def olala(out, vocab_from, seed):
         t(f"{p}.ffn_down_exps.weight", ne, lat, fe)
         t(f"{p}.ffn_up_shexp.weight", 96, dim, sd=4.0)
         t(f"{p}.ffn_down_shexp.weight", dim, 96)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def maxwell(out, vocab_from, seed):
+    """Maxwell V1's tensors, tiny: blocks of 4 positions, one first, two last and two picked. An odd seed is
+    sparse from the first token on, an even one from the 25th and with an MTP layer at the end."""
+    rng, src = np.random.default_rng(seed), gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    arch, dim, nh, nkv, hd, hc, n = "maxwell-moe", 64, 8, 4, 32, 4, 4
+    ne, fe, mtp = 12, 32, 1 - seed % 2
+    w = gguf.GGUFWriter(out, arch)
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", n + mtp),
+                    ("feed_forward_length", 96), ("attention.head_count", nh), ("attention.head_count_kv", nkv),
+                    ("rope.freq_base", 20000000.0), ("attention.layer_norm_rms_epsilon", 1e-6),
+                    ("expert_count", ne), ("expert_used_count", 3), ("expert_gating_func", 2),
+                    ("attention.key_length", hd), ("attention.value_length", hd), ("rope.dimension_count", hd),
+                    ("leading_dense_block_count", 1), ("expert_feed_forward_length", fe),
+                    ("expert_shared_feed_forward_length", 2 * fe), ("expert_shared_count", 1),
+                    ("expert_weights_norm", True), ("expert_weights_scale", 1.0), ("hyper_connection.count", hc),
+                    ("hyper_connection.sinkhorn_iterations", 20), ("hyper_connection.epsilon", 1e-6),
+                    ("attention.indexer.head_count", nkv), ("attention.indexer.key_length", hd),
+                    ("attention.indexer.top_k", 2), ("attention.indexer.block_size", 4),
+                    ("attention.indexer.local_blocks", 2), ("attention.indexer.prefix_blocks", 1),
+                    ("attention.indexer.dense_prefix_tokens", 24 * mtp), ("nextn_predict_layers", mtp)]:
+        w.add_key_value(f"{arch}.{name}", x, kind(x))
+    if mtp:
+        w.add_array(f"{arch}.attention.indexer.types", [True] * n)
+    else:
+        w.add_array(f"{arch}.attention.indexer.types", [1] * n)
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        a = 1.0 + 0.3 * rng.standard_normal(shape) if one else rng.standard_normal(shape) * (
+            sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    def streams(p, k):
+        t(f"{p}_fn.weight", k, hc * dim)
+        t(f"{p}_base.weight", k, sd=1.0)
+        t(f"{p}_scale.weight", 1 if k == hc else 3, one=True)
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output.weight", vocab, dim, sd=0.5)
+    t("output_norm.weight", dim, one=True)
+    streams("output_hc", hc)
+    for i in range(n + mtp):
+        p = f"blk.{i}"
+        for s in ("attn", "ffn"):
+            t(f"{p}.{s}_norm.weight", dim, one=True)
+            streams(f"{p}.hc_{s}", hc * (2 + hc))
+        t(f"{p}.attn_q.weight", nh * hd, dim)
+        t(f"{p}.attn_k.weight", nkv * hd, dim)
+        t(f"{p}.attn_v.weight", nkv * hd, dim)
+        t(f"{p}.attn_output.weight", dim, nh * hd)
+        t(f"{p}.attn_q_norm.weight", hd, one=True)
+        t(f"{p}.attn_k_norm.weight", hd, one=True)
+        if i < n:
+            t(f"{p}.indexer.q_proj.weight", nkv * hd, dim)
+            t(f"{p}.indexer.k_proj.weight", hd, dim)
+            t(f"{p}.indexer.q_norm.weight", hd, one=True)
+            t(f"{p}.indexer.k_norm.weight", hd, one=True)
+        else:
+            t(f"{p}.nextn.eh_proj.weight", dim, 2 * dim)
+            for s in ("nextn.enorm", "nextn.hnorm", "layer_output_norm"):
+                t(f"{p}.{s}.weight", dim, one=True)
+            streams(f"{p}.nextn.hc_head", hc)
+        if i < 1:
+            t(f"{p}.ffn_gate.weight", 96, dim)
+            t(f"{p}.ffn_up.weight", 96, dim)
+            t(f"{p}.ffn_down.weight", dim, 96)
+            continue
+        t(f"{p}.ffn_gate_inp.weight", ne, dim, sd=0.3)
+        t(f"{p}.exp_probs_b.bias", ne, sd=0.1)
+        for s, x, m in (("exps", fe, (ne,)), ("shexp", 2 * fe, ())):
+            t(f"{p}.ffn_gate_{s}.weight", *m, x, dim)
+            t(f"{p}.ffn_up_{s}.weight", *m, x, dim)
+            t(f"{p}.ffn_down_{s}.weight", *m, dim, x)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

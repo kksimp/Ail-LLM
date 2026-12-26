@@ -1,0 +1,598 @@
+# The image model's VAE decoder on the GPU (`flux --gpu`). The 3x3 convolutions are Winograd's F(4x4, 3x3) with the product
+# and the inverse of esrgan_gpu.ail (`eg_mul`, `eg_inv`), 2.25 products of a channel pair a pixel in place of 9; the
+# forward transform here also takes the group norm and SiLU before a convolution, so no normed map is stored. Maps are halves,
+# channels last, and a convolution goes in strips of blocks, so past the maps themselves the buffers stay small: a 1024x1024
+# picture peaks at about 1.2 GB. A convolution's weights are transformed into one buffer just before it runs. The middle
+# attention (one head over every position) is two products of std.gpu.dense where the device has them.
+use std.env
+use std.gpu
+use std.gpu.dense
+
+## Numbers (blocks times channels) the transformed maps of a strip hold.
+FLUX_VCAP := 1024 * 512
+
+## Pixels a thread of `fv_gsum` sums; `FLUX_VAE_MSL` has the same number.
+FLUX_VBLK := 1024
+
+## Queries of the middle attention at a time.
+FLUX_VQ := 256
+
+## A map on the device: `h` by `w` pixels of `c` channels, halves.
+struct FluxVMap
+    b gpu.Buffer
+    h int
+    w int
+    c int
+
+struct FluxVCell
+    ## Buffers not in use.
+    idle List[gpu.Buffer]
+    ## Bytes made, now and at most.
+    now int
+    most int
+
+struct FluxVGpu
+    k FluxGk
+    d FluxDir
+    ps Map[str, gpu.Pipeline]
+    ## The product: `eg_mul`, or wino_simd.ail's.
+    mm WnMul
+    dn dense.Product?
+    pool ref FluxVCell
+    ## Transformed weights, a strip's transformed maps and results, a norm's sums and scales.
+    w gpu.Buffer
+    v gpu.Buffer
+    m gpu.Buffer
+    sums gpu.Buffer
+    ss gpu.Buffer
+
+fn FluxVGpu.take(self, n int) gpu.Buffer ! Fail
+    c := self.pool
+    mut best := -1
+    for i, b in c.idle.enumerate()
+        if b.size() >= n and (best < 0 or b.size() < c.idle[best].size())
+            best = i
+    if best >= 0
+        return c.idle.remove_at(best)
+    # Buffers too small for this map were a smaller picture's: they are not wanted again.
+    for b in c.idle
+        c.now -= b.size()
+        b.release()
+    c.idle = []
+    c.now += n
+    c.most = c.most.max(c.now)
+    self.k.dev.buffer(n) else err
+        return flux_gerr(err)
+
+fn FluxVGpu.give(self, b gpu.Buffer)
+    self.pool.idle.push(b)
+
+fn FluxVGpu.map(self, h int, w int, c int) FluxVMap ! Fail
+    FluxVMap(b: self.take(2 * h * w * c)?, h: h, w: w, c: c)
+
+fn FluxVGpu.open(k FluxGk, d FluxDir, side int) FluxVGpu ! Fail
+    lib := k.dev.library("#define EG_T half\n#define EG_T4 half4\n{EG_MSL}") else err
+        return Fail(msg: "flux --gpu: kernels: {err.why}")
+    own := k.dev.library(FLUX_VAE_MSL) else err
+        return Fail(msg: "flux --gpu: kernels: {err.why}")
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["eg_mul", "eg_inv"]
+        ps[e] = lib.pipeline(k.dev, e) else err
+            return Fail(msg: "flux --gpu: {e}: {err.why}")
+    for e in [
+        "fv_weight",
+        "fv_weight1",
+        "fv_fwd",
+        "fv_gsum",
+        "fv_gfold",
+        "fv_gapply",
+        "fv_put",
+        "fv_rgb",
+        "fv_attn",
+        "fv_soft",
+        "fv_turn",
+    ]
+        ps[e] = own.pipeline(k.dev, e) else err
+            return Fail(msg: "flux --gpu: {e}: {err.why}")
+    # the fastest of four tiles on an M2 at 512x512: 1153 ms the whole decoder, `plain` 1300, the same pixels
+    mm := wn_mul_open(k.dev, ps["eg_mul"], false, 64, "64 64 16") else err
+        return Fail(msg: "flux --gpu: {err.why}")
+    mut dn := none
+    if k.simd or k.coop > 0
+        dn = dense.open(k.dev, dense.Kind(half: k.coop > 0 and (env.get("AIL_FLUX_ATT") else "") == "half")) else err
+            return flux_gerr(err)
+    FluxVGpu(
+        k: k,
+        d: d,
+        ps: ps,
+        mm: mm,
+        dn: dn,
+        pool: ref FluxVCell(idle: [], now: 0, most: 0),
+        w: k.buf(36 * 512 * 512 / 2)?,
+        v: k.buf(36 * FLUX_VCAP / 2)?,
+        m: k.buf(36 * FLUX_VCAP)?,
+        sums: k.buf((side * side / FLUX_VBLK + 1) * 64)?,
+        ss: k.buf(2 * 512)?,
+    )
+
+fn FluxVGpu.job(self, e str, bufs List[gpu.Buffer], consts List[int], n int) gpu.Job
+    eg_ew(self.ps[e], bufs, consts, n)
+
+## A bf16 tensor's bytes on the device, on their own.
+fn FluxVGpu.raw(self, name str) gpu.Buffer ! Fail
+    t := self.d.need(name)?
+    if t.dtype != "BF16"
+        return Fail(msg: "{name}: expected BF16")
+    f := self.d.files[t.f]
+    b := self.k.dev.upload_range(f, t.off, t.n) else err
+        return flux_gerr(err)
+    fs.drop(f, t.off, t.n)
+    b
+
+## The jobs of group norm `name` over `x` (32 groups): each channel's scale and shift into `ss`. Returns its weights' buffers.
+fn FluxVGpu.norm(self, mut js List[gpu.Job], name str, x FluxVMap) List[gpu.Buffer] ! Fail
+    wt := self.k.vec(self.d.vec("{name}.weight")?)?
+    bs := self.k.vec(self.d.vec("{name}.bias")?)?
+    px := x.h * x.w
+    nb := (px + FLUX_VBLK - 1) / FLUX_VBLK
+    js.push(self.job("fv_gsum", [x.b, self.sums], [px, x.c / 32], nb * 32))
+    js.push(self.job(
+        "fv_gfold",
+        [self.sums, wt, bs, self.ss],
+        [nb, x.c, px * (x.c / 32), flux_fbits(0.000001)],
+        x.c,
+    ))
+    [wt, bs]
+
+## Convolution `name` of `x` (doubled first with `up`; through group norm `norm` and SiLU first unless it is empty) into a
+## new map, or with `onto` added to that map in place.
+fn FluxVGpu.conv(self, name str, x FluxVMap, up int, norm str, onto FluxVMap?) FluxVMap ! Fail
+    t := self.d.need("{name}.weight")?
+    oc := t.shape[0]
+    ks := t.shape[1]
+    ic := t.shape[3]
+    if ic != x.c or ic % 4 != 0
+        return Fail(msg: "{name}: {ic} inputs on a map of {x.c} channels")
+    ocp := (oc + 3) / 4 * 4
+    raw := self.raw("{name}.weight")?
+    bs := self.k.vec(self.d.vec("{name}.bias")?)?
+    mut js := List[gpu.Job]()
+    mut done := [raw, bs]
+    if norm != ""
+        done.extend(self.norm(mut js, norm, x)?)
+    h := x.h << up
+    w := x.w << up
+    out := onto else self.map(h, w, ocp)?
+    mode := if onto == none then 0 else 1
+    mut chunks := List[List[gpu.Job]]()
+    if ks == 1
+        if up != 0 or norm != ""
+            return Fail(msg: "{name}: a 1x1 convolution after a norm")
+        js.push(self.job("fv_weight1", [raw, self.w], [oc, ic, ocp], ocp * ic))
+        # a run of pixels that begins at a multiple of 256 bytes in both maps
+        run := (36 * FLUX_VCAP / ocp).min(65536) / 128 * 128
+        mut p := 0
+        while p < h * w
+            n := (h * w - p).min(run)
+            js.push(self.mm.job(1, x.b, self.w, self.m, n, ic, ocp, ic, [2 * p * ic, 0, 0]))
+            mut j := self.job("fv_put", [self.m, bs, out.b], [ocp / 4, oc, mode], n * ocp / 4)
+            j.offs = [0, 0, 2 * p * ocp]
+            js.push(j)
+            p += n
+        chunks.push(js)
+    elif ks == 3
+        js.push(self.job("fv_weight", [raw, self.w], [oc, ic, ocp], ocp * ic))
+        bw := eg_blocks(w)
+        bh := eg_blocks(h)
+        rows := (FLUX_VCAP / ic.max(ocp) / bw).max(1)
+        mut y := 0
+        while y < bh
+            n := (bh - y).min(rows) * bw
+            js.extend([
+                self.job(
+                    "fv_fwd",
+                    [x.b, self.v, self.ss],
+                    [x.h, x.w, ic / 4, up, y, bw, n, if norm == "" then 0 else 1],
+                    n * ic / 4,
+                ),
+                self.mm.job(36, self.v, self.w, self.m, n, ic, ocp, ic, []),
+                self.job(
+                    "eg_inv",
+                    [self.m, bs, out.b, out.b, out.b],
+                    [h, w, ocp / 4, y, bw, n, 0, oc, flux_fbits(1.0), mode, flux_fbits(1.0)],
+                    n * ocp / 4,
+                ),
+            ])
+            y += rows
+            if js.len() >= 24
+                chunks.push(js)
+                js = []
+        chunks.push(js)
+    else
+        return Fail(msg: "{name}: a {ks}x{ks} convolution")
+    self.k.run(chunks)?
+    for b in done
+        b.release()
+    out
+
+## A residual block; `x` is given back.
+fn FluxVGpu.res(self, p str, x FluxVMap) FluxVMap ! Fail
+    a := self.conv("{p}.conv1", x, 0, "{p}.norm1", none)?
+    short := if self.d.t.contains("{p}.conv_shortcut.weight") then self.conv(
+        "{p}.conv_shortcut",
+        x,
+        0,
+        "",
+        none,
+    )? else x
+    out := self.conv("{p}.conv2", a, 0, "{p}.norm2", short)?
+    self.give(a.b)
+    if short.c != x.c
+        self.give(x.b)
+    out
+
+## The middle attention, added to `x`.
+fn FluxVGpu.attention(self, p str, x FluxVMap) ! Fail
+    k := self.k
+    n := x.h * x.w
+    c := x.c
+    mut js := List[gpu.Job]()
+    mut done := self.norm(mut js, "{p}.group_norm", x)?
+    g := k.buf(n * c)?
+    q := k.buf(n * c)?
+    key := k.buf(n * c)?
+    val := k.buf(n * c)?
+    kh := k.buf(n * c / 2)?
+    vh := k.buf(n * c / 2)?
+    out := k.buf(n * c)?
+    done.extend([g, q, key, val, kh, vh, out])
+    js.push(self.job("fv_gapply", [x.b, self.ss, g], [c / 4], n * c / 4))
+    mut mats := List[FluxGMat]()
+    for t in [("to_q", q), ("to_k", key), ("to_v", val)]
+        m := k.mat(self.d.lin("{p}.{t.0}")?)?
+        mats.push(m)
+        js.push(k.prod(m, FluxAt(b: g), n, FluxAt(b: t.1), c, 0))
+    js.push(k.dk.half(key, kh, c, 0, c, n))
+    mut chunks := List[List[gpu.Job]]()
+    scale := flux_fbits(1.0 / c.to_float().sqrt())
+    if dn := self.dn
+        # The keys are the scores' matrix, and the values by channel the matrix of the sums.
+        sc := k.buf(FLUX_VQ * n)?
+        done.push(sc)
+        js.push(self.job("fv_turn", [val, vh], [n, c], n * c))
+        mut t := 0
+        while t < n
+            m := (n - t).min(FLUX_VQ)
+            js.extend([
+                dn.job(kh, q, k.zero, sc, dense.Shape(
+                    rows: n,
+                    cols: c,
+                    ntok: m,
+                    biased: false,
+                    offs: [0, 4 * t * c, 0, 0],
+                )),
+                gpu.Job(p: self.ps["fv_soft"], bufs: [sc], consts: [n, scale], n: m * 256, tg: 256),
+                dn.job(vh, sc, k.zero, out, dense.Shape(
+                    rows: c,
+                    cols: n,
+                    ntok: m,
+                    biased: false,
+                    offs: [0, 0, 0, 4 * t * c],
+                )),
+            ])
+            t += m
+            if js.len() >= 24
+                chunks.push(js)
+                js = []
+    else
+        js.push(k.dk.half(val, vh, c, 0, c, n))
+        js.push(gpu.Job(
+            p: self.ps["fv_attn"],
+            bufs: [q, kh, vh, out],
+            consts: [n, c, scale],
+            n: n * 32,
+            tg: 32,
+        ))
+    o := k.mat(self.d.lin("{p}.to_out")?)?
+    mats.push(o)
+    js.push(k.prod(o, FluxAt(b: out), n, FluxAt(b: g), c, 0))
+    js.push(self.job("fv_put", [g, k.zero, x.b], [c / 4, 0, 1], n * c / 4))
+    chunks.push(js)
+    k.run(chunks)?
+    for m in mats
+        m.release()
+    for b in done
+        b.release()
+
+## `flux_vae_decode` on the device from the folder `dir`: `lat` (`lh` by `lw` tokens of 128) to the picture, 3 numbers a pixel.
+pub fn flux_gvae(k FluxGk, dir str, lat List[f32], lh int, lw int) List[f32] ! Fail
+    d := flux_open_dir(dir)?
+    g := FluxVGpu.open(k, d, 16 * lh.max(lw))?
+    z := flux_vae_latent(d.vec("bn.running_mean")?, d.vec("bn.running_var")?, lat, lh, lw)
+    f := k.vec(z)?
+    mut x := g.map(2 * lh, 2 * lw, 32)?
+    k.run([[k.dk.half(f, x.b, 32, 0, 32, 4 * lh * lw)]])?
+    f.release()
+    for name in ["post_quant_conv", "decoder.conv_in"]
+        y := g.conv(name, x, 0, "", none)?
+        g.give(x.b)
+        x = y
+    x = g.res("decoder.mid_block.resnets.0", x)?
+    g.attention("decoder.mid_block.attentions.0", x)?
+    x = g.res("decoder.mid_block.resnets.1", x)?
+    mut i := 0
+    while d.t.contains("decoder.up_blocks.{i}.resnets.0.conv1.weight")
+        p := "decoder.up_blocks.{i}"
+        mut j := 0
+        while d.t.contains("{p}.resnets.{j}.conv1.weight")
+            x = g.res("{p}.resnets.{j}", x)?
+            j += 1
+        if d.t.contains("{p}.upsamplers.0.conv.weight")
+            y := g.conv("{p}.upsamplers.0.conv", x, 1, "", none)?
+            g.give(x.b)
+            x = y
+        i += 1
+    y := g.conv("decoder.conv_out", x, 0, "decoder.conv_norm_out", none)?
+    g.give(x.b)
+    n := y.h * y.w
+    rgb := k.buf(3 * n)?
+    k.run([[g.job("fv_rgb", [y.b, rgb], [], n)]])?
+    img := [v.to_f32() for v in rgb.read_f32(3 * n)]
+    g.give(y.b)
+    for b in [rgb, g.w, g.v, g.m, g.sums, g.ss]
+        b.release()
+    for b in g.pool.idle
+        b.release()
+    if (env.get("AIL_FLUX_PROF") else "") != ""
+        io.eprint("[flux] VAE maps at most {g.pool.most / 1048576} MB, strips {(g.w.size() + g.v.size() + g.m.size()) / 1048576} MB")
+    img
+
+FLUX_VAE_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    #define FV_R2 1.41421356237309505f
+    #define FV_H2 0.70710678118654752f
+
+    static inline float fv_bf(ushort u) \{ return as_type<float>(uint(u) << 16); }
+
+    // eg_weight for bf16 weights with a tap's inputs side by side ([out][row][column][in]): out[(f * ic + c) * ocp + o].
+    kernel void fv_weight(device const ushort *w [[buffer(0)]], device half *out [[buffer(1)]], constant int &oc [[buffer(2)]],
+        constant int &ic [[buffer(3)]], constant int &ocp [[buffer(4)]], constant int &n [[buffer(5)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int o = i / ic;
+        int c = i % ic;
+        float k[9];
+        for (int j = 0; j < 9; j++) k[j] = o < oc ? fv_bf(w[(o * 9 + j) * ic + c]) : 0.0f;
+        float t[18];
+        for (int x = 0; x < 3; x++) \{
+            float a = k[x];
+            float b = k[3 + x];
+            float d = k[6 + x];
+            t[x] = a;
+            t[3 + x] = -(2.0f * a + FV_R2 * b + d) / 3.0f;
+            t[6 + x] = -(2.0f * a - FV_R2 * b + d) / 3.0f;
+            t[9 + x] = (a + FV_R2 * b + 2.0f * d) / 6.0f;
+            t[12 + x] = (a - FV_R2 * b + 2.0f * d) / 6.0f;
+            t[15 + x] = d;
+        }
+        for (int y = 0; y < 6; y++) \{
+            float a = t[3 * y];
+            float b = t[3 * y + 1];
+            float d = t[3 * y + 2];
+            float r[6];
+            r[0] = a;
+            r[1] = -(2.0f * a + FV_R2 * b + d) / 3.0f;
+            r[2] = -(2.0f * a - FV_R2 * b + d) / 3.0f;
+            r[3] = (a + FV_R2 * b + 2.0f * d) / 6.0f;
+            r[4] = (a - FV_R2 * b + 2.0f * d) / 6.0f;
+            r[5] = d;
+            for (int x = 0; x < 6; x++) out[((6 * y + x) * ic + c) * ocp + o] = half(r[x]);
+        }
+    }
+
+    // A 1x1 convolution's weights as eg_mul reads one point: out[c * ocp + o].
+    kernel void fv_weight1(device const ushort *w [[buffer(0)]], device half *out [[buffer(1)]], constant int &oc [[buffer(2)]],
+        constant int &ic [[buffer(3)]], constant int &ocp [[buffer(4)]], constant int &n [[buffer(5)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int o = i / ic;
+        int c = i % ic;
+        out[c * ocp + o] = half(o < oc ? fv_bf(w[i]) : 0.0f);
+    }
+
+    #define FV_FWD(a, b, c, d, e, f, o0, o1, o2, o3, o4, o5) \{ \\
+        float4 s1 = e - 2.0f * c; float4 d1 = FV_H2 * d - FV_R2 * b; \\
+        float4 s2 = e - 0.5f * c; float4 d2 = FV_R2 * d - FV_H2 * b; \\
+        o0 = a - 2.5f * c + e; o1 = s1 + d1; o2 = s1 - d1; o3 = s2 + d2; o4 = s2 - d2; o5 = b - 2.5f * d + f; }
+
+    // eg_fwd, each pixel through its channel's scale and shift (`ss`: the scales, then the shifts) and SiLU first with `nrm`.
+    kernel void fv_fwd(device const half4 *x [[buffer(0)]], device half4 *v [[buffer(1)]], device const float4 *ss [[buffer(2)]],
+        constant int &h [[buffer(3)]], constant int &w [[buffer(4)]], constant int &cq [[buffer(5)]], constant int &up [[buffer(6)]],
+        constant int &by0 [[buffer(7)]], constant int &bw [[buffer(8)]], constant int &nb [[buffer(9)]], constant int &nrm [[buffer(10)]],
+        constant int &n [[buffer(11)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int c = i % cq;
+        int b = i / cq;
+        int py = 4 * (by0 + b / bw) - 1;
+        int px = 4 * (b % bw) - 1;
+        int hh = h << up;
+        int ww = w << up;
+        float4 sc = float4(1.0f);
+        float4 sh = float4(0.0f);
+        if (nrm != 0) \{
+            sc = ss[c];
+            sh = ss[cq + c];
+        }
+        float4 t[36];
+        for (int r = 0; r < 6; r++) \{
+            int yy = py + r;
+            float4 d[6];
+            for (int k = 0; k < 6; k++) \{
+                int xx = px + k;
+                d[k] = float4(0.0f);
+                if (yy >= 0 && yy < hh && xx >= 0 && xx < ww) \{
+                    float4 e = float4(x[((yy >> up) * w + (xx >> up)) * cq + c]);
+                    if (nrm != 0) \{
+                        e = e * sc + sh;
+                        e = e / (1.0f + exp(-e));
+                    }
+                    d[k] = e;
+                }
+            }
+            FV_FWD(d[0], d[1], d[2], d[3], d[4], d[5], t[6 * r], t[6 * r + 1], t[6 * r + 2], t[6 * r + 3], t[6 * r + 4], t[6 * r + 5])
+        }
+        for (int k = 0; k < 6; k++) \{
+            float4 o[6];
+            FV_FWD(t[k], t[6 + k], t[12 + k], t[18 + k], t[24 + k], t[30 + k], o[0], o[1], o[2], o[3], o[4], o[5])
+            for (int r = 0; r < 6; r++) v[((6 * r + k) * nb + b) * cq + c] = half4(o[r]);
+        }
+    }
+
+    // A group's sum and sum of squares over a run of 1024 pixels, a pixel's numbers summed first.
+    kernel void fv_gsum(device const half4 *x [[buffer(0)]], device float *sums [[buffer(1)]], constant int &px [[buffer(2)]],
+        constant int &gs [[buffer(3)]], constant int &n [[buffer(4)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int g = i % 32;
+        int b = i / 32;
+        int q = gs / 4;
+        float s = 0.0f;
+        float s2 = 0.0f;
+        for (int p = b * 1024; p < min((b + 1) * 1024, px); p++) \{
+            float4 a = float4(0.0f);
+            float4 a2 = float4(0.0f);
+            for (int j = 0; j < q; j++) \{
+                float4 v = float4(x[(p * 32 + g) * q + j]);
+                a += v;
+                a2 += v * v;
+            }
+            s += a.x + a.y + a.z + a.w;
+            s2 += a2.x + a2.y + a2.z + a2.w;
+        }
+        sums[b * 64 + g] = s;
+        sums[b * 64 + 32 + g] = s2;
+    }
+
+    // A channel's scale and shift: group norm's, from its group's sums.
+    kernel void fv_gfold(device const float *sums [[buffer(0)]], device const float *wt [[buffer(1)]], device const float *bs [[buffer(2)]],
+        device float *ss [[buffer(3)]], constant int &nb [[buffer(4)]], constant int &c [[buffer(5)]], constant int &cnt [[buffer(6)]],
+        constant int &eb [[buffer(7)]], constant int &n [[buffer(8)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        int g = i / (c / 32);
+        float s = 0.0f;
+        float s2 = 0.0f;
+        for (int b = 0; b < nb; b++) \{
+            s += sums[b * 64 + g];
+            s2 += sums[b * 64 + 32 + g];
+        }
+        float mean = s / float(cnt);
+        float var = max(s2 / float(cnt) - mean * mean, 0.0f);
+        float sc = wt[i] / sqrt(var + as_type<float>(eb));
+        ss[i] = sc;
+        ss[c + i] = bs[i] - mean * sc;
+    }
+
+    kernel void fv_gapply(device const half4 *x [[buffer(0)]], device const float4 *ss [[buffer(1)]], device float4 *out [[buffer(2)]],
+        constant int &cq [[buffer(3)]], constant int &n [[buffer(4)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i < n) out[i] = float4(x[i]) * ss[i % cq] + ss[cq + i % cq];
+    }
+
+    // A product's numbers, with the bias of its first `oc` channels, over the map or with `mode` 1 onto it.
+    kernel void fv_put(device const float4 *m [[buffer(0)]], device const float *bias [[buffer(1)]], device half4 *out [[buffer(2)]],
+        constant int &cq [[buffer(3)]], constant int &oc [[buffer(4)]], constant int &mode [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        float4 e = m[i];
+        int c = 4 * (i % cq);
+        for (int j = 0; j < 4; j++)
+            if (c + j < oc) e[j] += bias[c + j];
+        if (mode != 0) e += float4(out[i]);
+        out[i] = half4(e);
+    }
+
+    kernel void fv_rgb(device const half4 *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        float4 v = float4(x[i]);
+        out[3 * i] = v.x;
+        out[3 * i + 1] = v.y;
+        out[3 * i + 2] = v.z;
+    }
+
+    // out[c][p] = x[p][c] as halves.
+    kernel void fv_turn(device const float *x [[buffer(0)]], device half *out [[buffer(1)]], constant int &np [[buffer(2)]],
+        constant int &nc [[buffer(3)]], constant int &n [[buffer(4)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i < n) out[(i % np) + (i / np) * np] = half(x[(i % np) * nc + i / np]);
+    }
+
+    // The softmax of `scale` times each row of n numbers, a threadgroup of 256 a row.
+    kernel void fv_soft(device float *s [[buffer(0)]], constant int &n [[buffer(1)]], constant int &sb [[buffer(2)]],
+        uint lid [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[256];
+        device float *r = s + long(gid) * long(n);
+        float sc = as_type<float>(sb);
+        float mx = -1.0e30f;
+        for (int i = int(lid); i < n; i += 256) mx = max(mx, r[i]);
+        red[lid] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] = max(red[lid], red[lid + k]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        mx = red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float t = 0.0f;
+        for (int i = int(lid); i < n; i += 256) t += exp(sc * (r[i] - mx));
+        red[lid] = t;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 128; k > 0; k >>= 1) \{
+            if (lid < k) red[lid] += red[lid + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float f = 1.0f / red[0];
+        for (int i = int(lid); i < n; i += 256) r[i] = exp(sc * (r[i] - mx)) * f;
+    }
+
+    // The one-head attention without std.gpu.dense: a query a threadgroup of 32, the score's channels over its threads.
+    kernel void fv_attn(device const float *q [[buffer(0)]], device const half *kh [[buffer(1)]], device const half *vh [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &c [[buffer(5)]], constant int &sb [[buffer(6)]],
+        uint lid [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) \{
+        threadgroup float red[32];
+        int w = c / 32;
+        int c0 = int(lid) * w;
+        long qo = long(gid) * long(c) + long(c0);
+        float sc = as_type<float>(sb);
+        float o[16];
+        for (int d = 0; d < 16; d++) o[d] = 0.0f;
+        float mx = -1.0e30f;
+        float l = 0.0f;
+        for (int p = 0; p < n; p++) \{
+            long ko = long(p) * long(c) + long(c0);
+            float dot = 0.0f;
+            for (int d = 0; d < w; d++) dot += q[qo + d] * float(kh[ko + d]);
+            red[lid] = dot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sum = 0.0f;
+            for (int j = 0; j < 32; j++) sum += red[j];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            sum *= sc;
+            float mn = max(mx, sum);
+            float a = exp(mx - mn);
+            float e = exp(sum - mn);
+            l = l * a + e;
+            for (int d = 0; d < w; d++) o[d] = o[d] * a + e * float(vh[ko + d]);
+            mx = mn;
+        }
+        for (int d = 0; d < w; d++) out[qo + d] = o[d] / l;
+    }
+"""
