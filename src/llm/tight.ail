@@ -1,0 +1,336 @@
+# A model larger than the memory that is free. Its weights are the file's own mapped pages, and every token reads all of them
+# in the same order: the system lets go of the pages unused for longest, which are the next ones needed, so each token read
+# the whole file from the disk again (an 8B file of 4.9 GB held to 4 GB: 4.3 GB a token). Here the layers that fit stay
+# where they are (`fs.hold`) as a pass leaves them, and the others are asked for ahead of the pass and evicted behind it,
+# so a token reads only what does not fit. No number changes.
+use std.env
+use std.fs
+use std.os
+use std.time
+
+## Bytes of the layers asked for ahead of the pass, one layer at least.
+KEEP_AHEAD := 67108864
+## Bytes of one ask: Linux reads no more than about this much for one.
+KEEP_ASK := 4194304
+## Memory left for the pages of the layers not held, besides the one in use and those asked for. With too little, pages asked
+## for were gone again before their use.
+KEEP_SLACK := 67108864
+## Pages read in a pass to see how much of the weights is in memory.
+KEEP_PROBE := 128
+
+pub struct Tight
+    ## Whether the model is run this way.
+    on bool = false
+    ## Whether each pass looks if it has to be (`tight_watch`): the model takes much of the free memory.
+    watch bool = false
+    ## Bytes of weights a token uses.
+    total int = 0
+    ## `disk_read` at the start of the last pass while the model did not fit, -1 before one.
+    read int = -1
+    ## Where the system does not say what was read: whether to look for it (`tight_missing`), the bytes found gone as this
+    ## pass came to them and as the last one did, and those gone after the last.
+    look bool = false
+    found int = 0
+    last int = 0
+    gone int = 0
+    passes int = 0
+    ## Moves the pages `tight_missing` reads.
+    looks int = 0
+    ## For each layer, and last for the output matrix: where its weights lie, as offsets and lengths in turn.
+    parts List[List[int]] = []
+    bytes_of List[int] = []
+    held List[bool] = []
+    ## Whether a group was asked for since a pass last left it.
+    asked List[bool] = []
+    ## Bytes that may still be held.
+    room int = 0
+    ## Whether the system still holds layers (`fs.hold`).
+    pin bool = true
+    ## Free memory (`tight_free`) below which a held layer is given back.
+    low int = 0
+
+## The state for a model of `n_layers` layers in the mapped file `g`: off for one far smaller than free memory, for a mixture
+## (its busiest experts stay in memory by themselves) and where free memory is not known. `AIL_LLM_KEEP=0` never holds
+## anything, `AIL_LLM_KEEP=N` holds up to N MB, whatever is free.
+fn tight_new(g Gguf, n_layers int, mapped bool) Tight
+    v := env.get("AIL_LLM_KEEP") else ""
+    if not mapped or v == "0"
+        return Tight()
+    mut parts := [List[int]() for _i in 0..n_layers + 1]
+    out := if g.tensors.contains("output.weight") then "output.weight" else "token_embd.weight"
+    for name, t in g.tensors
+        if name.contains("_exps.")
+            return Tight()
+        li := if name == out then n_layers else tight_layer(name)
+        if li >= 0 and li <= n_layers
+            parts[li].push(t.off)
+            parts[li].push(t.nbytes)
+    sizes := [tight_bytes(p) for p in parts]
+    mut total := 0
+    for s in sizes
+        total += s
+    mut big := 0
+    for i in 0..n_layers
+        big = big.max(sizes[i])
+    free := tight_free()
+    if total == 0 or v == "" and (free <= 0 or total <= free / 3 * 2)
+        return Tight()
+    Tight(
+        watch: v == "",
+        look: v == "" and disk_read() < 0,
+        on: v != "",
+        parts: [tight_merged(p) for p in parts],
+        bytes_of: sizes,
+        total: total,
+        held: [false for _p in parts],
+        asked: [false for _p in parts],
+        room: (v.to_int() else 0) * 1000000,
+        low: big + big.max(KEEP_AHEAD) + KEEP_SLACK,
+    )
+
+## Whether layers are held, or will be once a pass has begun: the first text's blocks are laid out before that.
+fn tight_soon(m Model) bool
+    m.tight.on or m.tight.watch and m.tight.total > tight_free()
+
+## At the start of a pass: whether to hold layers from here on. A token then reads what does not fit and the room kept
+## free (`low`). Where more than that room does not fit, that is the better way at once. Closer to a fit the system may do
+## well by itself (50 MB a token for a model 2% too large, 17.7 tokens a second against 1.9 with layers held), or not: there
+## the bytes the last pass read decide.
+fn tight_watch(m Model)
+    read := disk_read()
+    if m.tight.look
+        tight_watch_pages(m)
+        return
+    over := m.tight.total - tight_free()
+    if over < 0
+        return
+    last := if m.tight.read < 0 or read < 0 then 0 else read - m.tight.read
+    m.tight.read = read
+    if over < m.tight.low and last < over + m.tight.low
+        return
+    tight_start(m, over)
+
+## `tight_watch` where the system does not say what was read (macOS). Free memory does not decide there: it leaves out what
+## the system would take from other programs, so a model that fits can look far too large. What two passes in a row found
+## gone from memory does, by the same rule.
+fn tight_watch_pages(m Model)
+    m.tight.passes += 1
+    read := m.tight.found
+    m.tight.found = 0
+    if m.tight.passes == 1
+        # No pass has read the weights yet.
+        return
+    mut gone := 0
+    for g in 0..m.tight.parts.len()
+        gone += tight_missing(m, g)
+    over := gone.min(m.tight.gone)
+    last := read.min(m.tight.last)
+    m.tight.gone = gone
+    m.tight.last = read
+    if over >= m.tight.low or last >= over + m.tight.low
+        tight_start(m, over)
+
+## Holds layers from here on, for a model of which `over` bytes do not fit.
+fn tight_start(m Model, over int)
+    m.tight.watch = false
+    m.tight.on = true
+    m.tight.room = (m.tight.total - over - m.tight.low).max(0)
+
+## About how many bytes of layer `g` are not in memory: a page in each `total / KEEP_PROBE` bytes is read, another one each
+## time, and one that takes as long as a disk does was not there.
+fn tight_missing(m Model, g int) int
+    step := (m.tight.total / KEEP_PROBE).max(4096)
+    m.tight.looks += 1
+    mut at := m.tight.looks * 40503 * 4096 % step
+    mut slow := 0
+    mut s := 0
+    p := m.tight.parts[g]
+    for i in 0..p.len() / 2
+        while at < p[2 * i + 1]
+            t0 := time.mono_ns()
+            s += m.d.u8(p[2 * i] + at)
+            if time.mono_ns() - t0 > TOUCH_PROBE_NS
+                slow += 1
+            at += step
+        at -= p[2 * i + 1]
+    if s < 0 then 0 else slow * step
+
+## Bytes this process has had read from the disk, its page faults included, -1 where the system does not say.
+fn disk_read() int
+    for line in (fs.read_text("/proc/self/io") else "").split("\n")
+        if line.starts_with("read_bytes:")
+            return line.words()[1].to_int() else -1
+    -1
+
+## The layer in a tensor's name (`blk.N.`), -1 for none.
+fn tight_layer(name str) int
+    w := name.split(".")
+    if w.len() < 3 or w[0] != "blk" then -1 else w[1].to_int() else -1
+
+fn tight_bytes(p List[int]) int
+    mut s := 0
+    for i in 0..p.len() / 2
+        s += p[2 * i + 1]
+    s
+
+## The ranges `p` in the file's order, those that touch or nearly do (tensors are padded) as one.
+fn tight_merged(p List[int]) List[int]
+    mut rs := [(p[2 * i], p[2 * i + 1]) for i in 0..p.len() / 2]
+    rs.sort()
+    mut out := List[int]()
+    for r in rs
+        at, n := r
+        k := out.len()
+        if k > 0 and at - (out[k - 2] + out[k - 1]) < 4096
+            out[k - 1] = at + n - out[k - 2]
+        else
+            out.push(at)
+            out.push(n)
+    out
+
+## Called as a pass comes to layer `li`: the layer before it is held or let go, and the next ones not held are asked for.
+fn tight_at(m Model, li int)
+    if li == 0 and m.tight.watch
+        tight_watch(m)
+    n := m.tight.parts.len()
+    if m.tight.watch and m.tight.look
+        m.tight.found += tight_missing(m, li)
+        if li == n - 2
+            m.tight.found += tight_missing(m, n - 1)
+    if not m.tight.on
+        return
+    tight_leave(m, (li + n - 1) % n)
+    if li == 0
+        # The last layer: its pass went on to the output matrix.
+        tight_leave(m, n - 2)
+    tight_give(m, li)
+    mut ahead := 0
+    for k in 1..n
+        g := (li + k) % n
+        if m.tight.held[g]
+            continue
+        if ahead > 0 and ahead + m.tight.bytes_of[g] > KEEP_AHEAD
+            return
+        ahead += m.tight.bytes_of[g]
+        if not m.tight.asked[g]
+            m.tight.asked[g] = true
+            tight_ask(m.d, m.tight.parts[g])
+
+fn tight_ask(d bytes, p List[int])
+    for i in 0..p.len() / 2
+        mut at := 0
+        while at < p[2 * i + 1]
+            fs.will_need(d, p[2 * i] + at, KEEP_ASK.min(p[2 * i + 1] - at))
+            at += KEEP_ASK
+
+fn tight_leave(m Model, g int)
+    if m.tight.held[g]
+        return
+    m.tight.asked[g] = false
+    if m.tight.bytes_of[g] <= m.tight.room
+        # Asked for first: held a page at a time, one that is not in memory comes in slowly.
+        tight_ask(m.d, m.tight.parts[g])
+    if m.tight.bytes_of[g] <= m.tight.room
+        # Refused, the layer still counts as held: it stays mapped where the others are taken out of memory.
+        if m.tight.pin and not tight_hold(m.d, m.tight.parts[g])
+            m.tight.pin = false
+        m.tight.held[g] = true
+        m.tight.room -= m.tight.bytes_of[g]
+        return
+    tight_evict(m.d, m.tight.parts[g])
+
+## Whether the system holds all of `p`: Windows does not.
+fn tight_hold(d bytes, p List[int]) bool
+    for i in 0..p.len() / 2
+        fs.hold(d, p[2 * i], p[2 * i + 1]) else
+            return false
+    true
+
+## Takes the pages that lie whole inside `p` out of memory: those at its ends may be a held layer's too.
+fn tight_evict(d bytes, p List[int])
+    for i in 0..p.len() / 2
+        a := (p[2 * i] + 16383) / 16384 * 16384
+        b := (p[2 * i] + p[2 * i + 1]) / 16384 * 16384
+        if b > a
+            fs.evict(d, a, b - a)
+
+## Gives held layers back, those a pass meets last from layer `li` on first, until free memory is no longer low (a long
+## text's cache grew, or another program), and then holds no more.
+fn tight_give(m Model, li int)
+    free := tight_free()
+    mut need := m.tight.low - free
+    if need <= 0 or free <= 0
+        return
+    m.tight.room = 0
+    n := m.tight.held.len()
+    for k in 1..n
+        g := (li + n - k) % n
+        if need > 0 and m.tight.held[g]
+            tight_evict(m.d, m.tight.parts[g])
+            m.tight.held[g] = false
+            need -= m.tight.bytes_of[g]
+
+## `mem_free`, and on macOS, which has no /proc, the system's own count. 0 where it is not known, and on Windows, where
+## nothing can be held.
+fn tight_free() int
+    a := mem_free()
+    if a > 0 or (env.get("OS") else "") == "Windows_NT" then a else os.memory_available()
+
+## `mem_available`, or less where this process runs under a memory limit of its own (a container): what the limit leaves
+## with the group's file pages given back.
+fn mem_free() int
+    a := mem_available()
+    c := group_free()
+    if c < 0 then a elif a <= 0 then c else a.min(c)
+
+## What the memory control group of this process has left, -1 without a limit.
+fn group_free() int
+    groups := fs.read_text("/proc/self/cgroup") else return -1
+    for line in groups.split("\n")
+        w := line.split(":")
+        if w.len() < 3
+            continue
+        if w[1] == "" or w[1] == "memory"
+            old := w[1] == "memory"
+            base := if old then "/sys/fs/cgroup/memory" else "/sys/fs/cgroup"
+            sub := w[2..].join(":")
+            # In a container the group's own files lie at the mount's top.
+            for dir in ["{base}{sub}", base]
+                n := group_left(dir, old)
+                if n >= 0
+                    return n
+    -1
+
+fn group_left(dir str, old bool) int
+    limit := file_int(if old then "{dir}/memory.limit_in_bytes" else "{dir}/memory.max")
+    used := file_int(if old then "{dir}/memory.usage_in_bytes" else "{dir}/memory.current")
+    # No limit is a number near 2^63 in the older form, the word `max` in the newer.
+    if limit <= 0 or used < 0 or limit > 1.shl(60)
+        return -1
+    pre := if old then "total_" else ""
+    mut n := limit - used
+    for line in (fs.read_text("{dir}/memory.stat") else "").split("\n")
+        w := line.words()
+        if w.len() == 2 and (w[0] == "{pre}active_file" or w[0] == "{pre}inactive_file")
+            n += w[1].to_int() else 0
+    n.max(0)
+
+fn file_int(path str) int
+    (fs.read_text(path) else return -1).trim().to_int() else -1
+
+@test fn a_layers_weights_are_one_range_of_the_file()
+    # Padding between tensors is part of the range; a tensor far off is a range of its own.
+    assert(tight_merged([5000, 100, 0, 4990, 90000, 10]) == [0, 5100, 90000, 10])
+    assert(tight_bytes([5000, 100, 0, 4990, 90000, 10]) == 5100)
+    assert(tight_merged([]) == [])
+    assert(tight_layer("blk.12.attn_q.weight") == 12)
+    assert(tight_layer("output.weight") == -1)
+    assert(tight_layer("v.blk.3.attn_q.weight") == -1)
+
+@needs(fs) @test fn free_memory_is_no_more_than_the_system_says()
+    # With no limit on this process, and on systems without /proc, the two are one.
+    a := mem_available()
+    assert(a <= 0 or mem_free() <= a + 1073741824)
+    assert(tight_free() >= mem_free())
+    assert(group_left("/nonexistent", true) == -1)
+    assert(group_left("/nonexistent", false) == -1)
