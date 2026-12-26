@@ -99,8 +99,15 @@ No other engine in this table: these are ail-llm's two CPU modes on both files.
 
 Measured in early December; the Q4_K_M file with `--act 8` is about twice as fast at prompts since (the table above).
 
-On the CPU ail-llm reads the weights in place from the mapped file, so the memory it owns
-stays under 100 MB on this model.
+On the CPU ail-llm reads the weights in place from the mapped file, so with short prompts the memory it owns
+stays under 100 MB on this model. With a prompt of 8,000 tokens and an 8-bit cache (`--act 8 --kv i8`, Q4_K_M):
+
+| memory owned | prompt | decode |
+|---|---|---|
+| 231 MB | 140.8 tok/s | 22.6 tok/s |
+
+Measured 2026-12-26 with 6 threads, medians of three runs. It was 295 MB before
+[#780](https://github.com/kksimp/Ail-LLM/pull/780) and the newer AIL.
 
 ### 1.5B, long prompts, KV cache forms (cloud)
 
