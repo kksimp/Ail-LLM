@@ -189,6 +189,10 @@ settings of the other engine.
 | echo removal, 20 s of voice (`dereverb --gpu`) | **9.8 to 9.9** (3 runs) | onnxruntime on the CPU 32.8 to 33.7 (3 runs) |
 | picture upscaling, 1024 to 4096 pixels a side (`esrgan --gpu`) | **15.9 to 17.0** (3 runs) | Real-ESRGAN's ncnn tool 29.7 to 30.6 (3 runs) |
 
+A cover picture has no comparison yet: `flux --gpu` paints 1024 by 1024 pixels in 4 steps in **58.9 to 59.0 s** (3 runs,
+2026-12-26) and owns 2.64 GB. In the same session mflux grew swap by more than our 1 GB limit for a test and was stopped in
+its second step.
+
 Peak memory of the same runs:
 
 | task | ail-llm | other engine |
