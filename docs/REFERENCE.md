@@ -357,6 +357,9 @@ are a 45-token prompt and 96 tokens, drafts off; that prompt ran at 27.1 tok/s e
 39.4 with `--act 8` (not the 161-token prompt of the table, so those rows are kept). The
 Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
 
+CPU, 2026-12-26, main 9bac30f2, the same test as the next paragraph's, medians of three rounds in turn: prompt 217.7 tok/s against
+95.5, decode 47.2 (44.2 to 51.1) against 47.7 (47.0 to 48.5), footprint 140 against 1,099 MB. Level with the run before it.
+
 CPU, 2026-12-23, main 922d0eb3, `--act 8`, 4 threads, a prompt of 425 tokens then 128 generated, three rounds in turn
 with Homebrew's llama.cpp (build 12359, b1b770d90, `-ngl 0 -dev none`, with Accelerate): prompt 216.1, 219.5, 218.7 tok/s
 against 95.4, 96.1, 86.7; decode 51.5, 49.5, 47.9 against 49.4, 47.4, 47.6. Load 3.1 at the start. In batches of 31
