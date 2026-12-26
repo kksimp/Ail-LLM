@@ -314,6 +314,17 @@ a run, medians of three rounds in turn with the other engine:
 llama-bench reports no first-token time, so those are the prompt's tokens over its speed. Resident memory on the Q4_K_M file is
 level: 1,258 to 1,261 MB against 1,210 to 1,261.
 
+GPU, 2026-12-26, dc27afc5 (the files of main 9bac30f2, #813; AIL 294800a0 with the GGUF prompt kernels of kksimp/ail#3385), the same Q4_K_M file and
+settings, quiet Mac, medians of two runs in turn after a warm-up; llama.cpp 12359, `llama-bench -ngl 99 -fa 1`, batch 2,048/512:
+
+| prompt | prompt tok/s | first token, ms | decode tok/s | resident | second request to `serve`: prompt, decode | llama.cpp: prompt, decode, resident |
+|---|---|---|---|---|---|---|
+| 75 | 423.7 | 182 | 77.4 | 1,263 MB | 429.8, 76.9 | 641.0, 74.5, 1,211 MB |
+| 800 | 663.9 | 1,218 | 73.1 | 1,269 MB | 666.7, 73.0 | 879.9, 73.2, 1,263 MB |
+| 2,000 | 659.3 | 3,042 | 64.4 | 1,270 MB | 660.2, 64.9 | 833.2, 70.5, 1,332 MB |
+
+Our footprint in these runs is 1,323 to 1,328 MB.
+
 ## Mac (M2, 8 GB), Q4_K_M file
 
 The public 1.5B coder model as a Q4_K_M GGUF file (no GGUF of the trained model exists).
