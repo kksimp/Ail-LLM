@@ -325,6 +325,16 @@ settings, quiet Mac, medians of two runs in turn after a warm-up; llama.cpp 1235
 
 Our footprint in these runs is 1,323 to 1,328 MB.
 
+CPU, long prompt with the 8-bit cache, 2026-12-26, the same file on the M2, quiet, 6 threads, 8,000 tokens then 64 generated,
+`--no-lookup --kv i8 --act 8`, medians of three runs, the same text in all:
+
+| build | footprint | resident | prompt tok/s | decode tok/s |
+|---|---|---|---|---|
+| 5010dac5 (before #780) | 295.1 MB | 1,381 MB | 140.1 | 20.9 |
+| 9bac30f2 | 231.2 MB | 1,322 MB | 140.8 | 22.6 |
+
+MB here is 1,048,576 bytes. Between the two builds lie #780 and the move from AIL 12.24a to 12.26a, so the saving is not #780's alone.
+
 ## Mac (M2, 8 GB), Q4_K_M file
 
 The public 1.5B coder model as a Q4_K_M GGUF file (no GGUF of the trained model exists).
