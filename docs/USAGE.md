@@ -211,7 +211,9 @@ blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its ki
 its q and k rows are copied in Hugging Face's order at upload (the rest maps as it is).
 A GGUF file in the K-quants, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, F16, BF16 or F32 runs in these
 two forms as well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
-compares the logits with the CPU exact path's.
+compares the logits with the CPU exact path's. Running is not always faster: with Pythia 1.4B Q8_0 on an
+M2 the GPU reads prompts about 8 times as fast as the CPU but generates slower, 25 against 32 tok/s
+([speeds](ARCHITECTURES.md#on-the-gpu)).
 
 The dense families run there through std.gpu.token's model options (AIL's std.gpu.62;
 `src/llm/gstd_dense.ail`, the list in [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu)): q and k

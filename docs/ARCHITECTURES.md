@@ -526,6 +526,17 @@ OLMo 2 1B, StableLM 2 1.6B, Granite 3.3 2B, GPT-2 124M, BLOOM 560M, Pythia 160M 
 model Granite 3.1 1B A400M. The long prompts went a token at a time (`AIL_LLM_GPU_PREFILL=0`).
 No GPU hardware was used.
 
+First speeds of the wider set on a real GPU: Pythia 1.4B on the M2, 2026-12-26, main 9bac30f2, quiet, a 438-token prompt then
+128 generated, medians of three rounds in turn, prompt / decode tok/s:
+
+| file | `--gpu-token stdh` | our CPU, exact mode | llama.cpp on the GPU |
+|---|---|---|---|
+| Q4_K_M | 412 / 45.2 | 50 / 30.7 | **888 / 78.9** |
+| Q8_0 | 445 / 25.1 | 58 / 32.0 | **1,019 / 57.9** |
+
+So the GPU pays for long prompts, but on this Q8_0 file the CPU generates faster. The tokens of `stdh` equalled the CPU's over 128
+on the Q4_K_M file; on the Q8_0 file they parted after 30.
+
 Checked 2026-12-07 in the cloud (x86-64, no GPU; lavapipe's subgroups are 8 or 16 lanes, too
 few for std.gpu.token's kernels without that split): `AIL_LLM_TOKEN_CPU=1 --gpu-token stdf` runs the device's plan
 (the same rows, tables, scale and window `std_open` uploads) on the CPU, and its greedy tokens
