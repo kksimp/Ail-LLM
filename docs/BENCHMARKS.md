@@ -80,10 +80,11 @@ Measured 2026-12-26, medians of two runs in turn after a warm-up, 128 tokens; ll
 
 | CPU only | ail-llm, `--act 8` | llama.cpp |
 |---|---|---|
-| prompt, 425 tokens | **216 to 220** | 87 to 96 |
-| decode, 128 tokens | 47.9 to 51.5 | 47.4 to 49.4 |
+| prompt, 425 tokens | **218** | 96 |
+| decode, 128 tokens | 44.2 to 51.1 | 47.0 to 48.5 |
+| memory owned | **140 MB** | 1,099 MB |
 
-The CPU rows are from 2026-12-23, three rounds in turn with 4 threads each. The two are level at decode: the
+The CPU rows are from 2026-12-26, medians or ranges of three rounds in turn with 4 threads each. The two are level at decode: the
 difference is within the spread between rounds.
 
 ### 1.5B, ail-llm's CPU modes
@@ -99,8 +100,15 @@ No other engine in this table: these are ail-llm's two CPU modes on both files.
 
 Measured in early December; the Q4_K_M file with `--act 8` is about twice as fast at prompts since (the table above).
 
-On the CPU ail-llm reads the weights in place from the mapped file, so the memory it owns
-stays under 100 MB on this model.
+On the CPU ail-llm reads the weights in place from the mapped file, so with short prompts the memory it owns
+stays under 100 MB on this model. With a prompt of 8,000 tokens and an 8-bit cache (`--act 8 --kv i8`, Q4_K_M):
+
+| memory owned | prompt | decode |
+|---|---|---|
+| 231 MB | 140.8 tok/s | 22.6 tok/s |
+
+Measured 2026-12-26 with 6 threads, medians of three runs. It was 295 MB before
+[#780](https://github.com/kksimp/Ail-LLM/pull/780) and the newer AIL.
 
 ### 1.5B, long prompts, KV cache forms (cloud)
 
@@ -181,6 +189,10 @@ settings of the other engine.
 | voice converter's vocoder, 10 s in pieces | **1.6** | PyTorch on the GPU 10.0 |
 | echo removal, 20 s of voice (`dereverb --gpu`) | **9.8 to 9.9** (3 runs) | onnxruntime on the CPU 32.8 to 33.7 (3 runs) |
 | picture upscaling, 1024 to 4096 pixels a side (`esrgan --gpu`) | **15.9 to 17.0** (3 runs) | Real-ESRGAN's ncnn tool 29.7 to 30.6 (3 runs) |
+
+A cover picture has no comparison yet: `flux --gpu` paints 1024 by 1024 pixels in 4 steps in **58.9 to 59.0 s** (3 runs,
+2026-12-26) and owns 2.64 GB. In the same session mflux grew swap by more than our 1 GB limit for a test and was stopped in
+its second step.
 
 Peak memory of the same runs:
 

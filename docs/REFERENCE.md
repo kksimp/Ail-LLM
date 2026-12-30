@@ -325,6 +325,16 @@ settings, quiet Mac, medians of two runs in turn after a warm-up; llama.cpp 1235
 
 Our footprint in these runs is 1,323 to 1,328 MB.
 
+CPU, long prompt with the 8-bit cache, 2026-12-26, the same file on the M2, quiet, 6 threads, 8,000 tokens then 64 generated,
+`--no-lookup --kv i8 --act 8`, medians of three runs, the same text in all:
+
+| build | footprint | resident | prompt tok/s | decode tok/s |
+|---|---|---|---|---|
+| 5010dac5 (before #780) | 295.1 MB | 1,381 MB | 140.1 | 20.9 |
+| 9bac30f2 | 231.2 MB | 1,322 MB | 140.8 | 22.6 |
+
+MB here is 1,048,576 bytes. Between the two builds lie #780 and the move from AIL 12.24a to 12.26a, so the saving is not #780's alone.
+
 ## Mac (M2, 8 GB), Q4_K_M file
 
 The public 1.5B coder model as a Q4_K_M GGUF file (no GGUF of the trained model exists).
@@ -346,6 +356,9 @@ with `sums_q6_k` (AIL 48ec4a51). The 821-token rows were not re-run. The 29cc04d
 are a 45-token prompt and 96 tokens, drafts off; that prompt ran at 27.1 tok/s exact and
 39.4 with `--act 8` (not the 161-token prompt of the table, so those rows are kept). The
 Q4_0 file in the same run: decode 12.4 and 18.6 tok/s, prompt 18.7 and 28.4.
+
+CPU, 2026-12-26, main 9bac30f2, the same test as the next paragraph's, medians of three rounds in turn: prompt 217.7 tok/s against
+95.5, decode 47.2 (44.2 to 51.1) against 47.7 (47.0 to 48.5), footprint 140 against 1,099 MB. Level with the run before it.
 
 CPU, 2026-12-23, main 922d0eb3, `--act 8`, 4 threads, a prompt of 425 tokens then 128 generated, three rounds in turn
 with Homebrew's llama.cpp (build 12359, b1b770d90, `-ngl 0 -dev none`, with Accelerate): prompt 216.1, 219.5, 218.7 tok/s
@@ -452,10 +465,11 @@ other engine ran in the same session.
 | voice conversion, 10 s clip, with #614's vocoder too | 20.67, 21.05, 20.97 s (diffusion 15.5 to 15.7, vocoder 2.55 to 2.58 s); footprint 1,293 to 1,321 MB | 922d0eb3; 548c68b2 in turn: 34.85, 34.66, 34.60 s (vocoder 5.34 to 5.37 s) | PyTorch as above | 2026-12-22 |
 | the same with the packed vocoder (#776) | 18.98, 19.26 s (diffusion 15.5 to 15.6, vocoder 1.43 to 1.47 s); footprint 1,310 and 1,314 MB | 8e09bdae; 922d0eb3 in turn: 21.44, 21.46 s (vocoder 2.52 to 2.53 s) | PyTorch as above | 2026-12-23, late evening, quiet Mac |
 | the same with joined products (#798) | 19.67, 19.49 s (diffusion 14.77, 14.62 s); footprint 1,230 and 1,191 MB | 06db1285; 111ffad7 in turn: 20.27, 20.50 s (diffusion 15.88, 15.98 s), 1,309 and 1,260 MB | PyTorch as above | 2026-12-24, quiet Mac; both builds slower than the evening before, so only the pairs compare |
+| voice conversion, 180 s vocal in 19 pieces | 345.46, 345.02, 345.14 s; 1,631 to 1,644 MB | 922d0eb3; 548c68b2 638.69 s, 1,468 MB, one run | not timed | - |
 | echo removal, 20 s of voice, `dereverb --gpu` (#806) | 9.92, 9.78, 9.78 s; footprint 895 MB; 26.76 s on the CPU, one run | 4891e03f | onnxruntime 1.32.0 on the CPU, the music app's script: 32.75, 33.68, 33.03 s; 2,236 MB. Against our CPU path ours agrees to 139 dB, theirs to 117 dB | 2026-12-24, same session, in turn |
 | picture upscaling, 1024x1024 to 4096x4096, `esrgan --gpu` (#808) | 15.9, 15.9, 17.0 s; footprint 769 MB | be1b1191 | Real-ESRGAN's ncnn tool 29.7, 29.8, 30.6 s; 1,512 MB; the pictures are 55.5 dB apart | 2026-12-24, same session, in turn |
 | the same, later that day | 15.96, 15.80, 16.04 s; 789 MB; the same pixels | bf928c43 (main c930fec3); be1b1191 in turn, median 16.0 s | not timed | 2026-12-24, quiet Mac |
-| the same, 180 s vocal in 19 pieces | 345.46, 345.02, 345.14 s; 1,631 to 1,644 MB | 922d0eb3; 548c68b2 638.69 s, 1,468 MB, one run | not timed | - |
+| cover picture, 1024x1024, 4 steps, seed 7, `flux --gpu`, model on the internal disk | 58.9 s median of 3 after a warm-up (58.9 to 59.0): text encoder 1.33, weights 1.21, 4 steps 52.8, VAE 2.96 s; footprint 2,641 MB; the three pictures are byte-identical | 9bac30f2 | none: mflux 0.23.0 (mlx 0.32.4, `--low-ram`, the same 4-bit files) was stopped in step 2 of its warm-up, after swap had grown by 1,159 MB; the limit was 1,024 | 2026-12-26 |
 | song planner, Draft / Final, 3 min | 19.6 / 85.1 to 85.8 s | 2026-12-20 | acestep.cpp 17.7 to 17.8 / 79.4 to 80.6 s | 2026-12-20 |
 | lyric assistant, decode | 35.5 tok/s | a69483f4, two runs | mlx-lm 0.32.2: 32.8 tok/s | earlier the same day |
 | lyric assistant, prompt of 198 tokens | 1,249 and 1,211 ms | a69483f4 | mlx-lm 1,010 to 1,024 ms | earlier the same day |
