@@ -44,7 +44,7 @@ models switches them. The panel shows those of the model in use, the models shee
 there. (Values set before options were per model went to every model on the list then.)
 
 - **Simple** runs every option at its default: on a Mac the whole token on the
-  GPU (`--gpu-token stdh`), otherwise the CPU's exact path; a half-precision KV
+  GPU (`--gpu-token stdh`, `q35` for Qwen 3.5), otherwise the CPU's exact path; a half-precision KV
   cache; drafts from repeats; and the model's own sampling from its
   `generation_config.json`. A model that runs its layers in loops (Dory 2.0) has one option here too:
   *Loops*, from 1 to the most its file allows, for the next question on. Its answers name the count.
