@@ -20,8 +20,9 @@ when `ail` is on the PATH, and the accel engine, which is built from a checkout,
   reads the model's family, parameter count and weight form with
   `ail-llm info` (the header only, no load) and says at once when this build
   cannot chat with it: an architecture it does not run yet, T5 (command line
-  only for now) or an embedding model (`ail-llm embed`). The sheet shows those facts, the size and the
-  speeds measured on this computer; picking a model starts loading it.
+  only for now) or an embedding model (`ail-llm embed`). The sheet shows those facts, the size, the
+  speeds measured on this computer and the model's own options, which can be set there without loading it;
+  *Use this model* starts loading it.
 - **Answers** stream as they are written, with Markdown, code blocks and
   their colors. Under each answer: time to the first token, tokens, tok/s and
   the mode. Copy and Retry sit beside them. Esc or the stop button stops an
@@ -38,28 +39,36 @@ when `ail` is on the PATH, and the accel engine, which is built from a checkout,
 The switch sits under the box you type in and at the top of the engine panel
 (⌘. or Ctrl+. flips it).
 
+Options belong to the model: each keeps its own values, in `~/.ail-llm-chat/settings.json`, and switching
+models switches them. The panel shows those of the model in use, the models sheet those of the model picked
+there. (Values set before options were per model went to every model on the list then.)
+
 - **Simple** runs every option at its default: on a Mac the whole token on the
-  GPU (`--gpu-token stdh`), otherwise the CPU's exact path; a half-precision KV
+  GPU (`--gpu-token stdh`, `q35` for Qwen 3.5), otherwise the CPU's exact path; a half-precision KV
   cache; drafts from repeats; and the model's own sampling from its
-  `generation_config.json`.
-- **Advanced** lists every option of ail-llm, grouped as Device, AIL code,
+  `generation_config.json`. A model that runs its layers in loops (Dory 2.0) has one option here too:
+  *Loops*, from 1 to the most its file allows, for the next question on. Its answers name the count.
+- **Advanced** lists every option of ail-llm the model has, grouped as Loops (only for a model with loops), Device, AIL code,
   Drafts, Helper model, Sampling, Output, Caches and Tuning (the engine's `AIL_LLM_*`
   environment switches from docs/USAGE.md, set on the engine it starts). Engine options are `serve` flags:
   when they differ from the running engine a *Restart the engine* button
   appears. Request options (sampling, stop rules, drafts, max tokens, system
-  prompt) apply to the next question. *Reset every option* returns to the
-  defaults. Switching back to Simple keeps the values for later. Each group
+  prompt, thinking, the answer's form) apply to the next question. *Reset this model's options* returns to the
+  defaults. *Engine variables*, last in Tuning, takes any other `AIL_LLM_*` variable of docs/USAGE.md.
+  `serve`'s `--ahead` and `--allow-draft-files` only matter over HTTP and are not listed. Switching back to Simple keeps the values for later. Each group
   folds from its header, which counts the options set in it; Tuning starts
   folded.
 - *Engine build: accel* starts the GPU build of the engine
   (`./run.sh --accel`: Metal on macOS, CUDA or Vulkan on Linux and Windows),
   building `build/ail-llm-accel` the first time (a few minutes; the status
-  line says so). *GPU head*, *GPU layers* and *GPU experts* (`--gpu-moe exact`) run on CUDA and Vulkan too; the
+  line says so). It shows only where that build exists or can be made: in a window started from a checkout. *GPU head*, *GPU layers* and *GPU experts* (`--gpu-moe exact`) run on CUDA and Vulkan too; the
   other GPU options are Metal's and show only on a Mac.
 - *Checker gate* (AIL code) starts the engine with `serve --gate`: each greedy
   answer is checked line by line with `ail check` and repaired
   ([USAGE](USAGE.md#the-checker-gate-an-opt-in-mode---gate)), on the CPU, and
-  shown whole when it ends. It suits questions that ask for code only.
+  shown whole when it ends. It suits questions that ask for code only. It shows only where there is an `ail`
+  command. *Checker-guided* (`--check-guided`) keeps the code blocks to AIL's grammar as they are written;
+  the engine runs one of the two.
 
 ## How it fits together
 
@@ -84,6 +93,6 @@ The Dock and taskbar icon is `assets/chat-icon-512.png` (`chat-icon-256.png` on 
 passed to the host as `AIL_APP_ICON`; set that variable to use another PNG.
 
 `./run.sh chat-shots [DIR]` writes the window's demo states (`welcome`, `chat`,
-`streaming`, `advanced`, `models`; src/chat/demo.ail) to `DIR/STATE.png`
+`streaming`, `advanced`, `models`, `loops`, `settings`; src/chat/demo.ail) to `DIR/STATE.png`
 (default `build/shots`) with no model, through the host's `AIL_APP_SHOT`.
 `AIL_LLM_CHAT_DEMO=STATE ./run.sh chat` opens one of them as a window.
