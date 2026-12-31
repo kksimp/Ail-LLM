@@ -36,6 +36,12 @@ for t in "$@"; do
         env -u AIL_ACCEL "$ail" build --gc default --target "$t" src/main.ail -o "$out/$dir/$exe" >&2
     fi
     chmod 755 "$out/$dir/$exe"
+    # A program holds the paths of its sources, which name the account of a personal folder: build in a folder such as
+    # /srv/ail-llm or a container's.
+    if [ "$(id -un)" != root ] && grep -qaE "/(Users|home)/$(id -un)/" "$out/$dir/$exe"; then
+        echo "package: $exe names your home folder; build from a checkout outside it" >&2
+        exit 1
+    fi
     cp docs/INSTALL.md "$out/$dir/README.md"
     cp LICENSE "$out/$dir/LICENSE"
     cp THIRD-PARTY.md "$out/$dir/THIRD-PARTY.md"

@@ -15,6 +15,7 @@ of ail-llm and have licences of their own.
 | [Seed-VC](https://github.com/Plachtaa/seed-vc) | the voice converter and its training | GPL-3.0 |
 | [Demucs](https://github.com/facebookresearch/demucs) | the source splitter | MIT, Copyright (c) Meta Platforms, Inc. and affiliates |
 | [Whisper](https://github.com/openai/whisper) | the speech recognizer | MIT, Copyright (c) 2022 OpenAI |
+| [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) | the steps of the picture upscaler, which reads its model files (not included) | BSD-3-Clause, Copyright (c) 2021, Xintao Wang |
 | Tencent's Hy4 files (AngelSlim) | the layout of STQ1_0 | Apache-2.0, Copyright (C) 2026 Tencent |
 | [Pack of Pups' GGUF files](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF) | the layout of PTQ1_S | Apache-2.0 |
 
@@ -43,3 +44,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## BSD 3-Clause License (Real-ESRGAN)
+
+Copyright (c) 2021, Xintao Wang. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

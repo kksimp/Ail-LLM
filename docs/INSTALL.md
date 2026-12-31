@@ -11,7 +11,7 @@ toolkit. It is written entirely in [AIL](https://github.com/kksimp/ail).
 | Linux x64 | a processor with AVX2 (Intel from 2013, AMD from 2015) |
 | macOS arm64 | a Mac with Apple silicon (M1 or later) |
 
-The GPU is optional: Metal on a Mac, CUDA (an NVIDIA driver) or Vulkan on Windows and Linux. A model needs about its
+The GPU is optional: Metal on a Mac; CUDA (an NVIDIA driver) or Vulkan on Windows and Linux, still experimental. A model needs about its
 file's size in free memory.
 
 ## Download and start it
