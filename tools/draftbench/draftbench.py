@@ -26,6 +26,9 @@ import re
 import subprocess
 import sys
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 # A pass of k tokens (the chosen one and k-1 drafted) in single steps, exact
 # mode, 4 cloud cores (spec.ail). A block (k > 5) is priced by a line through

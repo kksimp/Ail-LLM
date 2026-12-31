@@ -12,6 +12,9 @@
 # are SHAKE-256 output. `--accel` builds use f32 on the GPU and are not expected to match.
 import hashlib, json, os, struct, subprocess, sys
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXPECT = os.path.join(ROOT, "tools", "samebits.expect")
 

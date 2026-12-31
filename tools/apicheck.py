@@ -21,6 +21,10 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import os
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 TEXTS = ["Hello é <|im_end|>", "", " ", "  two  spaces\n\n", "🎉🫠 a\u200db", "<s>[INST]x</s>", "naïve 1234 fn main()\n    print(1)",
          "<|im_start|>user\nhi<|im_end|>", "日本語 и русский", "a" * 300]
 CHATS = [

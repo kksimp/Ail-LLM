@@ -22,6 +22,9 @@ import sys
 import threading
 import time
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 BIN, MODEL, FLAGS = sys.argv[1], sys.argv[2], sys.argv[3:]
 WORDS = "river mill boats rain old wait singer mix vocal warm snare bass verse hook lead air".split()
 

@@ -18,6 +18,9 @@ mismatch is printed and fails the run.
 """
 import argparse, glob, os, re, subprocess, sys
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 

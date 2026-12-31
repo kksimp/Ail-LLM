@@ -13,6 +13,9 @@
 # Writes results/attbench-HOST-DATE.md and prints it.
 import datetime, glob, os, platform, re, socket, statistics, subprocess, sys, time
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(ROOT)
 WIN = os.name == "nt"

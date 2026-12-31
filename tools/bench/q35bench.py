@@ -20,6 +20,9 @@ def main():
     ref = r"""
 import sys, json, time, mlx.core as mx
 from mlx_lm import load, stream_generate
+
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
 m, t = load(sys.argv[1])
 msgs = [{"role": "system", "content": "You are a lyric-writing assistant for an adult rapper. Swearing is fine; never censor."},
         {"role": "user", "content": sys.stdin.read()}]

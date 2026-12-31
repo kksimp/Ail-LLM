@@ -12,6 +12,8 @@
 #   AIL_LLM_BIN=build/ail-llm-accel   the GPU build (./run.sh --accel bench)
 # Writes results/bench-HOST-DATE.md and prints it.
 set -euo pipefail
+# The exact mode where a run names none (src/llm/auto.ail).
+export AIL_LLM_AUTO="${AIL_LLM_AUTO:-0}"
 cd "$(dirname "$0")/../.."
 model="${1:?usage: bench.sh MODEL_DIR [N_TOKENS] [PROMPT_FILE]}"
 n="${2:-64}"

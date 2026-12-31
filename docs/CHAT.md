@@ -43,11 +43,14 @@ Options belong to the model: each keeps its own values, in `~/.ail-llm-chat/sett
 models switches them. The panel shows those of the model in use, the models sheet those of the model picked
 there. (Values set before options were per model went to every model on the list then.)
 
-- **Simple** runs every option at its default: on a Mac the whole token on the
-  GPU (`--gpu-token stdh`, `q35` for Qwen 3.5), otherwise the CPU's exact path; a half-precision KV
+- **Simple** runs every option at its default: the fastest settings for the
+  model whose answers are as good ([USAGE](USAGE.md#what-runs-when-you-name-no-mode)): on a Mac the GPU for
+  most models, otherwise the CPU, with 8-bit activations for GGUF files; a half-precision KV
   cache; drafts from repeats; and the model's own sampling from its
   `generation_config.json`. A model that runs its layers in loops (Dory 2.0) has one option here too:
   *Loops*, from 1 to the most its file allows, for the next question on. Its answers name the count.
+- In **Advanced**, *GPU token* and *Activations* start at `auto`, which is that same pick; `off` and `exact` give
+  the exact CPU mode.
 - **Advanced** lists every option of ail-llm the model has, grouped as Loops (only for a model with loops), Device, AIL code,
   Drafts, Helper model, Sampling, Output, Caches and Tuning (the engine's `AIL_LLM_*`
   environment switches from docs/USAGE.md, set on the engine it starts). Engine options are `serve` flags:

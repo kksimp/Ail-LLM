@@ -10,6 +10,9 @@
 # speeds both runs printed. Uses build/ail-llm (./run.sh build).
 import math, os, subprocess, sys, tempfile
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(HERE, "..", "build", "ail-llm")
 PROMPTS = [
