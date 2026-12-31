@@ -2556,6 +2556,18 @@ The Q6_K file on 4 threads of a cloud x86 box, a prompt of 363 tokens, then 24 t
 | 2 | 44.1-44.7 | 39.2-40.1 | 7.8 | 4.4-4.5 |
 | 4 | 26.2-27.0 | 24.9 | 5.2-5.3 | 2.9 |
 
+The same file with `--gpu-token dory` on an M2 with 8 GB, a prompt of 467 tokens, then 32 tokens
+(`--no-lookup --gpu-ctx 512`, two runs each, 2026-12-31):
+
+| loops | prompt tok/s | generation tok/s | peak footprint |
+|---|---|---|---|
+| 1 | 169-171 | 26.1-26.3 | 1.25 GB |
+| 2 | 119-122 | 18.6 | 1.31 GB |
+| 4 | 80 | 11.8-11.9 | 1.40 GB |
+
+The footprint leaves out the file's own pages, which stay mapped: up to 3.6 GB were resident. With
+less memory free than that the file is read from disk again and again, and a token takes seconds.
+
 ## The checker gate, an opt-in mode (`--gate`)
 
 Off unless asked for. With `--gate` each finished line of generated AIL is checked by
