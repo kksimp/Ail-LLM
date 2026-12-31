@@ -2562,12 +2562,13 @@ runs; llama.cpp's branch at 98738892 with Metal, the same day):
 
 | loops | load | first token after | prompt tok/s | llama.cpp | generation tok/s | llama.cpp | peak footprint |
 |---|---|---|---|---|---|---|---|
-| 1 | 0.8 s | 3.3 s | 190 | 252 | 26.0 | 24.7 | 0.35 GB |
-| 2 | 0.7 s | 4.3 s | 134 | 173 | 18.4 | 17.2 | 0.40 GB |
-| 4 | 0.7 s | 6.3 s | 84 | 106 | 11.5 | 10.6 | 0.53 GB |
+| 1 | 0.8 s | 2.7 s | 242 | 252 | 25.8 | 24.7 | 0.35 GB |
+| 2 | 1.0 s | 3.9 s | 167 | 173 | 17.7 | 17.2 | 0.40 GB |
+| 4 | 1.4 s | 7.8 s | 106 | 107 | 11.0 | 10.7 | 0.53 GB |
 
 The footprint leaves out the file's own pages, which stay mapped: up to 3.6 GB were resident. With
-less memory free than that the file is read from disk again and again, and a token takes seconds.
+less memory free than that the file is read from disk again and again, and a token takes seconds. A
+part was read again in these runs too, most at 4 loops.
 On macOS a model file in one piece stays in the system's file cache after a run on the GPU, so the
 next start does not read it again; the system takes that memory back when other programs need it.
 `AIL_LLM_DORY_STACK=1` copies the matrices that read the same input together: 1 to 3% faster
