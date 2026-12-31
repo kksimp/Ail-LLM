@@ -325,6 +325,25 @@ settings, quiet Mac, medians of two runs in turn after a warm-up; llama.cpp 1235
 
 Our footprint in these runs is 1,323 to 1,328 MB.
 
+GPU, model file mapped shared on macOS, 2026-12-31, cf69220d (the files of main fcfbc340, #830) against 58231d75 (#829), the same file
+and settings, quiet Mac, in turn; prompt and decode speeds and resident memory (1,269 MB) are the same:
+
+| 1.5B Q4_K_M | before | after | runs |
+|---|---|---|---|
+| footprint, 75 tokens | 1,326 MB | 391 MB | 3 |
+| footprint, 2,000 tokens | 1,330 MB | 397 MB | 3 |
+| second start, load | 490 ms | 375 ms | 5 |
+| second start, first token | 670 ms | 555 ms | 5 |
+
+| Dory 2.0 4B Q6_K, 467 tokens | before | after | runs |
+|---|---|---|---|
+| prompt, 1 loop | 2,854 ms | 1,848 ms | 5 |
+| prompt, 4 loops | 5,882 ms | 4,329 ms | 5 |
+| 64 tokens, 1 loop | 2,512 ms | 2,537 ms | 5 |
+| 64 tokens, 4 loops | 5,550 ms | 5,701 ms | 5 |
+| footprint, 1 loop | 1,224 MB | 335 MB | 5 |
+| footprint, 4 loops | 1,397 MB | 511 MB | 5 |
+
 CPU, long prompt with the 8-bit cache, 2026-12-26, the same file on the M2, quiet, 6 threads, 8,000 tokens then 64 generated,
 `--no-lookup --kv i8 --act 8`, medians of three runs, the same text in all:
 

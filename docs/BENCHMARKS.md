@@ -77,6 +77,8 @@ second, warm pass. The 4,000-token rows are from 2026-12-10, two runs each. Foot
 | peak resident memory | 1.26 to 1.27 GB | 1.21 to 1.33 GB |
 
 Measured 2026-12-26, medians of two runs in turn after a warm-up, 128 tokens; llama.cpp build 12359 with flash attention.
+Of the resident memory, 0.39 to 0.40 GB is ail-llm's own (three runs on 2026-12-31); the rest is the mapped model file,
+which macOS can take back. Until that day all of it counted as ail-llm's own, 1.33 GB. A second start loads in 0.38 s.
 
 | CPU only | ail-llm, `--act 8` | llama.cpp |
 |---|---|---|
@@ -238,6 +240,23 @@ with more memory the gap may be smaller. Our result is as close to PyTorch's as 
 Measured on 2026-12-23, resident memory on 2026-12-22 with an earlier build. The two write the same 256 tokens after the short prompt. After the long one they agree for 102 tokens, up to a near tie.
 
 Commits, run counts and settings: [REFERENCE.md](REFERENCE.md#music-speech-and-voice-models-m2-2026-12-22).
+
+## Dory 2.0 against llama.cpp
+
+Nemotron Labs Dory 2.0 4B, a Q6_K GGUF file, `--gpu-token dory`, a prompt of 467 tokens and 64 generated:
+
+| GPU, tok/s | ail-llm | llama.cpp |
+|---|---|---|
+| prompt, 1 loop | 242 | **252** |
+| prompt, 2 loops | 167 | **173** |
+| prompt, 4 loops | 106 | 107 |
+| decode, 1 loop | **25.8** | 24.7 |
+| decode, 2 loops | **17.7** | 17.2 |
+| decode, 4 loops | **11.0** | 10.7 |
+
+Measured 2026-12-31 on the same day, medians of three runs with the file already in memory; llama.cpp is the branch of its
+pull request 32766 (98738892). ail-llm owns 0.35 to 0.53 GB; the 3.4 GB file is mapped. More in
+[USAGE.md](USAGE.md#loop-counts-dory-20).
 
 ## Where it is behind
 
