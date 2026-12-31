@@ -1,11 +1,11 @@
-# Going back in a `--gpu-token q35` cache. The attention layers' keys and values can be cut at any position, the gated
+# Going back in a `--gpu-token q35` or `dory` cache. The attention layers' keys and values can be cut at any position, the gated
 # delta nets' states cannot, so while a prompt is read a few copies of the states are kept (marks), and a request that
 # shares a prefix with the last one goes on from the nearest mark. A chat whose first thousands of tokens are always the
 # same (an app's instructions) then reads only what differs: the place where two requests part gets a mark of its own.
 
 #
 # The file of `--prefix-file` (`q35_prefix_open`, `q35_prefix_save`), for a program started anew for every request:
-#   0   magic "AILQ35P1", then i64 each: `sample_hash` and size of the weights, 1 for half precision (else 0), tokens
+#   0   magic "AILQ35P1", then i64 each: `sample_hash` and size of the weights, 1 for half precision (else 0) plus twice `OwnDev.mode`, tokens
 #       `n`, marks, bytes of one mark, bytes of one attention layer's keys (its values take as many), attention layers,
 #       token ids `t`
 #   80  t x i32: the ids of the `n` tokens and of those the prompt went on with, so the next prompt knows where it parts
@@ -31,6 +31,8 @@ struct Q35Save
     before List[int]
     marks List[Q35Mark]
     kv List[bytes]
+    ## `OwnDev.mode` of the cache it was in.
+    mode int = 0
 
 ## Starts kept beside the one on the device. One of 3,300 tokens takes about 0.1 GB and its marks.
 Q35_SAVES := 4
@@ -44,18 +46,18 @@ Q35_MARK_STEP := 1024
 ## A stretch shorter than this before the place two requests part gets no mark: reading it again costs one pass.
 Q35_MARK_MIN := 32
 
-fn Q35Dev.mark(self, n int, parted bool) Q35Mark
+fn OwnDev.mark(self, n int, parted bool) Q35Mark
     mut st := List[bytes]()
-    for l in self.layers
+    for l in self.states()
         if l.gdn
             st.push(l.s0.take(l.s0.size()))
             st.push(l.s1.take(l.s1.size()))
     Q35Mark(n: n, st: st, parted: parted)
 
 ## Puts the states of `mk` back.
-fn Q35Dev.go_back(self, mk Q35Mark)
+fn OwnDev.go_back(self, mk Q35Mark)
     mut i := 0
-    for l in self.layers
+    for l in self.states()
         if l.gdn
             l.s0.put_range(0, mk.st[i], 0, mk.st[i].len())
             l.s1.put_range(0, mk.st[i + 1], 0, mk.st[i + 1].len())
@@ -115,7 +117,7 @@ fn q35_reach(held List[int], marks List[int], ids List[int]) int
     n
 
 ## Keeps the start of what the device holds in `dt.st.saves`, in place of one that is half the same.
-fn q35_stash(dt DTok, qd Q35Dev)
+fn q35_stash(dt DTok, qd OwnDev)
     last := dt.st.marks.last() else return
     if last.n < Q35_FILE_MIN
         return
@@ -123,23 +125,25 @@ fn q35_stash(dt DTok, qd Q35Dev)
     parted := dt.st.marks.filter(|m| m.parted or m.n == last.n)
     marks := if parted.len() > 1 then parted else dt.st.marks[(dt.st.marks.len() - 3).max(0)..]
     mut kv := List[bytes]()
-    for l in qd.layers
+    for l in qd.states()
         if not l.gdn
             kv.push(l.s0.take(qd.keys_size(last.n)))
             kv.push(l.s1.take(qd.keys_size(last.n)))
-    mut out := [Q35Save(ids: ids, before: dt.st.ids, marks: marks, kv: kv)]
+    mut out := [Q35Save(ids: ids, before: dt.st.ids, marks: marks, kv: kv, mode: qd.mode())]
     for o in dt.st.saves
-        if out.len() < Q35_SAVES and 2 * common_prefix(o.ids, ids) < o.ids.len().min(ids.len())
+        if out.len() < Q35_SAVES and (o.mode != qd.mode() or 2 * common_prefix(o.ids, ids) < o.ids.len().min(ids.len()))
             out.push(o)
     dt.st.saves = out
 
 ## Before the request `ids`: puts a kept start on the device when it saves more than what the device holds, and keeps
 ## the start on the device when another kind of prompt is about to take its place.
-fn q35_switch(dt DTok, qd Q35Dev, ids List[int])
+fn q35_switch(dt DTok, qd OwnDev, ids List[int])
     have := q35_reach(dt.st.ids, [k.n for k in dt.st.marks], ids)
     mut at := -1
     mut best := have
     for i, o in dt.st.saves.enumerate()
+        if o.mode != qd.mode()
+            continue
         n := q35_reach(o.ids, [k.n for k in o.marks], ids)
         if n > best
             best = n
@@ -150,7 +154,7 @@ fn q35_switch(dt DTok, qd Q35Dev, ids List[int])
             dt.st.saves = dt.st.saves[..at].concat(dt.st.saves[at + 1..])
             q35_stash(dt, qd)
             mut i := 0
-            for l in qd.layers
+            for l in qd.states()
                 if not l.gdn
                     l.s0.put_range(0, sv.kv[i], 0, sv.kv[i].len())
                     l.s1.put_range(0, sv.kv[i + 1], 0, sv.kv[i + 1].len())
@@ -164,7 +168,8 @@ fn q35_switch(dt DTok, qd Q35Dev, ids List[int])
 
 ## Reads `ids[keep..]` on the device after the tokens `dt` holds, going back to the best mark first. The output of the
 ## last token, and how many ids were not read again.
-fn q35_feed(m Model, dt DTok, qd Q35Dev, ids List[int], want int)(TokOut, int) ! Fail
+fn q35_feed(m Model, dt DTok, qd OwnDev, ids List[int], want int)(TokOut, int) ! Fail
+    own_loops(m, dt, qd)?
     q35_from_dir(m, dt, qd, ids)
     q35_switch(dt, qd, ids)
     held := dt.st.ids
@@ -189,7 +194,7 @@ fn q35_feed(m Model, dt DTok, qd Q35Dev, ids List[int], want int)(TokOut, int) !
     if here > 0 and here - keep < Q35_MARK_MIN
         # Too short a way for a mark of its own: the one it goes on from stands for the place.
         dt.st.marks = [Q35Mark(n: k.n, st: k.st, parted: k.parted or k.n == keep) for k in dt.st.marks]
-    stops := q35_stops(keep, ids.len(), here, qd.tmax)
+    stops := q35_stops(keep, ids.len(), here, qd.tmax())
     last := stops.last() else 0
     mut at := keep
     for to in stops
@@ -202,8 +207,8 @@ fn q35_feed(m Model, dt DTok, qd Q35Dev, ids List[int], want int)(TokOut, int) !
     dt.st.ids = ids
     (out, keep)
 
-## One pass: `toks` (at most `qd.tmax`) from position `pos`.
-fn q35_read(m Model, qd Q35Dev, toks List[int], pos int, want int) TokOut ! Fail
+## One pass: `toks` (at most `qd.tmax()`) from position `pos`.
+fn q35_read(m Model, qd OwnDev, toks List[int], pos int, want int) TokOut ! Fail
     mut xs := List[float]()
     for t in toks
         xs.extend(embed_row(m, t))
@@ -216,38 +221,34 @@ Q35_FILE_HEAD := 80
 Q35_FILE_MIN := 64
 
 ## The numbers after the magic, but for the tokens and marks.
-fn q35_file_key(m Model, qd Q35Dev) List[int]
-    [sample_hash(m.d), m.d.len(), if qd.half then 1 else 0]
+fn q35_file_key(m Model, qd OwnDev) List[int]
+    [sample_hash(m.d), m.d.len(), (if qd.half() then 1 else 0) + 2 * qd.mode()]
 
 ## Bytes of one mark.
-fn Q35Dev.mark_size(self) int
+fn OwnDev.mark_size(self) int
     mut n := 0
-    for l in self.layers
+    for l in self.states()
         if l.gdn
             n += l.s0.size() + l.s1.size()
     n
 
-## Bytes of an attention layer's keys of `n` positions.
-fn Q35Dev.keys_size(self, n int) int
-    n * self.nkv * self.hd * (if self.half then 2 else 4)
-
 ## Puts the prefix saved at `path` on the device, as if its tokens had just been read. The ids in the file: empty
 ## when there is none yet, and a failure when there is one that does not fit.
 pub fn q35_prefix_open(m Model, dt DTok, path str) List[int] ! Fail
-    qd := dt.q35 else return Fail(msg: "--prefix-file is for --gpu-token q35")
+    qd := dt.own else return Fail(msg: "--prefix-file is for --gpu-token q35 and dory")
     if not fs.exists(path)
         return List[int]()
     d := fs.map(path) else return Fail(msg: "cannot read {path}")
     if d.len() < Q35_FILE_HEAD or d[0..8] != Q35_FILE_MAGIC
-        return Fail(msg: "{path} is not a saved prefix of --gpu-token q35")
+        return Fail(msg: "{path} is not a saved prefix of --gpu-token q35 or dory")
     f := [d.i64_le(8 + 8 * i) for i in 0..9]
     if f[..3] != q35_file_key(m, qd)
-        return Fail(msg: "{path} was made with other weights or another precision")
+        return Fail(msg: "{path} was made with other weights, another precision or another count of loops")
     n := f[3]
     marks := f[4]
-    atts := qd.layers.filter(|l| not l.gdn)
-    if n < 1 or n > qd.maxn
-        return Fail(msg: "{path} holds {n} tokens, the device cache {qd.maxn} (--gpu-ctx)")
+    atts := qd.states().filter(|l| not l.gdn)
+    if n < 1 or n > qd.maxn()
+        return Fail(msg: "{path} holds {n} tokens, the device cache {qd.maxn()} (--gpu-ctx)")
     if marks < 1
         or marks > Q35_MARKS
         or f[5] != qd.mark_size()
@@ -265,7 +266,7 @@ pub fn q35_prefix_open(m Model, dt DTok, path str) List[int] ! Fail
     mut ms := List[Q35Mark]()
     for k in 0..marks
         mut st := List[bytes]()
-        for l in qd.layers
+        for l in qd.states()
             if l.gdn
                 for b in [l.s0, l.s1]
                     st.push(d[at..at + b.size()])
@@ -299,7 +300,7 @@ fn q35_prefix_len(marks List[int], had int, part int) int
 ## so after two prompts the file holds just what they share, and stays as it is while prompts start with all of it. The
 ## tokens saved, 0 when there was nothing to change. The device must still hold `ids`.
 pub fn q35_prefix_save(m Model, dt DTok, path str, ids List[int], had List[int]) int ! Fail
-    qd := dt.q35 else return 0
+    qd := dt.own else return 0
     if common_prefix(dt.st.ids, ids) < ids.len()
         return 0
     part := common_prefix(had, ids)
@@ -318,8 +319,8 @@ pub fn q35_prefix_save(m Model, dt DTok, path str, ids List[int], had List[int])
         return Fail(msg: "cannot write {path}: {err}")
     n
 
-fn q35_prefix_write(m Model, dt DTok, qd Q35Dev, path str, n int, ids List[int], ms List[Q35Mark]) ! fs.IoError
-    atts := qd.layers.filter(|l| not l.gdn)
+fn q35_prefix_write(m Model, dt DTok, qd OwnDev, path str, n int, ids List[int], ms List[Q35Mark]) ! fs.IoError
+    atts := qd.states().filter(|l| not l.gdn)
     mut head := List[u8]()
     head.push_bytes(Q35_FILE_MAGIC)
     for x in q35_file_key(m, qd).concat([

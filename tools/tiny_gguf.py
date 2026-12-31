@@ -229,7 +229,8 @@ def main():
         return nemochonk(out, vocab_from, seed, "logit" if "--logit-bias" in sys.argv else "score")
     if arch == "dory2":
         loops = int(sys.argv[sys.argv.index("--loops") + 1]) if "--loops" in sys.argv else 3
-        return dory2(out, vocab_from, seed, loops, "last_loop" if "--last-loop" in sys.argv else "per_loop")
+        return dory2(out, vocab_from, seed, loops, "last_loop" if "--last-loop" in sys.argv else "per_loop",
+                     32 if "--rank32" in sys.argv else 8)
     s = dict(BASE)
     s.update(SPECS[arch])
     # --size KEY=N,...: sizes of BASE in place of the tiny ones (dim, heads, kv, hd, layers, ffn,
@@ -889,15 +890,16 @@ def nemochonk(out, vocab_from, seed, bias):
     w.close()
 
 
-def dory2(out, vocab_from, seed, loops, cache):
+def dory2(out, vocab_from, seed, loops, cache, rank=8):
     """Dory 2.0: 2 input, 4 recurrent (run `loops` times) and 3 output layers of 64. DeltaProducts of 2
     key heads of 32 and 4 value heads of 16 with three updates a token, attention of 4 heads and 2 key
-    heads of 32, MLPs of 96; a condition of 16 features and adapters of rank 8."""
+    heads of 32, MLPs of 96; a condition of 16 features and adapters of rank 8 (32 with --rank32: whole
+    blocks, which --gpu-token dory needs)."""
     rng = np.random.default_rng(seed)
     src = gguf.GGUFReader(vocab_from)
     vocab = len(src.fields["tokenizer.ggml.tokens"].data)
     arch, pattern = "dory2", "M-M*-MM*-"
-    dim, nh, nk, hd, ffn, cond, rank = 64, 4, 2, 32, 96, 16, 8
+    dim, nh, nk, hd, ffn, cond = 64, 4, 2, 32, 96, 16
     gk, gv, sk, inner, m = 2, 4, 32, 64, 3
     w = gguf.GGUFWriter(out, arch)
     for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", len(pattern)),
