@@ -2557,7 +2557,7 @@ The Q6_K file on 4 threads of a cloud x86 box, a prompt of 363 tokens, then 24 t
 | 4 | 26.2-27.0 | 24.9 | 5.2-5.3 | 2.9 |
 
 The same file with `--gpu-token dory` on an M2 with 8 GB, a prompt of 467 tokens, then 64 tokens
-(`--no-lookup --gpu-ctx 512`, 2026-12-31, the file in memory from an earlier run, medians of three
+(`--no-lookup --gpu-ctx 1024`, 2026-12-31, the file in memory from an earlier run, medians of three
 runs; llama.cpp's branch at 98738892 with Metal, the same day):
 
 | loops | load | first token after | prompt tok/s | llama.cpp | generation tok/s | llama.cpp | peak footprint |
