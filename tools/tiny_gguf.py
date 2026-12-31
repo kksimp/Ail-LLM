@@ -227,6 +227,10 @@ def main():
         return rnano(out, vocab_from, seed)
     if arch == "nemochonk":
         return nemochonk(out, vocab_from, seed, "logit" if "--logit-bias" in sys.argv else "score")
+    if arch == "dory2":
+        loops = int(sys.argv[sys.argv.index("--loops") + 1]) if "--loops" in sys.argv else 3
+        return dory2(out, vocab_from, seed, loops, "last_loop" if "--last-loop" in sys.argv else "per_loop",
+                     32 if "--rank32" in sys.argv else 8)
     s = dict(BASE)
     s.update(SPECS[arch])
     # --size KEY=N,...: sizes of BASE in place of the tiny ones (dim, heads, kv, hd, layers, ffn,
@@ -880,6 +884,91 @@ def nemochonk(out, vocab_from, seed, bias):
         t(f"{p}.ffn_down_exps.weight", ne, lat, fe)
         t(f"{p}.ffn_up_shexp.weight", fe, dim, sd=0.3)
         t(f"{p}.ffn_down_shexp.weight", dim, fe)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def dory2(out, vocab_from, seed, loops, cache, rank=8):
+    """Dory 2.0: 2 input, 4 recurrent (run `loops` times) and 3 output layers of 64. DeltaProducts of 2
+    key heads of 32 and 4 value heads of 16 with three updates a token, attention of 4 heads and 2 key
+    heads of 32, MLPs of 96; a condition of 16 features and adapters of rank 8 (32 with --rank32: whole
+    blocks, which --gpu-token dory needs)."""
+    rng = np.random.default_rng(seed)
+    src = gguf.GGUFReader(vocab_from)
+    vocab = len(src.fields["tokenizer.ggml.tokens"].data)
+    arch, pattern = "dory2", "M-M*-MM*-"
+    dim, nh, nk, hd, ffn, cond = 64, 4, 2, 32, 96, 16
+    gk, gv, sk, inner, m = 2, 4, 32, 64, 3
+    w = gguf.GGUFWriter(out, arch)
+    for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", len(pattern)),
+                    ("feed_forward_length", ffn), ("attention.head_count", nh), ("attention.head_count_kv", nk),
+                    ("attention.key_length", hd), ("attention.value_length", hd), ("attention.layer_norm_rms_epsilon", 1e-5),
+                    ("input_layer_count", 2), ("recurrent_layer_count", 4), ("output_layer_count", 3), ("num_loops", loops),
+                    ("layer_pattern", pattern), ("recurrent_kv_cache_mode", cache), ("loop_conditioning.hidden_size", cond),
+                    ("loop_conditioning.max_loops", 4), ("loop_adapter_rank", rank), ("loop_input_mixing", True),
+                    ("ssm.conv_kernel", 4), ("ssm.inner_size", inner), ("ssm.state_size", sk), ("ssm.time_step_rank", gv),
+                    ("ssm.group_count", gk), ("ssm.householder_count", m)]:
+        w.add_key_value(f"{arch}.{name}", x, gguf.GGUFValueType.STRING if isinstance(x, str) else kind(x))
+    for name, f in src.fields.items():
+        if name.startswith("tokenizer."):
+            x = f.contents()
+            if f.types[0] == gguf.GGUFValueType.ARRAY:
+                w.add_key_value(name, x, gguf.GGUFValueType.ARRAY, sub_type=f.types[-1])
+            else:
+                w.add_key_value(name, x, f.types[0])
+
+    def t(name, *shape, sd=None, one=False):
+        if one:
+            a = 1.0 + 0.1 * rng.standard_normal(shape)
+        else:
+            a = rng.standard_normal(shape) * (sd if sd is not None else 1.0 / np.sqrt(shape[-1]))
+        w.add_tensor(name, a.astype(np.float32))
+
+    def lin(name, rows, cols, sd=None):
+        t(f"{name}.weight", rows, cols, sd=sd)
+        t(f"{name}.bias", rows, sd=0.1)
+
+    t("token_embd.weight", vocab, dim, sd=1.0)
+    t("output.weight", vocab, dim, sd=0.6)
+    t("output_norm.weight", dim, one=True)
+    lin("loop_cond_up", cond, 2 * cond)
+    lin("loop_cond_down", cond, cond, sd=0.5)
+    for name in ("loop_entry_gamma", "loop_entry_beta", "loop_exit_gate", "loop_input_mix"):
+        lin(name, dim, cond)
+    lin("state_update", dim, dim)
+    t("loop_entry_norm.weight", dim, one=True)
+    t("state_alpha.weight", dim, sd=0.5)
+    for i, kd in enumerate(pattern):
+        p = f"blk.{i}"
+        t(f"{p}.attn_norm.weight", dim, one=True)
+        if i >= 2:
+            for name in ("loop_gamma", "loop_beta", "loop_gate"):
+                lin(f"{p}.{name}", dim, cond)
+            lin(f"{p}.loop_adapter_gate", rank, cond)
+            t(f"{p}.loop_adapter_down.weight", rank, dim)
+            t(f"{p}.loop_adapter_up.weight", dim, rank)
+        if kd == "-":
+            t(f"{p}.ffn_up.weight", ffn, dim)
+            t(f"{p}.ffn_down.weight", dim, ffn)
+        elif kd == "*":
+            t(f"{p}.attn_q.weight", nh * hd, dim)
+            t(f"{p}.attn_k.weight", nk * hd, dim)
+            t(f"{p}.attn_v.weight", nk * hd, dim)
+            t(f"{p}.attn_output.weight", dim, nh * hd)
+        else:
+            t(f"{p}.attn_q.weight", gk * sk, dim)
+            t(f"{p}.attn_k.weight", m * gk * sk, dim)
+            t(f"{p}.attn_v.weight", m * inner, dim)
+            t(f"{p}.attn_gate.weight", inner, dim)
+            t(f"{p}.ssm_alpha.weight", gv, dim)
+            t(f"{p}.ssm_beta.weight", m * gv, dim)
+            w.add_tensor(f"{p}.ssm_a", -np.abs(0.3 * rng.standard_normal(gv)).astype(np.float32))
+            t(f"{p}.ssm_dt.bias", gv, sd=0.3)
+            t(f"{p}.ssm_conv1d.weight", m * inner + (m + 1) * gk * sk, 4, sd=0.5)
+            t(f"{p}.ssm_norm.weight", inner, one=True)
+            t(f"{p}.ssm_out.weight", dim, inner)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
