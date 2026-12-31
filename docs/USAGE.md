@@ -3970,6 +3970,7 @@ src/llm/mistral5.ail   NemoChonk files under the name `mistral5`: the header ren
 src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed attention beside picked latent attention (`ernie5_5`)
 src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
+src/llm/dory2.ail      Dory 2.0: Gated DeltaProducts, attention and MLPs, the middle layers looped under a condition (`dory2`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
 src/llm/prefill.ail    the prompt in blocks of tokens through each layer together

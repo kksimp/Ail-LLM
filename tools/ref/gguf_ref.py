@@ -1593,6 +1593,9 @@ def main():
     elif arch == "nemochonk":
         from nemo_ref import NemoModel
         m = NemoModel(path)
+    elif arch == "dory2":
+        from dory_ref import DoryModel
+        m = DoryModel(path)
     elif arch == "quark":
         from quark_ref import QuarkModel
         m = QuarkModel(path)

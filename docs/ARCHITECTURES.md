@@ -407,6 +407,16 @@ positions read those a lightning indexer picks. The MLPs are the square of `relu
 dense, absent, or experts in a latent width whose router and input read the streams before the
 attention. The multi-token prediction block is left out. The 8-bit mode keeps the recurrent state
 in doubles; `--kv i8` needs heads of a multiple of 32 numbers.
+Dory 2.0 (`dory2`, `src/llm/dory2.ail`) has layers of one sublayer each, named by the file's
+`layer_pattern`: a Gated DeltaProduct, attention without a rotation, or a squared-ReLU MLP. The first
+`input_layer_count` layers run once, the next `recurrent_layer_count` run `num_loops` times and the
+rest once. A state goes from loop to loop at a learned rate a feature. Each loop has a condition made
+of its number and the count of loops: it scales and shifts the layers' inputs, weighs a low-rank
+adapter and scales the outputs, all worked out once at load. Every loop's run of a layer has its own
+recurrent state and cache; with `recurrent_kv_cache_mode` `last_loop` the loops share the attention
+caches, and prompts then run a token at a time. The DeltaProduct is the delta net of
+`src/llm/gdn.ail` with `ssm.householder_count` keys and values a token, its outputs gated before
+their norm; the 8-bit mode keeps its state in singles.
 NemoChonk files under the name `mistral5` load as the same model (`src/llm/mistral5.ail` renames the
 header). Two writers made them before llama.cpp had it. One keeps the layers (`*_wide_res_*`); the
 other names the delta net's parts `gdp_*`, counts a dense MLP as a block of its own

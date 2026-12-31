@@ -1,0 +1,634 @@
+# Dory 2.0's decoder as llama.cpp's `dory2` graph runs it
+# (src/models/dory2.cpp). `layer_pattern` names each layer's one sublayer: a
+# Gated DeltaProduct (`M`), attention without a rotation (`*`) or an MLP
+# (`-`), read through one norm into the residual. The first
+# `input_layer_count` layers run once, the next `recurrent_layer_count` run
+# `num_loops` times over, the last `output_layer_count` once. `Model.layers`
+# holds every run (`dory_phys`), so a loop's runs have states and caches of
+# their own; with `recurrent_kv_cache_mode` `last_loop` the attention layers
+# of a loop share one cache, which keeps a position's last keys and values.
+#
+# The loops carry a state. Each loop reads it plus the input layers' output;
+# from the second on that is normed, scaled and shifted by the loop's
+# condition. The state then moves to the loop's output by a learned rate a
+# feature and the condition's gate. A layer past the input layers scales and
+# shifts its normed input by the condition too, adds a low-rank adapter's
+# output, and scales its own output (`dory_in`). The condition depends only
+# on the loop's number and the count, so its products are made at load
+# (`gload_dory`).
+#
+# A Gated DeltaProduct is a gated delta net (gdn.ail, `Gdn.gdp`) of
+# `ssm.group_count` key heads and `ssm.time_step_rank` value heads that
+# learns `ssm.householder_count` keys and values a token. It decays before the
+# first and reads after the last; the outputs times SiLU of the gate are then
+# RMS-normed in a group a key head (`gdp_out`). Its states are `Cache.gdn`'s.
+
+## The settings that place the layers.
+struct DoryShape
+    n_in int
+    n_rec int
+    n_out int
+    loops int
+    pattern str
+    ## Whether a loop's attention layers share one cache.
+    share bool
+
+pub struct DoryLayer
+    ## The condition's scale, shift and output gate, `dim` numbers each, and
+    ## the adapter's gate; empty for an input layer (or no adapter).
+    scale List[float] = []
+    shift List[float] = []
+    gate List[float] = []
+    agate List[float] = []
+    down QLin? = none
+    up QLin? = none
+    ## A DeltaProduct's `attn_gate`, `ssm_beta` and `ssm_alpha`, in this order.
+    rec List[QLin] = []
+    ## The layer whose cache an attention layer reads and writes.
+    src int = 0
+
+## What a loop's condition gives the loop itself.
+pub struct DoryLoop
+    scale List[float]
+    shift List[float]
+    ## The weight of the input layers' output (`loop_input_mixing`), or empty.
+    mix List[float]
+    leave List[float]
+
+pub struct Dory
+    n_in int
+    n_rec int
+    share bool
+    layers List[DoryLayer]
+    loops List[DoryLoop]
+    entry_norm List[float]
+    ## `softplus(state_alpha)`.
+    alpha List[float]
+    update QLin
+
+## The updates a token of a DeltaProduct at most (llama.cpp's limit).
+DORY_MAX_HH := 16
+
+## Whether `m` is Dory 2.0.
+fn is_dory(m Model) bool
+    m.dory != none
+
+fn dory_shape(g Gguf, arch str) DoryShape ! Fail
+    n := meta_int(g, "{arch}.block_count")?
+    n_in := meta_int(g, "{arch}.input_layer_count")?
+    n_rec := meta_int(g, "{arch}.recurrent_layer_count")?
+    n_out := meta_int(g, "{arch}.output_layer_count")?
+    loops := meta_int(g, "{arch}.num_loops")?
+    if n < 1 or n > MAX_LAYERS or n_in < 0 or n_in > n or n_rec < 1 or n_rec > n or n_out < 0 or n_in + n_rec + n_out != n
+        return Fail(msg: "{arch}: {n_in} input, {n_rec} recurrent and {n_out} output layers of {n}")
+    if loops < 1 or loops > MAX_LAYERS / n
+        return Fail(msg: "{arch}.num_loops: {loops} runs of {n_rec} layers")
+    pattern := if v := g.meta.get("{arch}.layer_pattern") then v.s else ""
+    if pattern.len() != n or pattern.replace("M", "").replace("*", "").replace("-", "") != ""
+        return Fail(msg: "{arch}.layer_pattern: {pattern.len()} layers of M, * and -, expected {n}")
+    mode := if v := g.meta.get("{arch}.recurrent_kv_cache_mode") then v.s else ""
+    if mode != "per_loop" and mode != "last_loop"
+        return Fail(msg: "{arch}.recurrent_kv_cache_mode: neither per_loop nor last_loop")
+    DoryShape(n_in: n_in, n_rec: n_rec, n_out: n_out, loops: loops, pattern: pattern, share: mode == "last_loop")
+
+## The layers of `s` with every loop's run counted.
+fn dory_runs(s DoryShape) int
+    s.n_in + s.n_rec * s.loops + s.n_out
+
+## The file's layer that run `i` (0 to `dory_runs`) is.
+fn dory_phys(s DoryShape, i int) int
+    if i < s.n_in
+        return i
+    j := i - s.n_in
+    if j < s.n_rec * s.loops
+        return s.n_in + j % s.n_rec
+    i - s.n_rec * (s.loops - 1)
+
+## The first run of the file's layer that run `i` is.
+fn dory_first(s DoryShape, i int) int
+    j := i - s.n_in
+    if j >= 0 and j < s.n_rec * s.loops then s.n_in + j % s.n_rec else i
+
+## Each matrix of `qs` times each of `xs`: by matrix, then token.
+fn dory_prods(m Model, qs List[QLin], xs List[List[float]]) List[List[List[float]]]
+    if xs.len() == 1
+        return [[y] for y in matvecs(m.d, qs, m.bf, xs[0])]
+    matvecs_k(m.d, qs, m.bf, xs)
+
+## `x * a + b`, number by number.
+fn dory_film(x List[float], a List[float], b List[float]) List[float]
+    [x[i] * a[i] + b[i] for i in 0..x.len()]
+
+fn dory_times(x List[float], a List[float]) List[float]
+    [x[i] * a[i] for i in 0..x.len()]
+
+fn dory_plus(x List[float], y List[float]) List[float]
+    [x[i] + y[i] for i in 0..x.len()]
+
+## The square of ReLU.
+fn dory_act(u List[float]) List[float]
+    [if a > 0.0 then a * a else 0.0 for a in u]
+
+## The inputs of a layer's sublayer for the residuals `xs` of a pass's tokens.
+fn dory_in(m Model, l Layer, dl DoryLayer, xs List[List[float]]) List[List[float]]
+    nt := xs.len()
+    hs := [rms(xs[t], l.ln1, m.cfg.eps) par for t in 0..nt]
+    if dl.scale.is_empty()
+        return hs
+    fs := [dory_film(hs[t], dl.scale, dl.shift) par for t in 0..nt]
+    dn := dl.down else return fs
+    up := dl.up else return fs
+    ds := dory_prods(m, [dn], fs)[0]
+    us := dory_prods(m, [up], [dory_times(d, dl.agate) for d in ds])[0]
+    [dory_plus(fs[t], us[t]) par for t in 0..nt]
+
+## A DeltaProduct's outputs for the inputs `hs` of a pass's tokens.
+fn dory_rec(m Model, l Layer, dl DoryLayer, hs List[List[float]], st ref GdnState) List[List[float]]
+    g := l.gdn else unreachable("dory2: a recurrent layer without its delta net")
+    nt := hs.len()
+    ps := dory_prods(m, [l.q, l.k, l.v, dl.rec[0], dl.rec[1], dl.rec[2]], hs)
+    mut qkv := [ps[0][t].concat(ps[1][t]).concat(ps[2][t]) par for t in 0..nt]
+    gb := [nemo_gb(g, 0.0, ps[5][t], ps[4][t]) for t in 0..nt]
+    ys := gdn_run(g, mut qkv, ps[3], gb, [], st, m.cfg.eps)
+    dory_prods(m, [l.o], ys)[0]
+
+## An attention layer's outputs for the inputs `hs` of a pass's tokens, its
+## keys and values in the cache of layer `li`.
+fn dory_att(m Model, l Layer, li int, hs List[List[float]], mut c Cache) List[List[float]]
+    nt := hs.len()
+    ps := dory_prods(m, [l.q, l.k, l.v], hs)
+    glue_kv_add(mut c.kv[li], ps[1], ps[2], m)
+    dory_prods(m, [l.o], heads_k(m, l, ps[0], c.kv[li], [t for t in 0..nt], c.pos, false))[0]
+
+## The residuals `xs` of a pass's tokens after layer `li`.
+fn dory_layer(m Model, dr Dory, li int, xs List[List[float]], mut c Cache) List[List[float]]
+    l := m.layers[li]
+    dl := dr.layers[li]
+    hs := dory_in(m, l, dl, xs)
+    mut ys := List[List[float]]()
+    if has_gdn(l)
+        ys = dory_rec(m, l, dl, hs, c.gdn[li])
+    elif l.lone == LONE_MLP
+        us := dory_prods(m, [l.up], hs)[0]
+        ys = dory_prods(m, [l.down], [dory_act(us[t]) par for t in 0..us.len()])[0]
+    else
+        if dl.src != li
+            # A shared cache: this loop's keys and values in place of the
+            # last one's.
+            cut_layer(mut c, dl.src, c.pos)
+        ys = dory_att(m, l, dl.src, hs, mut c)
+    if dl.gate.is_empty()
+        return [dory_plus(xs[t], ys[t]) for t in 0..xs.len()]
+    [dory_film(ys[t], dl.gate, xs[t]) par for t in 0..xs.len()]
+
+## The state after a loop that read `r` and gave `y`: `s` moved to `y` by the
+## rates (`u` the product of `state_update` and `r`) and the loop's gate.
+fn dory_move(s List[float], y List[float], u List[float], alpha List[float], gate List[float]) List[float]
+    [s[i] + sigmoid(u[i]) * alpha[i] * (y[i] - s[i]) * gate[i] for i in 0..s.len()]
+
+## Feeds `toks` at `c.pos..` through Dory 2.0 together and returns each token's
+## last hidden state.
+fn dory_steps(m Model, dr Dory, mut c Cache, toks List[int]) List[List[float]]
+    nt := toks.len()
+    if nt > 1 and (dr.share or m.q6_fast)
+        # A shared cache holds the earlier tokens' last loop: one at a time.
+        mut hs := List[List[float]]()
+        for tok in toks
+            hs.extend(dory_steps(m, dr, mut c, [tok]))
+        return hs
+    mut xs := [embed_row(m, tok) for tok in toks]
+    for li in 0..dr.n_in
+        xs = dory_layer(m, dr, li, xs, mut c)
+    base := xs
+    mut ss := xs
+    mut li := dr.n_in
+    for k, lp in dr.loops.enumerate()
+        rs := [dory_plus(ss[t], base[t]) par for t in 0..nt]
+        xs = rs
+        if k > 0
+            xs = [dory_film(rms(rs[t], dr.entry_norm, m.cfg.eps), lp.scale, lp.shift) par for t in 0..nt]
+            if not lp.mix.is_empty()
+                xs = [dory_film(base[t], lp.mix, xs[t]) par for t in 0..nt]
+        for _i in 0..dr.n_rec
+            xs = dory_layer(m, dr, li, xs, mut c)
+            li += 1
+        us := dory_prods(m, [dr.update], rs)[0]
+        ss = [dory_move(ss[t], xs[t], us[t], dr.alpha, lp.leave) par for t in 0..nt]
+    xs = ss
+    while li < m.cfg.n_layers
+        xs = dory_layer(m, dr, li, xs, mut c)
+        li += 1
+    c.pos += nt
+    xs
+
+## `dr` in the 8-bit activation mode or not (`set_act8`; the layers' own
+## matrices are set with the others').
+fn dory_set_act8(dr Dory, on bool) Dory
+    mut out := dr
+    out.update = act8_of(dr.update, on)
+    for i in 0..out.layers.len()
+        out.layers[i].rec = [act8_of(q, on) for q in dr.layers[i].rec]
+        if q := dr.layers[i].down
+            out.layers[i].down = act8_of(q, on)
+        if q := dr.layers[i].up
+            out.layers[i].up = act8_of(q, on)
+    out
+
+# ---- The DeltaProduct's runs (gdn.ail) ----
+
+## A token's outputs `o` (a value head after the other) times SiLU of `z`,
+## then RMS-normed in a group a key head: `ssm_out`'s input.
+fn gdp_out(g Gdn, o List[float], z List[float], eps float) List[float]
+    n := g.nv * g.hv / g.nk
+    mut out := List[float]()
+    out.reserve(o.len())
+    for b in 0..g.nk
+        out.extend(gdp_group(o, z, g.norm, b * n, n, eps))
+    out
+
+fn gdp_group(o List[float], z List[float], w List[float], at int, n int, eps float) List[float]
+    x := [o[at + i] * (z[at + i] / (1.0 + (-z[at + i]).exp())) for i in 0..n]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / n.to_float() + eps).sqrt()
+    [x[i] * k * w[at + i] for i in 0..n]
+
+## `gdn_heads_run` for a DeltaProduct: each key head's queries and keys once
+## for all its value heads, and the outputs as read, not gated.
+fn gdp_heads_run(
+    g Gdn,
+    heads List[List[f32]],
+    mut news List[List[f32]],
+    mut hist List[List[f32]],
+    i int,
+    nt int,
+    nr int,
+    gb List[float],
+    gw int,
+) List[List[float]]
+    qs := [gdp_unit(g, hist, i, nt, kh, 0, 1) for kh in 0..g.nk]
+    ks := [gdp_unit(g, hist, i, nt, kh, 1, g.hh) for kh in 0..g.nk]
+    mut outs := [List[float]() for _h in 0..g.nv]
+    r := g.nv / g.nk
+    par for h in 0..g.nv
+        gdp_head_run(g, heads[h], mut news[h], mut outs[h], hist, i, nt, nr, h, qs[h / r], ks[h / r], gb, gw)
+    outs
+
+## `nt` positions' convolved and normed heads `kh` of the blocks `b` to
+## `b + n - 1` of `nk` heads (block 0 the queries, then each update's keys).
+fn gdp_unit(g Gdn, hist List[List[f32]], i int, nt int, kh int, b int, n int) List[List[f32]]
+    w := gdn_conv(g)
+    mut out := List[List[f32]]()
+    for t in 0..nt
+        a := i + t
+        for r in b..b + n
+            at := (r * g.nk + kh) * g.hk
+            out.push(gdn_f32s(l2n(silus(gdn_conv4_32(hist[a - 3], hist[a - 2], hist[a - 1], hist[a], g.wt, w, at, g.hk), false), g.l2)))
+    out
+
+## `gdn_head_run` for value head `h` of a DeltaProduct, from its key head's
+## queries and keys.
+fn gdp_head_run(
+    g Gdn,
+    old List[f32],
+    mut new List[f32],
+    mut out List[float],
+    hist List[List[f32]],
+    i int,
+    nt int,
+    nr int,
+    h int,
+    qs List[List[f32]],
+    ks List[List[f32]],
+    gb List[float],
+    gw int,
+)
+    w := gdn_conv(g)
+    vb := (1 + g.hh) * g.nk * g.hk
+    mut vs := List[List[f32]]()
+    mut gks := List[List[f32]]()
+    mut bs := List[f32]()
+    for t in 0..nt
+        a := i + t
+        for r in 0..g.hh
+            at := vb + (r * g.nv + h) * g.hv
+            vs.push(gdn_f32s(silus(gdn_conv4_32(hist[a - 3], hist[a - 2], hist[a - 1], hist[a], g.wt, w, at, g.hv), false)))
+            bs.push(gb[t * gw + (1 + r) * g.nv + h].to_f32())
+            if r == 0
+                ge := gb[t * gw + h].exp().to_f32()
+                gks.push([ge for _i in 0..g.hk])
+            else
+                gks.push([])
+    os, _ck := gdn_sweeps32(g, old, mut new, qs, ks, vs, gks, bs, 1.0 / g.hk.to_float().sqrt(), [])
+    out.reserve((nt - nr) * g.hv)
+    for t in nr..nt
+        out.extend(os[t])
+
+# ---- Loading ----
+
+## Layer `i` of the file, of kind `s.pattern[i]`, `fill` in the places of the
+## matrices it lacks.
+fn gdory_layer(d bytes, g Gguf, arch str, s DoryShape, i int, dim int, fill QLin) Layer ! Fail
+    p := "blk.{i}"
+    mut l := Layer(
+        q: fill,
+        k: fill,
+        v: fill,
+        o: fill,
+        gate: fill,
+        up: fill,
+        down: fill,
+        ln1: gvec(d, g, "{p}.attn_norm.weight")?,
+        ln2: [],
+        gated: false,
+        rope: false,
+    )
+    kind := s.pattern[i..i + 1]
+    if kind == "-"
+        l.lone = LONE_MLP
+        l.up = glin(d, g, "{p}.ffn_up")?
+        l.down = glin(d, g, "{p}.ffn_down")?
+    else
+        l.q = glin(d, g, "{p}.attn_q")?
+        l.k = glin(d, g, "{p}.attn_k")?
+        l.v = glin(d, g, "{p}.attn_v")?
+        if kind == "M"
+            l.o = glin(d, g, "{p}.ssm_out")?
+            l.gdn = gdory_gdp(d, g, arch, p)?
+        else
+            l.lone = LONE_ATT
+            l.o = glin(d, g, "{p}.attn_output")?
+    if l.ln1.len() != dim
+        return Fail(msg: "{p}.attn_norm: {l.ln1.len()} weights, expected {dim}")
+    l
+
+## The DeltaProduct of prefix `p`.
+fn gdory_gdp(d bytes, g Gguf, arch str, p str) Gdn ! Fail
+    nk := meta_int(g, "{arch}.ssm.group_count")?
+    nv := meta_int(g, "{arch}.ssm.time_step_rank")?
+    hk := meta_int(g, "{arch}.ssm.state_size")?
+    inner := meta_int(g, "{arch}.ssm.inner_size")?
+    dc := meta_int(g, "{arch}.ssm.conv_kernel")?
+    hh := meta_int(g, "{arch}.ssm.householder_count")?
+    if nk < 1 or nv < 1 or nv > MAX_WIDTH or hk < 1 or inner < 1 or inner > MAX_WIDTH or dc < 2 or nv % nk != 0 or inner % nv != 0
+        return Fail(msg: "{arch}: {nk} key heads of {hk}, {nv} value heads of {inner} features and {dc} taps are not supported")
+    if hh < 1 or hh > DORY_MAX_HH
+        return Fail(msg: "{arch}.ssm.householder_count: {hh}")
+    w := gvec(d, g, "{p}.ssm_conv1d.weight")?
+    nq := nk * hk * dc
+    vs := hh * inner * dc
+    if w.len() != vs + (1 + hh) * nq
+        return Fail(msg: "{p}.ssm_conv1d: {w.len()} taps for {hh} updates of {nk} key heads of {hk} and {inner} values")
+    # The file's channels are the values', the keys', the queries'.
+    taps := w[vs + hh * nq..].concat(w[vs..vs + hh * nq]).concat(w[..vs])
+    gd := Gdn(
+        w: taps,
+        dc: dc,
+        wt: gdn_taps(taps, dc),
+        dt: gvec(d, g, "{p}.ssm_dt.bias")?,
+        a: gvec(d, g, "{p}.ssm_a")?,
+        norm: gvec(d, g, "{p}.ssm_norm.weight")?,
+        nk: nk,
+        nv: nv,
+        hk: hk,
+        hv: inner / nv,
+        l2: 0.000001,
+        hh: hh,
+        gdp: true,
+    )
+    if gd.dt.len() != nv or gd.a.len() != nv or gd.norm.len() != inner
+        return Fail(msg: "{p}: decays and norm of {gd.dt.len()}, {gd.a.len()} and {gd.norm.len()} numbers for {nv} heads of {inner} features")
+    gd
+
+## The matrices of a DeltaProduct layer (fit.ail).
+fn fit_gdp(l Layer, g Gdn, p str, dim int) ! Fail
+    fit_lin(l.q, "{p}'s attn_q", g.nk * g.hk, dim)?
+    fit_lin(l.k, "{p}'s attn_k", g.hh * g.nk * g.hk, dim)?
+    fit_lin(l.v, "{p}'s attn_v", g.hh * g.nv * g.hv, dim)?
+    fit_lin(l.o, "{p}'s ssm_out", dim, g.nv * g.hv)?
+    fit_nums(g.w, "{p}'s ssm_conv1d")?
+    fit_nums(g.dt.concat(g.a).concat(g.norm), "{p}'s decays and norm")?
+
+## `half` cosines, then sines, of `100 v` at frequencies from 1 down to 1/100.
+fn dory_wave(v float, half int) List[float]
+    xs := [100.0 * v * (-(100.0).ln() / half.to_float() * i.to_float()).exp() for i in 0..half]
+    [x.cos() for x in xs].concat([x.sin() for x in xs])
+
+## The matrix `name` of `rows` rows of `cols`.
+fn dory_lin(d bytes, g Gguf, name str, rows int, cols int) QLin ! Fail
+    q := glin(d, g, name)?
+    fit_lin(q, name, rows, cols)?
+    q
+
+## The products of the matrix `name` (`rows` rows) and each loop's condition,
+## plus `add`.
+fn dory_of(d bytes, bf List[float], g Gguf, name str, rows int, cs List[List[float]], add float) List[List[float]] ! Fail
+    q := dory_lin(d, g, name, rows, cs[0].len())?
+    [[y + add for y in matvec(d, q, bf, c)] for c in cs]
+
+## Dory 2.0's own tensors of a GGUF file whose layers are `layers`, each loop's
+## runs among them (`dory_runs`).
+fn gload_dory(d bytes, bf List[float], g Gguf, arch str, layers List[Layer], dim int) Dory ! Fail
+    s := dory_shape(g, arch)?
+    nc := meta_int(g, "{arch}.loop_conditioning.hidden_size")?
+    most := meta_int(g, "{arch}.loop_conditioning.max_loops")?
+    rank := meta_int(g, "{arch}.loop_adapter_rank")?
+    if nc < 2 or nc % 2 != 0 or nc > dim or most < 1 or rank < 0 or rank > dim
+        return Fail(msg: "{arch}: a condition of {nc} features for {most} loops and adapters of rank {rank}")
+    # The loops' conditions: how far along each is, and how many there are.
+    up := dory_lin(d, g, "loop_cond_up", nc, 2 * nc)?
+    down := dory_lin(d, g, "loop_cond_down", nc, nc)?
+    budget := dory_wave(s.loops.min(most).to_float() / most.to_float(), nc / 2)
+    mut cs := List[List[float]]()
+    for k in 0..s.loops
+        x := dory_wave((k + 1).to_float() / s.loops.to_float(), nc / 2).concat(budget)
+        cs.push(matvec(d, down, bf, [silu1(y) for y in matvec(d, up, bf, x)]))
+    scale := dory_of(d, bf, g, "loop_entry_gamma", dim, cs, 1.0)?
+    shift := dory_of(d, bf, g, "loop_entry_beta", dim, cs, 0.0)?
+    out := dory_of(d, bf, g, "loop_exit_gate", dim, cs, 0.0)?
+    mixing := if v := g.meta.get("{arch}.loop_input_mixing") then v.i != 0 else false
+    mix := if mixing then dory_of(d, bf, g, "loop_input_mix", dim, cs, 0.0)? else List[List[float]]()
+    mut loops := List[DoryLoop]()
+    for k in 0..s.loops
+        loops.push(DoryLoop(
+            scale: scale[k],
+            shift: shift[k],
+            mix: if mixing then mix[k] else [],
+            leave: if k == 0 then [x + 1.0 for x in out[k]] else out[k],
+        ))
+    mut ls := [DoryLayer(src: if s.share then dory_first(s, i) else i) for i in 0..layers.len()]
+    for i in 0..layers.len()
+        if dory_first(s, i) < i
+            continue
+        n := dory_phys(s, i)
+        p := "blk.{n}"
+        mut dl := ls[i]
+        if gd := layers[i].gdn
+            dl.rec = [
+                dory_lin(d, g, "{p}.attn_gate", gd.nv * gd.hv, dim)?,
+                dory_lin(d, g, "{p}.ssm_beta", gd.hh * gd.nv, dim)?,
+                dory_lin(d, g, "{p}.ssm_alpha", gd.nv, dim)?,
+            ]
+        if n < s.n_in
+            ls[i] = dl
+            continue
+        # The output layers run under the last loop's condition.
+        looped := n < s.n_in + s.n_rec
+        at := if looped then cs else cs[s.loops - 1..]
+        a := dory_of(d, bf, g, "{p}.loop_gamma", dim, at, 1.0)?
+        b := dory_of(d, bf, g, "{p}.loop_beta", dim, at, 0.0)?
+        o := dory_of(d, bf, g, "{p}.loop_gate", dim, at, 1.0)?
+        mut ag := List[List[float]]()
+        if rank > 0
+            ag = dory_of(d, bf, g, "{p}.loop_adapter_gate", rank, at, 0.0)?
+            dl.down = dory_lin(d, g, "{p}.loop_adapter_down", rank, dim)?
+            dl.up = dory_lin(d, g, "{p}.loop_adapter_up", dim, rank)?
+        for k in 0..at.len()
+            j := i + k * s.n_rec
+            src := ls[j].src
+            ls[j] = dl
+            ls[j].src = src
+            ls[j].scale = a[k]
+            ls[j].shift = b[k]
+            ls[j].gate = o[k]
+            if rank > 0
+                ls[j].agate = ag[k]
+    dr := Dory(
+        n_in: s.n_in,
+        n_rec: s.n_rec,
+        share: s.share,
+        layers: ls,
+        loops: loops,
+        entry_norm: gvec(d, g, "loop_entry_norm.weight")?,
+        alpha: [softplus1(x) for x in gvec(d, g, "state_alpha.weight")?],
+        update: dory_lin(d, g, "state_update", dim, dim)?,
+    )
+    fit_len(dr.entry_norm, "loop_entry_norm", dim)?
+    fit_len(dr.alpha, "state_alpha", dim)?
+    dr
+
+# ---- Tests ----
+
+@test fn dory_runs_name_the_files_layers()
+    s := DoryShape(n_in: 1, n_rec: 2, n_out: 1, loops: 3, pattern: "M*-M", share: true)
+    n := dory_runs(s)
+    assert_eq(n, 8)
+    assert_eq([dory_phys(s, i) for i in 0..n], [0, 1, 2, 1, 2, 1, 2, 3])
+    assert_eq([dory_first(s, i) for i in 0..n], [0, 1, 2, 1, 2, 1, 2, 7])
+
+@test fn dory_state_moves_by_rate_and_gate()
+    # Rates of 1/2 of alpha 1; a gate of 0 leaves the state.
+    assert_eq(dory_move([1.0, 1.0], [3.0, 3.0], [0.0, 0.0], [1.0, 1.0], [1.0, 0.0]), [2.0, 1.0])
+
+@test fn dory_wave_starts_at_a_full_turn_rate()
+    w := dory_wave(0.25, 2)
+    assert_eq(w.len(), 4)
+    assert((w[0] - (25.0).cos()).abs() < 1e-12)
+    assert((w[1] - (2.5).cos()).abs() < 1e-12)
+    assert((w[2] - (25.0).sin()).abs() < 1e-12)
+
+## Two key heads of 4, four value heads of 2 and three updates a token.
+fn gdp_test_net(f32 bool) Gdn
+    w := [0.1 * (i % 7).to_float() - 0.25 for i in 0..56 * 4]
+    Gdn(
+        w: w,
+        dc: 4,
+        wt: gdn_taps(w, 4),
+        dt: [0.2, -0.1, 0.4, 0.0],
+        a: [-0.5, -1.5, -0.1, -0.9],
+        norm: [1.0, 0.5, 2.0, 1.5, 0.7, 1.0, 1.2, 0.9],
+        nk: 2,
+        nv: 4,
+        hk: 4,
+        hv: 2,
+        l2: 0.000001,
+        hh: 3,
+        gdp: true,
+        f32: f32,
+    )
+
+fn gdp_test_in(t int) List[float]
+    [((t * 13 + i * 5) % 11).to_float() / 5.0 - 1.0 for i in 0..56]
+
+fn gdp_test_gate(t int) List[float]
+    [((t * 7 + i) % 5).to_float() / 3.0 - 0.5 for i in 0..8]
+
+fn gdp_test_rates(g Gdn, t int) List[float]
+    nemo_gb(
+        g,
+        0.0,
+        [((t + i) % 3).to_float() - 1.0 for i in 0..4],
+        [((t * 3 + i * 2) % 9).to_float() / 4.0 - 1.0 for i in 0..12],
+    )
+
+fn gdp_test_run(g Gdn, a int, b int, st ref GdnState) List[List[float]]
+    mut qkv := [gdp_test_in(t) for t in a..b]
+    gdn_run(g, mut qkv, [gdp_test_gate(t) for t in a..b], [gdp_test_rates(g, t) for t in a..b], [], st, 0.00001)
+
+## The outputs of the plain loop: every update written out, a row of the state a
+## value.
+fn gdp_test_plain(g Gdn, n int) List[List[float]]
+    mut s := [[[0.0 for _i in 0..g.hk] for _j in 0..g.hv] for _h in 0..g.nv]
+    mut out := List[List[float]]()
+    for t in 0..n
+        gb := gdp_test_rates(g, t)
+        mut c := List[float]()
+        for ch in 0..56
+            mut y := 0.0
+            for k in 0..4
+                if t - 3 + k >= 0
+                    y += gdp_test_in(t - 3 + k)[ch] * g.w[ch * 4 + k]
+            c.push(silu1(y))
+        mut o := List[float]()
+        for h in 0..g.nv
+            kh := h / 2
+            q := l2n(c[kh * 4..kh * 4 + 4], g.l2)
+            for r in 0..3
+                kb := 8 * (1 + r) + kh * 4
+                k := l2n(c[kb..kb + 4], g.l2)
+                for j in 0..g.hv
+                    if r == 0
+                        s[h][j] = [x * gb[h].exp() for x in s[h][j]]
+                    v := c[32 + (r * 4 + h) * 2 + j]
+                    mut dot := 0.0
+                    for i in 0..4
+                        dot += s[h][j][i] * k[i]
+                    s[h][j] = [s[h][j][i] + (v - dot) * gb[4 * (1 + r) + h] * k[i] for i in 0..4]
+            for j in 0..g.hv
+                mut y := 0.0
+                for i in 0..4
+                    y += s[h][j][i] * q[i]
+                o.push(y / 2.0)
+        z := gdp_test_gate(t)
+        mut ys := List[float]()
+        for b in 0..2
+            ys.extend(rms([o[b * 4 + i] * silu1(z[b * 4 + i]) for i in 0..4], g.norm[b * 4..b * 4 + 4], 0.00001))
+        out.push(ys)
+    out
+
+@test fn gdp_runs_are_the_plain_loop()
+    for f32 in [false, true]
+        g := gdp_test_net(f32)
+        want := gdp_test_plain(g, 90)
+        l := gdn_test_layer(g)
+        # A long run, tokens one by one, and passes of a few give the same bits.
+        a := ref new_gdn_state(l)
+        whole := gdp_test_run(g, 0, 90, a)
+        b := ref new_gdn_state(l)
+        mut ones := List[List[float]]()
+        for t in 0..90
+            ones.extend(gdp_test_run(g, t, t + 1, b))
+        c := ref new_gdn_state(l)
+        mut few := List[List[float]]()
+        for t in 0..18
+            few.extend(gdp_test_run(g, t * 5, t * 5 + 5, c))
+        assert_eq(ones, whole)
+        assert_eq(few, whole)
+        for t in 0..90
+            for i in 0..8
+                assert((whole[t][i] - want[t][i]).abs() < (if f32 then 1e-4 else 1e-10))
+        # Cut back, the state replays to the same numbers.
+        for cut in [87, 70, 65]
+            gdn_cut(b, cut)
+            assert_eq(gdp_test_run(g, cut, 90, b), whole[cut..])

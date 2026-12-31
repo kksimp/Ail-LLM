@@ -107,6 +107,10 @@ pub struct Gdn
     ## The keys and values a token learns, one after the other (NemoChonk's
     ## Householder updates, nemo.ail, whose layers alone have more than one).
     hh int = 1
+    ## A Gated DeltaProduct (dory2.ail): `hh` updates a token run by
+    ## `gdn_run`, each token's `ba` its row of `GdnState.gb` already, and the
+    ## outputs gated first, then normed in `nk` groups (`gdp_out`).
+    gdp bool = false
 
 ## `g` with its own matrices (`alpha`, KDA's) in the 8-bit activation mode
 ## or not (`set_act8`; `q` to `o` are the layer's).
@@ -129,7 +133,7 @@ fn gdn_set_act8(g Gdn, on bool) Gdn
         if rd := k0.rda
             k.rda = act8_of(rd, on)
         out.kda = k
-    out.f32 = gdn_f32_mode(on) and g.hh == 1
+    out.f32 = gdn_f32_mode(on) and (g.hh == 1 or g.gdp)
     out
 
 ## Whether gated delta nets keep their state in single precision under
@@ -186,6 +190,8 @@ pub struct GdnState
     ckmax int = 0
     ## Positions of history dropped at once (`gdn_beside`).
     dropn int = 256
+    ## The most `dropn` may be (`gdn_beside`).
+    dmax int = 256
     ## Beside `ck`, a copy in singles: `ck32[i]` holds copy `i` and `ck[i]`
     ## is empty where the state was in singles when it was copied (`s32`), so a
     ## copy takes half the bytes; else `ck32[i]` is empty. As long as `ck`, or
@@ -310,6 +316,8 @@ fn new_gdn_state(l Layer) GdnState
         w: gdn_conv(g),
         nv2: gdn_gbw(g),
         cols: g.hv,
+        dropn: if g.gdp then GDN_DROP_LIVE else GDN_DROP,
+        dmax: if g.gdp then GDN_DROP_LIVE else GDN_DROP,
         h32: g.f32,
         s32: if g.f32 then [[(0.0).to_f32() for _i in 0..g.hv * g.hk + g.hv] for _h in 0..g.nv] else [],
     )
@@ -333,6 +341,7 @@ fn gdn_copy(st ref GdnState) ref GdnState
         cks: st.cks,
         ckmax: st.ckmax,
         dropn: st.dropn,
+        dmax: st.dmax,
         ck32: st.ck32,
         hist32: st.hist32,
         h32: st.h32,
@@ -861,7 +870,7 @@ GDN_DROP_LIVE := 64
 ## are live. Only how far back a cut replays changes, never the numbers.
 pub fn gdn_beside(c Cache, others bool)
     for li in 0..c.gdn.len()
-        c.gdn[li].dropn = if others then GDN_DROP_LIVE else GDN_DROP
+        c.gdn[li].dropn = (if others then GDN_DROP_LIVE else GDN_DROP).min(c.gdn[li].dmax)
 
 ## `GDN_DROP` of a one-shot run's states (`gdn_one_shot`).
 GDN_DROP_ONE := 32
@@ -1326,7 +1335,7 @@ fn gdn_fuses(g Gdn, st ref GdnState) bool
         and not g.sig
         and g.dc == 4
         and not g.wt.is_empty()
-        and g.norm.len() == g.hv
+        and (g.gdp or g.norm.len() == g.hv)
         and gdn_hlen(st) >= 3
 
 ## `gdn_token` in one parallel loop: each value head's task convolves its
@@ -1523,6 +1532,8 @@ fn gdn_push(g Gdn, p List[List[float]], st ref GdnState) int
 
 ## A token's gates then rates (`gdn_push`) from its `ba`.
 fn gdn_gb(g Gdn, ba List[float]) List[float]
+    if g.gdp
+        return ba
     r := g.nv / g.nk
     mut gs := List[float]()
     mut bs := List[float]()
@@ -1641,7 +1652,17 @@ fn gdn_run32(
     mut news := if st.us32.len() == g.nv then gdn_moved(mut st.us32) else gdn_moved(mut st.sp32)
     while news.len() < g.nv
         news.push(List[f32]())
-    outs := gdn_heads_run(g, was, mut news, mut st.hist32, t0 - st.h0, nt, nr, gb, gw, z, eps)
+    outs := if g.gdp then gdp_heads_run(
+        g,
+        was,
+        mut news,
+        mut st.hist32,
+        t0 - st.h0,
+        nt,
+        nr,
+        gb,
+        gw,
+    ) else gdn_heads_run(g, was, mut news, mut st.hist32, t0 - st.h0, nt, nr, gb, gw, z, eps)
     st.s32 = gdn_moved(mut news)
     st.roomy = false
     gdn_un_drop(st)
@@ -1650,7 +1671,10 @@ fn gdn_run32(
     st.n = t0 + nt
     if gdn_copy_due(st, st.n)
         gdn_keep_s(st, st.n, g.dc - 1)
-    [[outs[h][t * g.hv + j] for h in 0..g.nv for j in 0..g.hv] for t in 0..nn]
+    ys := [[outs[h][t * g.hv + j] for h in 0..g.nv for j in 0..g.hv] for t in 0..nn]
+    if g.gdp
+        return [gdp_out(g, ys[t], z[t], eps) for t in 0..nn]
+    ys
 
 ## `gdn_head_run` of every value head on the pool, from position `i` of the
 ## history `hist` (lent out of its cell): the next states in `news`, and each
@@ -1779,11 +1803,13 @@ fn gdn_run_on(
     if gdn_rda(g)
         for t in 0..nt
             gdn_vscale(mut cs[t], gbs[t][gdn_gates(g) + g.nv..], kd, g.hv)
-    scale := 1.0 / g.hv.to_float().sqrt()
+    # ggml's square state: its scale is the key's width's, the value's in the nets
+    # of one update (theirs are equal).
+    scale := 1.0 / (if g.gdp then g.hk else g.hv).to_float().sqrt()
     ng := gdn_gates(g)
     kda := g.kda != none
-    qs := [gdn_l2s_at(g, cs[t], 0, eps) par for t in 0..nt]
-    ks := [gdn_l2s_at(g, cs[t], kd, eps) par for t in 0..nt]
+    qs := [gdn_l2s_at(g, cs[t], 0, g.nk, eps) par for t in 0..nt]
+    ks := [gdn_l2s_at(g, cs[t], kd, g.hh * g.nk, eps) par for t in 0..nt]
     ges := [exps(gbs[t], ng) par for t in 0..nt]
     # The copies the run makes: after the positions `GDN_CK` divides past
     # every copy kept (`gdn_ck_inner`).
@@ -1795,9 +1821,9 @@ fn gdn_run_on(
     # others stand in empty, so the kept positions are those of one by one.
     live := gdn_live(st.ckp, [t0 + t + 1 for t in cks], st.cks, st.ckmax)
     real := [cks[i] for i in 0..cks.len() if live[i]]
-    # Each token's rates, `nv` a token (read here: the heads below run
+    # Each token's rates, `hh * nv` a token (read here: the heads below run
     # with the state lent out of `st`).
-    bs := [st.gb[(t0 - st.h0 + t) * gdn_gbw(g) + ng + h] for t in 0..nt for h in 0..g.nv]
+    bs := [st.gb[(t0 - st.h0 + t) * gdn_gbw(g) + ng + h] for t in 0..nt for h in 0..g.hh * g.nv]
     gdn_to32(g, st)
     if g.f32
         mut was := gdn_moved(mut st.s32)
@@ -1896,11 +1922,11 @@ fn gdn_join(parts List[List[List[float]]], t int) List[float]
         c.extend(pt[t])
     c
 
-## `gdn_l2s` read in place: each key head's `l2n` of `c` from `o`, no
-## slices.
-fn gdn_l2s_at(g Gdn, c List[float], o int, eps float) List[List[float]]
+## `gdn_l2s` read in place: the `l2n` of each of the `n` heads of `c` from `o`,
+## no slices.
+fn gdn_l2s_at(g Gdn, c List[float], o int, n int, eps float) List[List[float]]
     le := if g.l2 > 0.0 then g.l2 else eps
-    [l2n_at(c, o + h * g.hk, g.hk, le) for h in 0..g.nk]
+    [l2n_at(c, o + h * g.hk, g.hk, le) for h in 0..n]
 
 ## `l2n` of `x[o..o + n]`, the same operations in the same order.
 fn l2n_at(x List[float], o int, n int, eps float) List[float]
@@ -1915,6 +1941,8 @@ fn l2n_at(x List[float], o int, n int, eps float) List[float]
 ## a list a token), no joined list: each head's `rms` and `silu_gate` in one
 ## comprehension, each number's operations as there.
 fn gdn_gate_tok(g Gdn, os List[List[List[float]]], t int, z List[float], eps float) List[float]
+    if g.gdp
+        return gdp_out(g, gdn_join(os, t), z, eps)
     if g.kda != none or g.sig or g.norm.len() != g.hv
         return gdn_gate_out(g, gdn_join(os, t), z, eps)
     mut out := List[float]()
@@ -1991,9 +2019,12 @@ fn gdn_run_head(
     hv := g.hv
     hk := g.hk
     kd := g.nk * hk
-    v0 := 2 * kd + h * hv
+    hh := g.hh
+    v0 := (1 + hh) * kd + h * hv
     kda := g.kda != none
-    nt := cs.len()
+    # Updates, `hh` a token: a token's later ones do not decay, and its
+    # outputs are read after its last.
+    nt := cs.len() * hh
     if nt == 0
         return (old, [], [])
     # The state by columns (`tr[i * hv + j]` row `j`, column `i`, then the
@@ -2001,7 +2032,7 @@ fn gdn_run_head(
     # rows, each row's sums still added column after column, so the bits are
     # those of the rows one at a time.
     gks := [
-        if kda then ges[t][h * hk..(h + 1) * hk] else [ges[t][h] for _i in 0..hk]
+        if kda then ges[t][h * hk..(h + 1) * hk] else [if t % hh == 0 then ges[t / hh][h] else 1.0 for _i in 0..hk]
         for t in 0..nt
     ]
     mut tr := List[float]()
@@ -2016,16 +2047,21 @@ fn gdn_run_head(
     # The first token's decay and sums, from `old` into `tr`.
     gdn_first(mut tr, mut u, mut col, old, gks[0], ks[0][kh])
     for t in 0..nt
-        k := ks[t][kh]
-        q := qs[t][kh]
-        ct := cs[t]
+        tk := t / hh
+        r := t % hh
+        k := ks[tk][r * g.nk + kh]
+        q := qs[tk][kh]
+        ct := cs[tk]
         beta := bs[t * g.nv + h]
-        kept := c < cks.len() and cks[c] == t
+        kept := r == hh - 1 and c < cks.len() and cks[c] == tk
         # The next token's first sweep with this one's second, unless the
         # state after this one is kept (then after it) or this one is last.
         nx := if t + 1 < nt then t + 1 else t
         mode := if t + 1 == nt then 0 elif kept then 2 else 1
-        gdn_tok(mut tr, mut o, mut u, mut dl, k, q, ct, v0, beta, gks[nx], ks[nx][kh], mode)
+        kn := ks[nx / hh][nx % hh * g.nk + kh]
+        gdn_tok(mut tr, mut o, mut u, mut dl, k, q, ct, v0 + r * g.nv * hv, beta, gks[nx], kn, mode)
+        if r < hh - 1
+            continue
         out := [o[j] * scale for j in 0..hv]
         if kept
             ck.push(joined(tr, out))
@@ -2042,11 +2078,11 @@ fn gdn_run_head(
                     v0,
                     beta,
                     gks[t + 1],
-                    ks[t + 1][kh],
+                    kn,
                     3,
                 )
         os.push(out)
-    tr.extend(os[nt - 1])
+    tr.extend(os[os.len() - 1])
     (tr, os, ck)
 
 ## `gdn_ck_take` of copies in singles (`gdn_run_heads32`).
@@ -2104,29 +2140,32 @@ fn gdn_run_head32(
 )(List[f32], List[List[float]], List[List[f32]])
     hv := g.hv
     hk := g.hk
-    v0 := 2 * g.nk * hk + h * hv
+    hh := g.hh
+    v0 := (1 + hh) * g.nk * hk + h * hv
     kda := g.kda != none
-    nt := cs.len()
+    # Updates, `hh` a token (`gdn_run_head`).
+    nt := cs.len() * hh
     if nt == 0
         return (old, [], [])
     gks := [
         if kda then [
             x.to_f32()
             for x in ges[t][h * hk..(h + 1) * hk]
-        ] else [ges[t][h].to_f32() for _i in 0..hk]
+        ] elif t % hh > 0 then List[f32]() else [ges[t / hh][h].to_f32() for _i in 0..hk]
         for t in 0..nt
     ]
     # Indexed, not `for x in ks[t][kh]`: a loop over an element of an element
     # copies it first.
-    k32 := [[ks[t][kh][i].to_f32() for i in 0..ks[t][kh].len()] for t in 0..nt]
-    q32 := [[qs[t][kh][i].to_f32() for i in 0..qs[t][kh].len()] for t in 0..nt]
-    v32 := [[cs[t][v0 + j].to_f32() for j in 0..hv] for t in 0..nt]
+    k32 := [[ks[t / hh][t % hh * g.nk + kh][i].to_f32() for i in 0..hk] for t in 0..nt]
+    q32 := [[qs[t][kh][i].to_f32() for i in 0..hk] for t in 0..cs.len()]
+    v32 := [[cs[t / hh][v0 + t % hh * g.nv * hv + j].to_f32() for j in 0..hv] for t in 0..nt]
     mut w := List[f32]()
     os, ck := gdn_sweeps32(g, old, mut w, q32, k32, v32, gks, [bs[t * g.nv + h].to_f32() for t in 0..nt], scale, cks)
     (w, os, ck)
 
 ## A value head's sweeps from the state `old` over the positions whose
-## query, key, value, gates and rate are given: the next state (with its last
+## query, key, value, gates and rate are given (`Gdn.hh` keys, values, gates
+## and rates a query, the gates of the first alone read): the next state (with its last
 ## outputs) in `w`, over what it held; each position's outputs, and the
 ## states after those of `cks`.
 fn gdn_sweeps32(
@@ -2143,7 +2182,9 @@ fn gdn_sweeps32(
 )(List[List[float]], List[List[f32]])
     hv := g.hv
     hk := g.hk
+    hh := g.hh
     nt := k32.len()
+    ones := if hh > 1 then [1.0.to_f32() for _i in 0..hk] else List[f32]()
     sc := scale.to_f32()
     hs := hv * hk
     # The state, then `o` and `u` (`delta_rule`, type.coll.40): each token one sweep that updates the state, adds the
@@ -2172,11 +2213,17 @@ fn gdn_sweeps32(
             dl[j] = (v32[t][j] - w[hs + hv + j]) * beta
             w[hs + j] = 0.0.to_f32()
             w[hs + hv + j] = 0.0.to_f32()
-        kept := c < cks.len() and cks[c] == t
+        if t % hh < hh - 1
+            # Not the token's last update: nothing is read, and the next does
+            # not decay.
+            w.delta_rule(0, hv, dl, k32[t], none32, ones, k32[t + 1], hs)
+            continue
+        tk := t / hh
+        kept := c < cks.len() and cks[c] == tk
         if t + 1 == nt or kept
-            w.delta_rule(0, hv, dl, k32[t], q32[t], none32, none32, hs)
+            w.delta_rule(0, hv, dl, k32[t], q32[tk], none32, none32, hs)
         else
-            w.delta_rule(0, hv, dl, k32[t], q32[t], gks[t + 1], k32[t + 1], hs)
+            w.delta_rule(0, hv, dl, k32[t], q32[tk], gks[t + 1], k32[t + 1], hs)
         last = [w[hs + j] * sc for j in 0..hv]
         out := [x.to_float() for x in last]
         if kept
