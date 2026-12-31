@@ -27,6 +27,13 @@ when `ail` is on the PATH, and the accel engine, which is built from a checkout,
   their colors. Under each answer: time to the first token, tokens, tok/s and
   the mode. Copy and Retry sit beside them. Esc or the stop button stops an
   answer (the engine stays loaded).
+- **Thoughts** of a model that thinks first are folded into one line above its answer: *Thinking…* with the
+  time while they are written, *Thought for 8 s* after. A click unfolds them and folds them again. Copy
+  and the code buttons take the answer alone, and earlier thoughts go back to the model only where its chat
+  template asks for them. They are told apart by the tags the model writes (`<think>` and its relatives,
+  src/chat/think.ail); where the chat template opens the tag itself, as Dory 2.0's does, the window learns
+  that from `ail-llm template` when a model is added. A model that ends without an answer after its thoughts
+  has them unfolded.
 - **AIL code blocks** get *Check* (`ail check`), *Run* (`ail run`, 20 s at
   most) and, when a check fails, *Fix it*, which sends the diagnostics back to
   the model and asks for the corrected program.
@@ -78,6 +85,7 @@ there. (Values set before options were per model went to every model on the list
 | `src/chat/app.ail` | the state and how each event changes it; headless tests |
 | `src/chat/view.ail`, `panel.ail`, `draw.ail` | drawing: rail, conversation, composer, panel, sheet |
 | `src/chat/layout.ail` | Markdown and code layout with widths the host measures |
+| `src/chat/think.ail` | a model's thoughts and its answer, told apart |
 | `src/chat/engine.ail` | `serve` as a child process; `ail check` and `ail run` jobs |
 | `src/chat/opts.ail` | every option: label, group, flag or request member |
 | `src/chat/store.ail` | models, settings and chats on disk |
@@ -93,6 +101,6 @@ The Dock and taskbar icon is `assets/chat-icon-512.png` (`chat-icon-256.png` on 
 passed to the host as `AIL_APP_ICON`; set that variable to use another PNG.
 
 `./run.sh chat-shots [DIR]` writes the window's demo states (`welcome`, `chat`,
-`streaming`, `advanced`, `models`, `loops`, `settings`; src/chat/demo.ail) to `DIR/STATE.png`
+`streaming`, `advanced`, `models`, `loops`, `settings`, `thinking`, `thoughts`; src/chat/demo.ail) to `DIR/STATE.png`
 (default `build/shots`) with no model, through the host's `AIL_APP_SHOT`.
 `AIL_LLM_CHAT_DEMO=STATE ./run.sh chat` opens one of them as a window.

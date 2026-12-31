@@ -132,7 +132,7 @@ case "$cmd" in
             dir="${2:-build/shots}"
             mkdir -p "$dir"
             case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
-            for s in welcome chat streaming advanced models loops settings; do
+            for s in welcome chat streaming advanced models loops settings thinking thoughts; do
                 rm -f "$dir/$s.png"
                 AIL_ROOT="$root" AIL_LLM_CHAT_DEMO="$s" AIL_APP_SIZE="${AIL_APP_SIZE:-1280x820}" \
                     AIL_APP_SHOT="$dir/$s.png" AIL_APP_SHOT_EXIT=1 \

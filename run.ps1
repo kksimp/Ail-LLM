@@ -207,7 +207,7 @@ switch ($cmd) {
             $dir = (Resolve-Path $dir).Path
             if (-not $env:AIL_APP_SIZE) { $env:AIL_APP_SIZE = '1280x820' }
             $env:AIL_APP_SHOT_EXIT = '1'
-            foreach ($s in 'welcome', 'chat', 'streaming', 'advanced', 'models', 'loops', 'settings') {
+            foreach ($s in 'welcome', 'chat', 'streaming', 'advanced', 'models', 'loops', 'settings', 'thinking', 'thoughts') {
                 $png = Join-Path $dir "$s.png"
                 Remove-Item $png -ErrorAction SilentlyContinue
                 $env:AIL_LLM_CHAT_DEMO = $s
