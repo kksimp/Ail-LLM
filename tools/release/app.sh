@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Makes the chat window an app people can install, on its own system (macOS or Linux; app.ps1 on Windows), into
+# build/release:
+#   tools/release/app.sh ENGINE [SIGNING OPTIONS of `ail package`]
+# ENGINE is the finished ail-llm program for this system (tools/release/package.sh); it goes inside the app. AIL's
+# `ail package` builds the window and puts the app together, so this needs the pinned AIL (run.sh's .ail-src, or AIL set).
+# To sign on a Mac use sign-macos.sh, which signs ENGINE first (Apple looks at every program in the app) and then calls this
+# with --sign IDENTITY.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+engine="$(cd "$(dirname "${1:?ENGINE}")" && pwd)/$(basename "$1")"
+shift
+version="$(sed -n 's/^VERSION := "\(.*\)"$/\1/p' src/main.ail)"
+[ "$("$engine" --version)" = "ail-llm $version" ] || { echo "app: $engine is not version $version" >&2; exit 1; }
+ail="${AIL:-}"
+if [ -z "$ail" ]; then
+    [ -d .ail-src/.git ] || git clone -q https://github.com/kksimp/ail .ail-src
+    git -C .ail-src fetch -q origin
+    git -C .ail-src checkout -q "$(cat .ail-version)"
+    ail="$PWD/.ail-src/ail"
+fi
+stage=build/app
+rm -rf "$stage"
+mkdir -p "$stage/engine" "$stage/licenses" build/release
+cp -R src/chat src/chat_main.ail "$stage/"
+cp assets/chat-icon-512.png "$stage/icon.png"
+cp "$engine" "$stage/engine/ail-llm"
+cp LICENSE THIRD-PARTY.md "$stage/licenses/"
+root="$(dirname "$ail")"
+cp "$root/LICENSE" "$stage/licenses/AIL-LICENSE.txt"
+cp "$root/NOTICE" "$stage/licenses/AIL-NOTICE.txt"
+sed "s/@VERSION@/$version/" tools/release/app.pkg > "$stage/ail.pkg"
+AIL_ROOT="$root" "$ail" package "$stage" --out build/release "$@"
