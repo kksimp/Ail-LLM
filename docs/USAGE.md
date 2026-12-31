@@ -2556,17 +2556,23 @@ The Q6_K file on 4 threads of a cloud x86 box, a prompt of 363 tokens, then 24 t
 | 2 | 44.1-44.7 | 39.2-40.1 | 7.8 | 4.4-4.5 |
 | 4 | 26.2-27.0 | 24.9 | 5.2-5.3 | 2.9 |
 
-The same file with `--gpu-token dory` on an M2 with 8 GB, a prompt of 467 tokens, then 32 tokens
-(`--no-lookup --gpu-ctx 512`, two runs each, 2026-12-31):
+The same file with `--gpu-token dory` on an M2 with 8 GB, a prompt of 467 tokens, then 64 tokens
+(`--no-lookup --gpu-ctx 1024`, 2026-12-31, the file in memory from an earlier run, medians of three
+runs; llama.cpp's branch at 98738892 with Metal, the same day):
 
-| loops | prompt tok/s | generation tok/s | peak footprint |
-|---|---|---|---|
-| 1 | 169-171 | 26.1-26.3 | 1.25 GB |
-| 2 | 119-122 | 18.6 | 1.31 GB |
-| 4 | 80 | 11.8-11.9 | 1.40 GB |
+| loops | load | first token after | prompt tok/s | llama.cpp | generation tok/s | llama.cpp | peak footprint |
+|---|---|---|---|---|---|---|---|
+| 1 | 0.8 s | 2.7 s | 242 | 252 | 25.8 | 24.7 | 0.35 GB |
+| 2 | 1.0 s | 3.9 s | 167 | 173 | 17.7 | 17.2 | 0.40 GB |
+| 4 | 1.4 s | 7.8 s | 106 | 107 | 11.0 | 10.7 | 0.53 GB |
 
 The footprint leaves out the file's own pages, which stay mapped: up to 3.6 GB were resident. With
-less memory free than that the file is read from disk again and again, and a token takes seconds.
+less memory free than that the file is read from disk again and again, and a token takes seconds. A
+part was read again in these runs too, most at 4 loops.
+On macOS a model file in one piece stays in the system's file cache after a run on the GPU, so the
+next start does not read it again; the system takes that memory back when other programs need it.
+`AIL_LLM_DORY_STACK=1` copies the matrices that read the same input together: 1 to 3% faster
+generation for 0.9 GB more memory and 2 to 3 s of load.
 
 ## The checker gate, an opt-in mode (`--gate`)
 
