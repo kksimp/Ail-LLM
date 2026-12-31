@@ -1,0 +1,1182 @@
+use std.env
+use std.gpu
+use std.gpu.decode as gdec
+use std.gpu.kquant
+use std.gpu.quant
+use std.time
+
+# `--gpu-token dory`: a whole decode token, or a pass of a prompt, of Dory 2.0 (dory2.ail) on the GPU. The plan is
+# gq35.ail's with what Dory adds: matrices in the file's GGUF blocks, a DeltaProduct of several updates a token, squared
+# ReLU, the loops with their conditions, adapters and state, and states and caches for each loop's run of a layer. The
+# weights are on the device once, whatever the count of loops. The kernels' sums are single precision in the GPU's order:
+# not the CPU's bits. They need SIMD groups of 32 lanes (Metal, or a device that translates them).
+#
+# A layer's matrices that read the same input are one stacked matrix: a DeltaProduct's q, k, v, gate, beta and alpha, an
+# attention layer's q, k and v. The conditions of a count of loops are one buffer (`DoryAt`), written when it changes.
+
+## A stretch of rows of a matrix in one format, in the file's blocks (`kquant.row_bytes`).
+struct DoryPart
+    w gpu.Buffer
+    fmt int
+    rows int
+
+struct DoryMat
+    parts List[DoryPart]
+    rows int
+    cols int
+
+## A layer of the file on the device.
+struct DoryPhys
+    kind int
+    ln gpu.Buffer
+    down DoryMat?
+    up DoryMat?
+    ## The stacked matrix of the inputs, or the MLP's up; then the output's, or the MLP's down.
+    a DoryMat
+    b DoryMat
+    ## A DeltaProduct's convolution (`conv * 4`), `dt`, `ssm_a` and norm.
+    v List[gpu.Buffer]
+
+DORY_REC := 0
+DORY_ATT := 1
+DORY_MLP := 2
+
+## What a run of a layer keeps between tokens. A recurrent layer: the convolution's last three inputs and the state; an
+## attention layer: its keys and values, position by position.
+struct DevState
+    gdn bool
+    s0 gpu.Buffer
+    s1 gpu.Buffer
+
+## The count of loops the plan runs, its conditions, and the states of the runs of `Model.layers` made so far.
+struct DoryRun
+    loops int
+    cond gpu.Buffer
+    states Map[int, DevState]
+    maxn int
+
+pub struct DoryDev
+    dev gpu.Device
+    ps Map[str, gpu.Pipeline]
+    kq kquant.KQuant
+    ## Metal's tiled products (`quant.gemm_x_pipeline`).
+    tiled bool
+    ## A pass's tiled products elsewhere (`quant.gemm_k_pipeline`) by format.
+    gks Map[int, gpu.Pipeline]
+    ## SIMD groups a threadgroup of `q35_attn_simd`; 0: every pass by `q35_attn_pass`.
+    att int
+    ## Rows of a state a SIMD group of `dory_gdn` moves on.
+    grows int
+    ## Rows a SIMD group of a token's products makes (`AIL_LLM_DORY_ROWS`).
+    nr int
+    layers List[DoryPhys]
+    n_in int
+    n_rec int
+    n_out int
+    runs int
+    share bool
+    head DoryMat
+    update DoryMat
+    ubias gpu.Buffer
+    alpha gpu.Buffer
+    entry gpu.Buffer
+    lnf gpu.Buffer
+    ## Residual, input layers' output, loop state, what a loop read, a sublayer's input and output.
+    x gpu.Buffer
+    base gpu.Buffer
+    s gpu.Buffer
+    r gpu.Buffer
+    h gpu.Buffer
+    y gpu.Buffer
+    ad gpu.Buffer
+    raw gpu.Buffer
+    cv gpu.Buffer
+    o gpu.Buffer
+    o2 gpu.Buffer
+    qb gpu.Buffer
+    sc gpu.Buffer
+    mid gpu.Buffer
+    logits gpu.Buffer
+    tok gpu.Buffer
+    dim int
+    ffn int
+    rank int
+    nh int
+    nkv int
+    hd int
+    ## A recurrent layer's shape.
+    g Gdn
+    eps float
+    tmax int
+    skip List[str]
+    run ref DoryRun
+    upload_ms int
+
+## The tokens of a pass at most (`AIL_LLM_DORY_PASS`).
+DORY_PASS := 256
+
+## The tiles of a prompt's products in tokens; the last pass takes the smallest that holds it.
+DORY_TILES := [8, 16, 32]
+
+fn dory_env(name str, other int) int
+    (env.get(name) else "").to_int() else other
+
+fn dory_fail(err gpu.GpuError) Fail
+    Fail(msg: "{err}")
+
+## The plan for `m` with room for `maxn` positions, or why it cannot run.
+pub fn dory_open(m Model, maxn int) DoryDev ! Fail
+    dr := m.dory else return Fail(msg: "it runs Dory 2.0 (dory2) only, not {m.cfg.arch}")
+    c := m.cfg
+    t0 := time.now_ms()
+    dev := gpu.open() else err
+        return dory_fail(err)
+    if not dev.msl_simd()
+        return Fail(msg: "{dev.name()} has no SIMD groups of 32 lanes for its kernels")
+    l0 := m.layers.find(|l| l.gdn != none) else return Fail(msg: "no recurrent layer")
+    g := l0.gdn else unreachable("gdn")
+    nq := c.n_heads / c.n_kv.max(1)
+    if g.dc != 4 or g.hk % 32 != 0 or g.hk > 256 or g.nv * g.hv % g.nk != 0
+        return Fail(msg: "{g.dc} taps and key heads of {g.hk}: 4 taps and a multiple of 32 up to 256 expected")
+    if c.hd % 32 != 0 or c.dim % 64 != 0 or nq * c.n_kv != c.n_heads
+        return Fail(msg: "{c.n_heads} heads of {c.hd} for {c.n_kv} key heads and {c.dim} features are not supported")
+    tm := dory_env("AIL_LLM_DORY_PASS", DORY_PASS).max(1).min(512)
+    metal := not dev.spirv()
+    att := if metal and nq >= 2 and nq <= 4 then 16 else 0
+    conv := (1 + g.hh) * g.nk * g.hk + g.hh * g.nv * g.hv
+    inner := g.nv * g.hv
+    # `cfg.ffn` is not a GGUF file's.
+    ffn := if l := m.layers.find(|l| l.lone == LONE_MLP) then l.up.rows else 1
+    rank := if d := dr.layers[dr.layers.len() - 1].down then d.rows else 0
+    mut ps := Map[str, gpu.Pipeline]()
+    grows := if g.hv % 4 == 0 and inner % 16 == 0 then 4 else 1
+    lib := dev.library(dory_msl(g, tm, grows)) else err
+        return dory_fail(err)
+    for e in ["film", "copy", "mul", "add", "loop", "move", "relu2", "put", "conv", "gdn", "gnorm"]
+        ps[e] = lib.pipeline(dev, "dory_{e}") else err
+            return Fail(msg: "dory_{e}: {err}")
+    q := "#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ {nq}\n"
+    qlib := dev.library("{q}{Q35_MSL}") else err
+        return dory_fail(err)
+    ps["argmax"] = qlib.pipeline(dev, "q35_argmax") else err
+        return dory_fail(err)
+    open := "{q}#define Q35_GATE(g) 1.0f\n#define Q35_OT float\n#define Q35_OT4 float4\n"
+    if att > 0
+        alib := dev.library("{open}#define Q35_ATT {att}\n#define Q35_HP {c.hd / 32}\n{Q35_ATTN_MSL}") else err
+            return dory_fail(err)
+        ps["attn"] = alib.pipeline(dev, "q35_attn_simd") else err
+            return dory_fail(err)
+    # Q35_FL_MSL's scores and values are fragments, so Metal only.
+    fl := att > 0 and c.hd % 32 == 0
+    plib := dev.library("{open}#define Q35_T8 {tm}\n#define FL_D {c.hd}\n{if fl then Q35_FL_MSL else Q35_PASS_ATT_MSL}") else err
+        return dory_fail(err)
+    ps["attn_pass"] = plib.pipeline(dev, if fl then "q35_attn_fl" else "q35_attn_pass") else err
+        return dory_fail(err)
+    mut fmts := List[int]()
+    mut mats := [m.head, dr.update]
+    for li, l in m.layers.enumerate()
+        if dr.layers[li].first < li
+            continue
+        mats.extend(dory_mats(l, dr.layers[li]))
+    for qm in mats
+        f := std_fmt(qm.fmt)
+        if f == 0
+            return Fail(msg: "a matrix in {fmt_name(qm.fmt)}, which has no product there")
+        if kquant.row_bytes(f, qm.cols) == 0
+            return Fail(msg: "a matrix of {qm.cols} columns in {fmt_name(qm.fmt)}")
+        if not fmts.contains(f)
+            fmts.push(f)
+    kq := kquant.open(dev) else err
+        return dory_fail(err)
+    kqs := kq.with_formats(dev, fmts) else err
+        return dory_fail(err)
+    nr := dory_env("AIL_LLM_DORY_ROWS", 2)
+    tiled := metal and (env.get("AIL_LLM_DORY_TILES") else "") != "0"
+    mut gks := Map[int, gpu.Pipeline]()
+    for f in fmts
+        # Its pointers to pointers are Metal's; elsewhere std.gpu.kquant's products of one vector.
+        if metal and (f == 6 or f == 8)
+            for n in [nr, 4]
+                slib := dev.library("#define G3M_FMT {if f == 6 then 3 else 2}\n#define G3M_NT 1\n#define G3M_NR {n}\n#define G3M_XT float\n#define G3M_XT4 float4\n{G3_MV_MSL}") else err
+                    return dory_fail(err)
+                ps["mv {f} {n}"] = slib.pipeline(dev, "g3m_mv") else err
+                    return dory_fail(err)
+        if tiled and quant.gemm_x_block(f) > 0
+            for bm in DORY_TILES
+                for kind in ["", "res", "xf"]
+                    ps["x {f} {bm} {kind}"] = quant.gemm_x_pipeline(
+                        dev,
+                        dory_tile(f, bm, kind),
+                    ) else err
+                        return dory_fail(err)
+        elif not metal and [4, 6, 8].contains(f) and (env.get("AIL_LLM_DORY_TILES") else "") != "0"
+            # A device that cannot make them multiplies token by token.
+            gks[f] = quant.gemm_k_pipeline(dev, f, 32, false) else continue
+    t1 := time.now_ms()
+    mut layers := List[DoryPhys]()
+    for li, l in m.layers.enumerate()
+        dl := dr.layers[li]
+        if dl.first < li
+            continue
+        for qm in dory_mats(l, dl)
+            if not qm.bias.is_empty()
+                return Fail(msg: "layer matrices with biases")
+        mut v := List[gpu.Buffer]()
+        kind := if l.gdn != none then DORY_REC elif l.lone == LONE_MLP then DORY_MLP else DORY_ATT
+        if gd := l.gdn
+            v = [fbuf(dev, gd.w)?, fbuf(dev, gd.dt)?, fbuf(dev, gd.a)?, fbuf(dev, gd.norm)?]
+        ins := match kind
+            0 => [l.q, l.k, l.v, dl.rec[0], dl.rec[1], dl.rec[2]]
+            1 => [l.q, l.k, l.v]
+            _ => [l.up]
+        layers.push(DoryPhys(
+            kind: kind,
+            ln: fbuf(dev, l.ln1)?,
+            down: if d := dl.down then dory_mat(dev, m, [d])? else none,
+            up: if u := dl.up then dory_mat(dev, m, [u])? else none,
+            a: dory_mat(dev, m, ins)?,
+            b: dory_mat(dev, m, [if kind == DORY_MLP then l.down else l.o])?,
+            v: v,
+        ))
+    wide := conv + inner + (1 + g.hh) * g.nv
+    qkv := (c.n_heads + 2 * c.n_kv) * c.hd
+    if (env.get("AIL_LLM_DORY_TIME") else "") == "1"
+        io.eprint("dory time: kernels {t1 - t0} ms, weights {time.now_ms() - t1} ms")
+    d := DoryDev(
+        dev: dev,
+        ps: ps,
+        kq: kqs,
+        tiled: tiled,
+        gks: gks,
+        att: att,
+        grows: grows,
+        nr: nr,
+        layers: layers,
+        n_in: dr.n_in,
+        n_rec: dr.n_rec,
+        n_out: layers.len() - dr.n_in - dr.n_rec,
+        runs: dr.runs,
+        share: dr.share,
+        head: dory_mat(dev, m, [m.head])?,
+        update: dory_mat(dev, m, [dr.update])?,
+        ubias: fbuf(
+            dev,
+            if dr.update.bias.is_empty() then [0.0 for _i in 0..c.dim] else dr.update.bias,
+        )?,
+        alpha: fbuf(dev, dr.alpha)?,
+        entry: fbuf(dev, dr.entry_norm)?,
+        lnf: fbuf(dev, m.norm)?,
+        x: dory_zeros(dev, tm * c.dim)?,
+        base: dory_zeros(dev, tm * c.dim)?,
+        s: dory_zeros(dev, tm * c.dim)?,
+        r: dory_zeros(dev, tm * c.dim)?,
+        h: dory_zeros(dev, tm * c.dim)?,
+        y: dory_zeros(dev, tm * c.dim)?,
+        ad: dory_zeros(dev, tm * rank.max(1))?,
+        raw: dory_zeros(dev, tm * wide.max(qkv))?,
+        cv: dory_zeros(dev, tm * conv)?,
+        o: dory_zeros(dev, tm * inner)?,
+        o2: dory_zeros(dev, tm * inner.max(c.n_heads * c.hd))?,
+        qb: dory_zeros(dev, tm * c.n_heads * c.hd)?,
+        sc: dory_zeros(dev, if att > 0 then 1 else tm * c.n_heads * c.hd)?,
+        mid: dory_zeros(dev, tm * ffn)?,
+        logits: dory_zeros(dev, m.head.rows)?,
+        tok: dory_zeros(dev, 2)?,
+        dim: c.dim,
+        ffn: ffn,
+        rank: rank,
+        nh: c.n_heads,
+        nkv: c.n_kv,
+        hd: c.hd,
+        g: g,
+        eps: c.eps,
+        tmax: tm,
+        skip: (env.get("AIL_LLM_DORY_SKIP") else "").split(","),
+        run: ref DoryRun(
+            loops: 0,
+            cond: dory_zeros(dev, 1)?,
+            states: Map[int, DevState](),
+            maxn: maxn,
+        ),
+        upload_ms: 0,
+    )
+    d.set_loops(m)?
+    mut out := d
+    out.upload_ms = time.now_ms() - t0
+    out
+
+## The kernels for DeltaProducts of `g`'s shape and passes of up to `tm` tokens.
+fn dory_msl(g Gdn, tm int, grows int) str
+    "#define DY_T {tm}\n#define DY_PER {g.hk / 32}\n#define DY_GR {grows}\n#define DY_HH {g.hh}\n{DORY_MSL}"
+
+## The matrices of a layer that the plan multiplies by.
+fn dory_mats(l Layer, dl DoryLayer) List[QLin]
+    mut qs := if l.gdn != none then [
+        l.q,
+        l.k,
+        l.v,
+        l.o,
+    ] elif l.lone == LONE_MLP then [l.up, l.down] else [l.q, l.k, l.v, l.o]
+    qs.extend(dl.rec)
+    if d := dl.down
+        qs.push(d)
+    if u := dl.up
+        qs.push(u)
+    qs
+
+fn dory_zeros(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(4 * n.max(1)) else err
+        return dory_fail(err)
+
+## The tile of `bm` tokens for format `f`: "res" adds the product to what is there, "xf" keeps the activations in single
+## precision (the MLP's squares can pass half's range).
+fn dory_tile(f int, bm int, kind str) quant.GemmX
+    quant.GemmX(
+        bm: bm,
+        bn: if bm == 8 then 32 else 64,
+        bk: if bm == 8 then 64 else 32,
+        wm: if bm <= 16 then 1 else 2,
+        res: kind == "res",
+        xf: kind == "xf",
+        fmt: f,
+    )
+
+## The matrices `qs` stacked, neighbours of one format in one buffer. A lone matrix is the file's own pages where the device
+## can map them; a stacked one is a copy, whose pages of the file then leave memory.
+fn dory_mat(dev gpu.Device, m Model, qs List[QLin]) DoryMat ! Fail
+    mut parts := List[DoryPart]()
+    mut rows := 0
+    mut i := 0
+    while i < qs.len()
+        f := std_fmt(qs[i].fmt)
+        rb := kquant.row_bytes(f, qs[i].cols)
+        mut j := i
+        mut n := 0
+        while j < qs.len() and std_fmt(qs[j].fmt) == f
+            n += qs[j].rows
+            j += 1
+        if j == i + 1
+            w := dev.map_range(m.d, qs[i].woff, n * rb) else err
+                return dory_fail(err)
+            parts.push(DoryPart(w: w, fmt: f, rows: n))
+        else
+            w := dev.buffer(n * rb) else err
+                return dory_fail(err)
+            mut at := 0
+            for q in qs[i..j]
+                w.put_range(at, m.d, q.woff, q.rows * rb)
+                at += q.rows * rb
+                if m.d_map
+                    fs.drop(m.d, q.woff, q.rows * rb)
+            parts.push(DoryPart(w: w, fmt: f, rows: n))
+        rows += n
+        i = j
+    DoryMat(parts: parts, rows: rows, cols: qs[0].cols)
+
+# ---- Loops, states and conditions ----
+
+## The run of `Model.layers` whose state run `li` reads and writes.
+fn DoryDev.state_of(self, li int) int
+    j := li - self.n_in
+    if self.share
+        and j >= 0
+        and j < self.n_rec * self.runs
+        and self.layers[self.phys(li)].kind == DORY_ATT
+        return self.n_in + j % self.n_rec
+    li
+
+## The file's layer that run `li` is.
+fn DoryDev.phys(self, li int) int
+    j := li - self.n_in
+    if j < 0
+        return li
+    if j < self.n_rec * self.runs
+        return self.n_in + j % self.n_rec
+    li - self.n_rec * (self.runs - 1)
+
+## The runs of `Model.layers` that a token with `loops` loops goes through, in order.
+fn DoryDev.path(self, loops int) List[int]
+    mut out := [i for i in 0..self.n_in + self.n_rec * loops]
+    at := self.n_in + self.n_rec * self.runs
+    out.extend([at + i for i in 0..self.n_out])
+    out
+
+## Numbers of a run's condition: scale, shift and gate, then the adapter's gate.
+fn DoryDev.cond_size(self) int
+    3 * self.dim + self.rank
+
+## Where run `li`'s condition starts in the buffer; -1 for an input layer, which has none.
+fn DoryDev.cond_at(self, li int, loops int) int
+    if li < self.n_in
+        return -1
+    j := li - self.n_in
+    k := if j < self.n_rec * self.runs then j else j - self.n_rec * (self.runs - loops)
+    k * self.cond_size()
+
+## Where the condition of loop `k` itself starts: scale, shift, the input's weight, the state's gate.
+fn DoryDev.loop_at(self, k int, loops int) int
+    (self.n_rec * loops + self.n_out) * self.cond_size() + 4 * self.dim * k
+
+## Makes the plan run `m.loops` loops: their conditions, and room for the states of runs it has not had yet. What the
+## states hold is then not a sequence's: `reset` before the next.
+fn DoryDev.set_loops(self, m Model) ! Fail
+    n := m.loops
+    dr := m.dory else unreachable("dory")
+    if n == self.run.loops
+        return
+    set := dr.sets[n - 1]
+    mut xs := List[float]()
+    for li in self.path(n)
+        if li < self.n_in
+            continue
+        cd := set.conds[li]
+        for v in [cd.scale, cd.shift, cd.gate, cd.agate]
+            xs.extend(v)
+    for lp in set.loops
+        for v in [
+            lp.scale,
+            lp.shift,
+            if lp.mix.is_empty() then [0.0 for _i in 0..self.dim] else lp.mix,
+            lp.leave,
+        ]
+            xs.extend(v)
+    if xs.len() != self.loop_at(n, n)
+        return Fail(msg: "conditions of {xs.len()} numbers, expected {self.loop_at(n, n)}")
+    for li in self.path(n)
+        self.make_state(li)?
+    cond := fbuf(self.dev, xs)?
+    self.run.cond.release()
+    self.run.cond = cond
+    self.run.loops = n
+
+fn DoryDev.make_state(self, li int) ! Fail
+    kind := self.layers[self.phys(li)].kind
+    if kind == DORY_MLP or self.state_of(li) != li or self.run.states.contains(li)
+        return
+    if kind == DORY_REC
+        conv := self.conv()
+        self.run.states[li] = DevState(
+            gdn: true,
+            s0: dory_zeros(self.dev, 3 * conv)?,
+            s1: dory_zeros(self.dev, (self.g.nv * self.g.hv * self.g.hk + 1) / 2)?,
+        )
+        return
+    n := (self.keys_size(self.run.maxn) + 3) / 4
+    self.run.states[li] = DevState(
+        gdn: false,
+        s0: dory_zeros(self.dev, n)?,
+        s1: dory_zeros(self.dev, n)?,
+    )
+
+fn DoryDev.conv(self) int
+    (1 + self.g.hh) * self.g.nk * self.g.hk + self.g.hh * self.g.nv * self.g.hv
+
+## Bytes of an attention layer's keys of `n` positions.
+fn DoryDev.keys_size(self, n int) int
+    2 * n * self.nkv * self.hd
+
+## The states of the runs the count of loops has, in their order.
+fn DoryDev.states(self) List[DevState]
+    [self.run.states[li] for li in self.path(self.run.loops) if self.run.states.contains(li)]
+
+fn DoryDev.reset(self)
+    for s in self.states()
+        if s.gdn
+            for b in [s.s0, s.s1]
+                b.put_range(0, bytes.from_list([0.to_u8() for _i in 0..b.size()]), 0, b.size())
+
+## Room for `n` positions, the first `held` kept; what went wrong, or "".
+fn DoryDev.grow(self, n int, held int) str
+    # Runs of a count of loops not in use have nothing to keep.
+    for li in self.run.states.keys()
+        s := self.run.states[li]
+        if s.gdn
+            continue
+        k := q35_longer(self.dev, s.s0, self.keys_size(n), self.keys_size(held)) else err
+            return err.msg
+        self.run.states[li] = DevState(gdn: false, s0: k, s1: s.s1)
+        v := q35_longer(self.dev, s.s1, self.keys_size(n), self.keys_size(held)) else err
+            return err.msg
+        self.run.states[li] = DevState(gdn: false, s0: k, s1: v)
+    self.run.maxn = n
+    ""
+
+# ---- Jobs ----
+
+## `out[t * ostride + r] = a[r] . x[t]` for `nt` tokens (`x` from byte `xo` on), added to what is there with `res`; `wide`: `x` can pass
+## half's range.
+fn DoryDev.prod(
+    self,
+    a DoryMat,
+    x gpu.Buffer,
+    xo int,
+    out gpu.Buffer,
+    ostride int,
+    nt int,
+    res bool,
+    wide bool,
+) List[gpu.Job]
+    mut js := List[gpu.Job]()
+    mut at := 0
+    for p in a.parts
+        blk := quant.gemm_x_block(p.fmt)
+        if self.tiled and nt > 1 and blk > 0
+            rest := (nt - 1) % 32 + 1
+            bm := DORY_TILES.find(|t| t >= rest) else 32
+            # A short last tile only where it is the only one: the others would take it too.
+            tile := if nt > 32 then 32 else bm
+            kind := if res then "res" elif wide then "xf" else ""
+            js.push(quant.gemm_x_job_k(
+                self.ps["x {p.fmt} {tile} {kind}"],
+                dory_tile(p.fmt, tile, kind),
+                p.w,
+                p.w,
+                x,
+                x,
+                out,
+                out,
+                p.rows,
+                a.cols,
+                nt,
+                false,
+                ostride,
+                at,
+                [0, 0, 0, xo],
+            ))
+        elif nt > 1 and not res and self.gks.contains(p.fmt)
+            js.push(quant.gemm_k_job(
+                self.gks[p.fmt],
+                p.w,
+                x,
+                x,
+                out,
+                p.rows,
+                a.cols,
+                nt,
+                false,
+                32,
+                ostride,
+                at,
+                [0, 0, 0, xo],
+            ))
+        elif nt == 1 and at % 64 == 0 and self.ps.contains("mv {p.fmt} {self.nr}")
+            # The head's many short sums: four rows a group read each number of `x` once.
+            n := if a.rows > 4 * a.cols then 4 else self.nr
+            js.push(gpu.Job(
+                p: self.ps["mv {p.fmt} {n}"],
+                bufs: [p.w, x, out],
+                consts: [
+                    a.cols,
+                    kquant.row_bytes(p.fmt, a.cols),
+                    0,
+                    p.rows,
+                    if res then 1 else 0,
+                    p.rows,
+                ],
+                n: g3_step_n(p.rows, n),
+                tg: 128,
+                offs: [0, xo, 4 * at],
+            ))
+        elif p.fmt == 4 or p.fmt == 6 or res
+            for t in 0..nt
+                mut j := self.kq.part_at(
+                    p.fmt,
+                    p.w,
+                    x,
+                    false,
+                    out,
+                    res,
+                    out,
+                    p.rows,
+                    a.cols,
+                    t * ostride + at,
+                )
+                j.offs = [0, xo + 4 * t * a.cols]
+                js.push(j)
+        else
+            mut j := self.kq.block_at(
+                p.fmt,
+                p.w,
+                x,
+                false,
+                out,
+                false,
+                out,
+                p.rows,
+                a.cols,
+                at,
+                nt,
+                ostride,
+            )
+            j.offs = [0, xo]
+            js.push(j)
+        at += p.rows
+    js
+
+## `out` = the RMS norm of `nt` tokens of `x` (from byte `xo` on) by `w`; from `cond` at `at` on (-1: none) then times a scale plus a
+## shift, and plus `base` times a weight with `mix`.
+fn DoryDev.film(
+    self,
+    x gpu.Buffer,
+    xo int,
+    w gpu.Buffer,
+    at int,
+    mix bool,
+    out gpu.Buffer,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: self.ps["film"],
+        bufs: [x, w, self.run.cond, self.base, out],
+        consts: [self.dim, fbits(self.eps), at, if mix then 1 else 0],
+        n: 256 * nt,
+        tg: 256,
+        offs: [xo],
+    )
+
+fn DoryDev.each(self, name str, bufs List[gpu.Buffer], consts List[int], n int) gpu.Job
+    gpu.Job(p: self.ps[name], bufs: bufs, consts: consts.concat([n]), n: n)
+
+## The jobs of run `li` of the layers for the residuals of `nt` tokens in `x`, at positions `pos0` on.
+fn DoryDev.layer_jobs(self, li int, pos0 int, nt int, mut js List[gpu.Job], mut ns List[str])
+    l := self.layers[self.phys(li)]
+    at := self.cond_at(li, self.run.loops)
+    cond := self.run.cond
+    js.push(self.film(self.x, 0, l.ln, at, false, self.h, nt))
+    tag(mut ns, js.len(), "film")
+    if dn := l.down
+        if up := l.up
+            js.extend(self.prod(dn, self.h, 0, self.ad, self.rank, nt, false, false))
+            tag(mut ns, js.len(), "adapter down")
+            js.push(self.each(
+                "mul",
+                [self.ad, cond],
+                [self.rank, at + 3 * self.dim],
+                nt * self.rank,
+            ))
+            tag(mut ns, js.len(), "mul")
+            js.extend(self.prod(up, self.ad, 0, self.y, self.dim, nt, false, false))
+            tag(mut ns, js.len(), "adapter up")
+            js.push(self.each("add", [self.h, self.y, cond], [self.dim, -1], nt * self.dim))
+            tag(mut ns, js.len(), "add")
+    if l.kind == DORY_MLP
+        js.extend(self.prod(l.a, self.h, 0, self.mid, self.ffn, nt, false, false))
+        tag(mut ns, js.len(), "mlp up")
+        js.push(self.each("relu2", [self.mid], [], nt * self.ffn))
+        tag(mut ns, js.len(), "relu2")
+        js.extend(self.prod(l.b, self.mid, 0, self.y, self.dim, nt, false, true))
+        tag(mut ns, js.len(), "mlp down")
+    elif l.kind == DORY_REC
+        self.rec_jobs(l, self.run.states[li], nt, mut js, mut ns)
+    else
+        self.att_jobs(l, self.run.states[self.state_of(li)], pos0, nt, mut js, mut ns)
+    js.push(self.each(
+        "add",
+        [self.x, self.y, cond],
+        [self.dim, if at < 0 then -1 else at + 2 * self.dim],
+        nt * self.dim,
+    ))
+    tag(mut ns, js.len(), "add")
+
+## A DeltaProduct of `nt` tokens by the kernels `ps` (conv, gdn, gnorm), between its inputs' product and its output's. `b`: the
+## inputs' rows (`rs` a token: the convolution's channels, the gate, beta and alpha), the last three inputs, the taps, the
+## channels, `dt`, `ssm_a`, the state, the values read, the norm's weights and the outputs.
+fn dory_mixer(
+    ps List[gpu.Pipeline],
+    b List[gpu.Buffer],
+    g Gdn,
+    nt int,
+    rs int,
+    grows int,
+    eps float,
+) List[gpu.Job]
+    inner := g.nv * g.hv
+    conv := (1 + g.hh) * g.nk * g.hk + g.hh * inner
+    bo := conv + inner
+    rates := nt * (1 + g.hh) * g.nv
+    [
+        gpu.Job(
+            p: ps[0],
+            bufs: [b[0], b[1], b[2], b[3], b[4], b[5]],
+            consts: [conv, nt, rs, g.nk, g.nv, g.hk, bo],
+            n: (conv + rates + g.hk - 1) / g.hk * g.hk,
+            tg: g.hk,
+        ),
+        gpu.Job(
+            p: ps[1],
+            bufs: [b[3], b[0], b[6], b[7]],
+            consts: [g.nk, g.nv, g.hk, g.hv, nt, conv, rs, bo],
+            n: inner / grows * 32,
+            tg: if grows == 4 then 128 else 32,
+        ),
+        gpu.Job(
+            p: ps[2],
+            bufs: [b[7], b[0], b[8], b[9]],
+            consts: [inner / g.nk, fbits(eps), g.nk, rs, conv],
+            n: nt * g.nk * 128,
+            tg: 128,
+        ),
+    ]
+
+fn DoryDev.rec_jobs(self, l DoryPhys, st DevState, nt int, mut js List[gpu.Job], mut ns List[str])
+    rs := l.a.rows
+    js.extend(self.prod(l.a, self.h, 0, self.raw, rs, nt, false, false))
+    tag(mut ns, js.len(), "rec in")
+    ps := [self.ps["conv"], self.ps["gdn"], self.ps["gnorm"]]
+    bufs := [self.raw, st.s0, l.v[0], self.cv, l.v[1], l.v[2], st.s1, self.o, l.v[3], self.o2]
+    for i, j in dory_mixer(ps, bufs, self.g, nt, rs, self.grows, self.eps).enumerate()
+        js.push(j)
+        tag(mut ns, js.len(), ["conv", "gdn", "gnorm"][i])
+    js.extend(self.prod(l.b, self.o2, 0, self.y, self.dim, nt, false, false))
+    tag(mut ns, js.len(), "rec out")
+
+fn DoryDev.att_jobs(
+    self,
+    l DoryPhys,
+    st DevState,
+    pos0 int,
+    nt int,
+    mut js List[gpu.Job],
+    mut ns List[str],
+)
+    rs := l.a.rows
+    js.extend(self.prod(l.a, self.h, 0, self.raw, rs, nt, false, false))
+    tag(mut ns, js.len(), "att in")
+    js.push(self.each(
+        "put",
+        [self.raw, self.qb, st.s0, st.s1],
+        [rs, self.nh * self.hd, self.nkv * self.hd, pos0],
+        nt * rs,
+    ))
+    tag(mut ns, js.len(), "put")
+    consts := [
+        pos0,
+        self.nh,
+        self.nkv,
+        self.hd,
+        self.run.maxn,
+        fbits(1.0 / self.hd.to_float().sqrt()),
+    ]
+    if self.att > 0 and nt == 1
+        js.push(gpu.Job(
+            p: self.ps["attn"],
+            bufs: [self.qb, st.s0, st.s1, self.qb, self.sc, self.o2],
+            consts: consts,
+            n: self.nkv * 32 * self.att,
+            tg: 32 * self.att,
+        ))
+    else
+        js.push(gpu.Job(
+            p: self.ps["attn_pass"],
+            bufs: [self.qb, st.s0, st.s1, self.qb, self.sc, self.o2],
+            consts: consts.concat([nt]),
+            n: if self.att > 0 then (nt * self.nh / self.nkv + 31)
+                / 32
+                * self.nkv
+                * 128 else (nt * self.nh + 31)
+                / 32
+                * 32,
+            tg: if self.att > 0 then 128 else 32,
+        ))
+    tag(mut ns, js.len(), "attn")
+    js.extend(self.prod(l.b, self.o2, 0, self.y, self.dim, nt, false, false))
+    tag(mut ns, js.len(), "att out")
+
+## The jobs of `nt` tokens at positions `pos0` on, their embedding rows in `x`, and what each is; with `head` the last one's logits
+## and argmax.
+fn DoryDev.jobs(self, pos0 int, nt int, head bool)(List[gpu.Job], List[str])
+    mut js := List[gpu.Job]()
+    mut ns := List[str]()
+    n := nt * self.dim
+    for li in 0..self.n_in
+        self.layer_jobs(li, pos0, nt, mut js, mut ns)
+    js.push(self.each("copy", [self.x, self.base, self.s], [], n))
+    tag(mut ns, js.len(), "copy")
+    loops := self.run.loops
+    for k in 0..loops
+        at := self.loop_at(k, loops)
+        js.push(self.each("loop", [self.s, self.base, self.r, self.x], [], n))
+        tag(mut ns, js.len(), "loop")
+        if k > 0
+            js.push(self.film(self.r, 0, self.entry, at, true, self.x, nt))
+            tag(mut ns, js.len(), "film")
+        for i in 0..self.n_rec
+            self.layer_jobs(self.n_in + k * self.n_rec + i, pos0, nt, mut js, mut ns)
+        js.extend(self.prod(self.update, self.r, 0, self.y, self.dim, nt, false, false))
+        tag(mut ns, js.len(), "state update")
+        js.push(self.each(
+            "move",
+            [self.s, self.x, self.y, self.ubias, self.alpha, self.run.cond],
+            [self.dim, at + 3 * self.dim],
+            n,
+        ))
+        tag(mut ns, js.len(), "move")
+    for i in 0..self.n_out
+        self.layer_jobs(self.n_in + self.n_rec * self.runs + i, pos0, nt, mut js, mut ns)
+    if head
+        js.push(self.film(self.x, 4 * (nt - 1) * self.dim, self.lnf, -1, false, self.h, 1))
+        tag(mut ns, js.len(), "film")
+        js.extend(self.prod(self.head, self.h, 0, self.logits, self.head.rows, 1, false, false))
+        tag(mut ns, js.len(), "head")
+        js.push(gpu.Job(
+            p: self.ps["argmax"],
+            bufs: [self.logits, self.tok],
+            consts: [self.head.rows, 0],
+            n: 1024,
+            tg: 1024,
+        ))
+        tag(mut ns, js.len(), "argmax")
+    (js, ns)
+
+## Reads `nt` tokens, `xs` their embedding rows, from position `pos` on; with `head` the greedy token after them, else -1.
+fn DoryDev.run_tokens(self, xs List[float], pos int, nt int, head bool) int ! Fail
+    if pos + nt > self.run.maxn
+        return Fail(msg: "past the {self.run.maxn} positions of the cache (--gpu-ctx)")
+    self.x.write_f32(xs)
+    all, ns := self.jobs(pos, nt, head)
+    js := if self.skip == [""] then all else [
+        all[i]
+        for i in 0..all.len() if not self.skip.contains(ns[i])
+    ]
+    if (env.get("AIL_LLM_DORY_PROF") else "") == "1"
+        self.profile(all, ns, pos, nt)?
+    else
+        # A step in a few command buffers, so the device starts while the rest are encoded; a prompt's pass in short ones, which
+        # leave the screen its turns.
+        n := if nt == 1 then 4 else 4 + nt * self.run.loops / 16
+        k := js.len()
+        t0 := time.mono_ns()
+        self.dev.run_chunks_with(
+            [js[i * k / n..(i + 1) * k / n] for i in 0..n],
+            if nt == 1 then gpu.ENC_SPIN else 0,
+        ) else err
+            return dory_fail(err)
+        if (env.get("AIL_LLM_DORY_TIME") else "") == "1"
+            io.eprint("dory time: {nt} tok at {pos}, {k} jobs in {n}: {(time.mono_ns() - t0) / 1000} us")
+    if head then self.tok.read_i32(1)[0] else -1
+
+## `AIL_LLM_DORY_PROF=1`: each job alone, and each kind's time on standard error.
+fn DoryDev.profile(self, js List[gpu.Job], ns List[str], pos int, nt int) ! Fail
+    mut us := Map[str, int]()
+    mut count := Map[str, int]()
+    mut order := List[str]()
+    for i, j in js.enumerate()
+        t0 := time.mono_ns()
+        self.dev.run_all([j]) else err
+            return Fail(msg: "{ns[i]}: {err}")
+        if not us.contains(ns[i])
+            order.push(ns[i])
+        us[ns[i]] = (us.get(ns[i]) else 0) + (time.mono_ns() - t0) / 1000
+        count[ns[i]] = (count.get(ns[i]) else 0) + 1
+    mut line := "dory prof: {nt} tok at {pos}, {js.len()} jobs:"
+    for k in order
+        line = "{line} {k} {us.get(k) else 0}us/{count.get(k) else 0}"
+    io.eprint(line)
+
+DORY_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // out = the RMS norm of x by w, a threadgroup of 256 a token; with at >= 0 then times cond[at ..] plus cond[at + n ..], and
+    // with mix plus base times cond[at + 2n ..].
+    kernel void dory_film(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *cond [[buffer(2)]],
+        device const float *base [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], constant int &epsb [[buffer(6)]],
+        constant int &at [[buffer(7)]], constant int &mix [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int o = int(g) * n;
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = x[o + i]; s += v * v; }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float inv = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) \{
+            float v = x[o + i] * inv * w[i];
+            if (at >= 0) \{
+                v = v * cond[at + i] + cond[at + n + i];
+                if (mix != 0) v += base[o + i] * cond[at + 2 * n + i];
+            }
+            out[o + i] = v;
+        }
+    }
+
+    kernel void dory_copy(device const float *x [[buffer(0)]], device float *a [[buffer(1)]], device float *b [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        a[i] = x[i];
+        b[i] = x[i];
+    }
+
+    // x *= cond[at ..], w numbers a token.
+    kernel void dory_mul(device float *x [[buffer(0)]], device const float *cond [[buffer(1)]], constant int &w [[buffer(2)]],
+        constant int &at [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] *= cond[at + int(i) % w];
+    }
+
+    // x += y, times cond[at ..] with at >= 0.
+    kernel void dory_add(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *cond [[buffer(2)]],
+        constant int &w [[buffer(3)]], constant int &at [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] += at < 0 ? y[i] : y[i] * cond[at + int(i) % w];
+    }
+
+    // What a loop reads: the state plus the input layers' output.
+    kernel void dory_loop(device const float *s [[buffer(0)]], device const float *b [[buffer(1)]], device float *r [[buffer(2)]],
+        device float *x [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        float v = s[i] + b[i];
+        r[i] = v;
+        x[i] = v;
+    }
+
+    // The state moved to the loop's output x by the rates (u the product of state_update) and the loop's gate.
+    kernel void dory_move(device float *s [[buffer(0)]], device float *x [[buffer(1)]], device const float *u [[buffer(2)]],
+        device const float *ub [[buffer(3)]], device const float *alpha [[buffer(4)]], device const float *cond [[buffer(5)]],
+        constant int &w [[buffer(6)]], constant int &at [[buffer(7)]], constant int &n [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int c = int(i) % w;
+        float v = s[i] + alpha[c] / (1.0f + exp(-(u[i] + ub[c]))) * (x[i] - s[i]) * cond[at + c];
+        s[i] = v;
+        x[i] = v;
+    }
+
+    kernel void dory_relu2(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        float v = max(x[i], 0.0f);
+        x[i] = v * v;
+    }
+
+    // Each token's queries, and its keys and values to their places in the caches.
+    kernel void dory_put(device const float *raw [[buffer(0)]], device float *q [[buffer(1)]], device half *kc [[buffer(2)]],
+        device half *vc [[buffer(3)]], constant int &rs [[buffer(4)]], constant int &nq [[buffer(5)]], constant int &nk [[buffer(6)]],
+        constant int &pos0 [[buffer(7)]], constant int &n [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int t = int(i) / rs;
+        int c = int(i) % rs;
+        float v = raw[i];
+        long at = long(pos0 + t) * long(nk);
+        if (c < nq) q[t * nq + c] = v;
+        else if (c < nq + nk) kc[at + long(c - nq)] = half(v);
+        else vc[at + long(c - nq - nk)] = half(v);
+    }
+
+    // The convolution of 4 taps over the last three inputs and this one, then SiLU, a threadgroup a head of hk channels: nk heads of
+    // queries, DY_HH times nk of keys, then the values. Queries (times hk^-1/2) and keys leave at L2 norm 1. The threads after
+    // the channels put each token's rates (sigmoid of beta) and decays (exp of ssm_a times softplus of alpha + dt) in their places.
+    kernel void dory_conv(device float *raw [[buffer(0)]], device float *hist [[buffer(1)]], device const float *cw [[buffer(2)]],
+        device float *out [[buffer(3)]], device const float *dt [[buffer(4)]], device const float *A [[buffer(5)]],
+        constant int &C [[buffer(6)]], constant int &nt [[buffer(7)]], constant int &rs [[buffer(8)]], constant int &nk [[buffer(9)]],
+        constant int &nv [[buffer(10)]], constant int &hk [[buffer(11)]], constant int &bo [[buffer(12)]],
+        uint gid [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[DY_T * DY_PER];
+        int c = int(gid);
+        int heads = (1 + DY_HH) * nk;
+        int head = c / hk;
+        bool in = c < C;
+        if (!in) \{
+            int nb = (1 + DY_HH) * nv;
+            int tt = (c - C) / nb;
+            int i = (c - C) % nb;
+            if (tt < nt) \{
+                device float *b = raw + long(tt) * long(rs) + long(bo + i);
+                if (i < DY_HH * nv) b[0] = 1.0f / (1.0f + exp(-b[0]));
+                else \{
+                    int h = i - DY_HH * nv;
+                    float av = b[0] + dt[h];
+                    float sp = av > 20.0f ? av : log(1.0f + exp(av));
+                    b[0] = exp(A[h] * sp);
+                }
+            }
+        }
+        int cc = in ? c : 0;
+        float h0 = hist[cc];
+        float h1 = hist[C + cc];
+        float h2 = hist[2 * C + cc];
+        float w0 = cw[4 * cc];
+        float w1 = cw[4 * cc + 1];
+        float w2 = cw[4 * cc + 2];
+        float w3 = cw[4 * cc + 3];
+        if (in) \{
+            for (int tt = 0; tt < nt; tt++) \{
+                float v = raw[long(tt) * long(rs) + long(c)];
+                float z = w0 * h0 + w1 * h1 + w2 * h2 + w3 * v;
+                z = z / (1.0f + exp(-z));
+                out[long(tt) * long(C) + long(c)] = z;
+                h0 = h1;
+                h1 = h2;
+                h2 = v;
+                if (head < heads) sh[tt * DY_PER + int(sg)] = simd_sum(z * z);
+            }
+            hist[c] = h0;
+            hist[C + c] = h1;
+            hist[2 * C + c] = h2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (head < heads) \{
+            float qs = head < nk ? rsqrt(float(hk)) : 1.0f;
+            for (int tt = 0; tt < nt; tt++) \{
+                float s = 0.0f;
+                for (int k = 0; k < DY_PER; k++) s += sh[tt * DY_PER + k];
+                out[long(tt) * long(C) + long(c)] *= rsqrt(s + 1e-6f) * qs;
+            }
+        }
+    }
+
+    // The delta rule, a SIMD group DY_GR rows of the state (a row a value), each lane DY_PER of a row's numbers in registers for all
+    // tokens. A token: S *= decay; for each update r, S += k_r (v_r - S . k_r) rate_r; then o = S . q.
+    kernel void dory_gdn(device const float *cv [[buffer(0)]], device const float *ba [[buffer(1)]], device half *S [[buffer(2)]],
+        device float *o [[buffer(3)]], constant int &nk [[buffer(4)]], constant int &nv [[buffer(5)]], constant int &hk [[buffer(6)]],
+        constant int &hv [[buffer(7)]], constant int &nt [[buffer(8)]], constant int &conv [[buffer(9)]], constant int &rs [[buffer(10)]],
+        constant int &bo [[buffer(11)]], uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int row = int(tid) / 32 * DY_GR;
+        if (row >= nv * hv) return;
+        float s[DY_GR * DY_PER];
+        device half *S0 = S + long(row) * long(hk);
+        for (int i = 0; i < DY_GR; i++)
+            for (int p = 0; p < DY_PER; p++) s[i * DY_PER + p] = float(S0[i * hk + int(lane) + 32 * p]);
+        int vb = (1 + DY_HH) * nk * hk;
+        for (int tt = 0; tt < nt; tt++) \{
+            device const float *c0 = cv + long(tt) * long(conv);
+            device const float *b0 = ba + long(tt) * long(rs) + long(bo);
+            int h = row / hv;
+            int kh = h / (nv / nk) * hk + int(lane);
+            float g = b0[DY_HH * nv + h];
+            for (int i = 0; i < DY_GR * DY_PER; i++) s[i] *= g;
+            for (int r = 0; r < DY_HH; r++) \{
+                device const float *kp = c0 + (1 + r) * nk * hk + kh;
+                float kv[DY_PER];
+                for (int p = 0; p < DY_PER; p++) kv[p] = kp[32 * p];
+                float beta = b0[r * nv + h];
+                for (int i = 0; i < DY_GR; i++) \{
+                    float d = 0.0f;
+                    for (int p = 0; p < DY_PER; p++) d += s[i * DY_PER + p] * kv[p];
+                    d = (c0[vb + r * nv * hv + row + i] - simd_sum(d)) * beta;
+                    for (int p = 0; p < DY_PER; p++) s[i * DY_PER + p] += kv[p] * d;
+                }
+            }
+            for (int i = 0; i < DY_GR; i++) \{
+                float y = 0.0f;
+                for (int p = 0; p < DY_PER; p++) y += s[i * DY_PER + p] * c0[kh + 32 * p];
+                y = simd_sum(y);
+                if (lane == 0) o[tt * nv * hv + row + i] = y;
+            }
+        }
+        for (int i = 0; i < DY_GR; i++)
+            for (int p = 0; p < DY_PER; p++) S0[i * hk + int(lane) + 32 * p] = half(s[i * DY_PER + p]);
+    }
+
+    // The outputs times SiLU of the gate, RMS-normed in a group of n numbers a key head, a threadgroup of 128 a group.
+    kernel void dory_gnorm(device const float *o [[buffer(0)]], device const float *z [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &nk [[buffer(6)]],
+        constant int &zs [[buffer(7)]], constant int &zo [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[4];
+        int tt = int(g) / nk;
+        int b = int(g) % nk * n;
+        device const float *zp = z + long(tt) * long(zs) + long(zo + b);
+        int at = int(g) * n;
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 128) \{
+            float v = o[at + i] * (zp[i] / (1.0f + exp(-zp[i])));
+            s += v * v;
+        }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 128) out[at + i] = o[at + i] * (zp[i] / (1.0f + exp(-zp[i]))) * inv * w[b + i];
+    }
+"""
+
+## Skipped where there is no GPU of 32 lanes. Two key heads of 64, four value heads of 4 and three updates a token: passes of three
+## tokens, one and four, which go on from each other's state, against the CPU's DeltaProduct.
+@needs(fs) @test fn the_mixer_of_a_pass_is_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    nk := 2
+    nv := 4
+    hk := 64
+    hv := 4
+    inner := nv * hv
+    conv := 4 * nk * hk + 3 * inner
+    w := q35_noise(conv * 4, 3)
+    g := Gdn(
+        w: w,
+        dc: 4,
+        wt: gdn_taps(w, 4),
+        dt: [0.2, -0.1, 0.4, 0.0],
+        a: [-0.5, -1.5, -0.1, -0.9],
+        norm: q35_noise(inner, 5),
+        nk: nk,
+        nv: nv,
+        hk: hk,
+        hv: hv,
+        l2: 0.000001,
+        hh: 3,
+        gdp: true,
+    )
+    for grows in [1, 4]
+        assert(dory_mixer_far(dev, g, conv, grows)? < 1e-3)
+
+## The largest difference of the mixer's outputs on the device from `gdn_run`'s, over the largest of those.
+fn dory_mixer_far(dev gpu.Device, g Gdn, conv int, grows int) float ! Fail
+    lib := dev.library(dory_msl(g, 8, grows)) else err
+        return dory_fail(err)
+    mut ps := List[gpu.Pipeline]()
+    for e in ["conv", "gdn", "gnorm"]
+        p := lib.pipeline(dev, "dory_{e}") else err
+            return dory_fail(err)
+        ps.push(p)
+    inner := g.nv * g.hv
+    bo := conv + inner
+    nb := (1 + g.hh) * g.nv
+    rs := bo + nb
+    st := ref new_gdn_state(gdn_test_layer(g))
+    hist := zbuf(dev, 3 * conv)?
+    state := zbuf(dev, inner * g.hk / 2)?
+    cv := zbuf(dev, 8 * conv)?
+    o := zbuf(dev, 8 * inner)?
+    out := zbuf(dev, 8 * inner)?
+    mut far := 0.0
+    for nt in [3, 1, 4]
+        raw := q35_noise(nt * rs, 7 + nt)
+        rows := [raw[t * rs..(t + 1) * rs] for t in 0..nt]
+        mut qkv := [r[..conv] for r in rows]
+        want := gdn_run(
+            g,
+            mut qkv,
+            [r[conv..bo] for r in rows],
+            [nemo_gb(g, 0.0, r[bo + g.hh * g.nv..], r[bo..bo + g.hh * g.nv]) for r in rows],
+            [],
+            st,
+            0.00001,
+        )
+        rb := fbuf(dev, raw)?
+        dev.run_all(dory_mixer(
+            ps,
+            [
+                rb,
+                hist,
+                fbuf(dev, g.w)?,
+                cv,
+                fbuf(dev, g.dt)?,
+                fbuf(dev, g.a)?,
+                state,
+                o,
+                fbuf(dev, g.norm)?,
+                out,
+            ],
+            g,
+            nt,
+            rs,
+            grows,
+            0.00001,
+        )) else err
+            return dory_fail(err)
+        far = far.max(q35_far(want.flatten(), out.read_f32(nt * inner)))
+    far

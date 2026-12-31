@@ -2534,8 +2534,18 @@ or agentic work. The published files say 4, which is what runs when nothing else
   prompt twice, and rests when it does not pay. Requests of no more loops than it drafts with run
   without it.
 
-Prefix and memo files belong to one count and cache mode. It all runs on the CPU: `--gpu-token` and
-the other GPU modes do not take this model yet.
+Prefix and memo files belong to one count and cache mode.
+
+`--gpu-token dory` runs whole tokens and prompts of up to 256 tokens a pass on the GPU
+(`src/llm/gdory.ail`), at any count of loops and in both cache modes. `stdf` and `stdh` mean the same
+for this model. The weights are on the device once, whatever the count; the recurrent states and the
+caches are in half precision, one set for each loop. Its numbers are not the CPU's bits: the greedy
+tokens were the CPU's on the checked prompts. In `serve`, requests go one after another, each with its
+own `num_loops`; kept starts, `--prefix-file` and `--prefix-dir` work as with `--gpu-token q35`, each
+for one count and cache mode. It needs SIMD groups of 32 lanes, an adapter rank that is whole blocks
+of its format, and matrices without biases but for `state_update`; otherwise the CPU decodes and
+says so. `--gpu-layers exact` runs the products alone on the GPU, to the CPU's bits, and
+`--gpu-head exact` the output head. `--helper loop`, `--kv i8` and `--act 8` are the CPU's.
 
 The Q6_K file on 4 threads of a cloud x86 box, a prompt of 363 tokens, then 24 tokens (two runs each,
 `--act 8 --no-lookup`; llama.cpp's branch at 98738892, CPU build):
@@ -3914,6 +3924,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-prefix-dir` | `serve --gpu-token q35 --prefix-dir DIR`, to keep the starts of prompts between runs of `serve` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `dory-gpu` | `--gpu-token dory`: Dory 2.0 on the GPU, at a request's count of loops |
 | `loop-count` | `--loops`, `--loop-kv`, `--helper loop` and a request's `num_loops` (Dory 2.0) |
 | `serve-grammar` | `serve`: `response_format`, `json_schema`, `grammar`, and `tool_choice` `required` or a function |
 | `serve-logprobs` | `serve`: `logprobs`, `top_logprobs`, `frequency_penalty`, `logit_bias`, `repeat_last_n` and `ignore_eos` |
@@ -4006,6 +4017,8 @@ src/llm/mistral5.ail   NemoChonk files under the name `mistral5`: the header ren
 src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed attention beside picked latent attention (`ernie5_5`)
 src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
+src/llm/gdory.ail      Dory 2.0's whole-token GPU plan (`--gpu-token dory`)
+src/llm/gown.ail       what gq35.ail's and gdory.ail's plans have in common: states, caches, prompts' starts
 src/llm/dory2.ail      Dory 2.0: Gated DeltaProducts, attention and MLPs, the middle layers looped under a condition (`dory2`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
 src/llm/zaya.ail       ZAYA1: convolved attention, delayed values, one expert by an MLP router (`zaya1`)
