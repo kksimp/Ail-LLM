@@ -6,6 +6,10 @@ host (SwiftUI on macOS, GTK on Linux, Windows Forms on Windows: `.\run.ps1 chat`
 the host. Nothing goes over the network: the window starts this build's
 `serve` with the chosen model and streams its answers.
 
+The [releases](https://github.com/kksimp/Ail-LLM/releases) have it as an app to install, AIL Chat, with the engine
+inside ([INSTALL.md](INSTALL.md)); `tools/release/app.sh` and `app.ps1` make it. There, code blocks are checked and run
+when `ail` is on the PATH, and the accel engine, which is built from a checkout, isn't available.
+
 ## What it has
 
 - **Chats** on the left, kept in `~/.ail-llm-chat/chats/` as JSON. Right-click

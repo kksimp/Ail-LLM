@@ -16,13 +16,15 @@ try {
         if (-not (Test-Path (Join-Path $dir.FullName $f))) { Fail "$f is missing" }
     }
     $exe = Join-Path $dir.FullName 'ail-llm.exe'
+    # Windows PowerShell takes a program's standard error for an error of the script.
+    $ErrorActionPreference = 'Continue'
     $v = (& $exe --version)
     if ($LASTEXITCODE -ne 0 -or -not $dir.Name.StartsWith("ail-llm-$($v -replace '^ail-llm ', '')-")) { Fail "--version says '$v' in $($dir.Name)" }
     if ((& $exe features) -notcontains 'chat-completions') { Fail 'features' }
     if (-not ((& $exe info $model) -match '"ok":true')) { Fail 'info' }
-    $a = (& $exe $model 'Name three colors.' --chat -n 24 --quiet @extra) -join "`n"
+    $a = (& $exe $model 'Name three colors.' --chat -n 24 @extra 2>$null) -join "`n"
     if ($LASTEXITCODE -ne 0) { Fail 'the answer failed' }
-    $b = (& $exe $model 'Name three colors.' --chat -n 24 --quiet @extra) -join "`n"
+    $b = (& $exe $model 'Name three colors.' --chat -n 24 @extra 2>$null) -join "`n"
     if (-not $a) { Fail 'no answer' }
     if ($a -cne $b) { Fail 'two greedy answers differ' }
     Write-Output $a
