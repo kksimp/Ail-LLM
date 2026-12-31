@@ -2511,6 +2511,41 @@ tokens (`rt.vec_rows4q8t_*`, x86-64), a Q8_0 product of 2 tokens costs about 1.7
 token's instead of 4. Compare plain and drafted runs with `tools/draftbench/mtp/mtpbench.py`.
 Where a pass costs more than it brings, the self-check turns the blocks off.
 
+## Loop counts (Dory 2.0)
+
+A Dory 2.0 file (`dory2`) runs its middle layers up to 4 times over for each token. More loops cost
+time and give better answers; the model's authors advise 2 to start with, 1 for speed and 4 for hard
+or agentic work. The published files say 4, which is what runs when nothing else is asked.
+
+- `--loops N`: the count, from 1 to the most the file allows (`loop_conditioning.max_loops`), on the
+  command line and for `serve`, where it is the count of requests that name none.
+- `"num_loops": N` in a request of `serve` (also inside `"vllm_xargs"`, where vLLM reads it): this
+  request's count. Requests of different counts run at the same time and share passes; each gives the
+  tokens it gives alone. A kept prompt serves only requests of its own count. `--hello` says `loops`
+  and `max_loops`.
+- `--loop-kv last_loop`: the loops of an attention layer share one cache, which keeps the last loop's
+  keys and values, so a longer text takes no more memory at 4 loops than at 1 there; `per_loop` keeps
+  one each. The default is the file's. The answers of the two differ a little. In `last_loop` a
+  prompt's tokens see each other's keys of their own loop and those of an earlier pass of the last
+  loop, as in llama.cpp and vLLM, so where a prompt is split (a kept start, slices beside other
+  requests, `--stepwise`) can change the numbers slightly; `per_loop` has no such dependence.
+- `--helper loop` (or `loop:N`): the model drafts with 1 (or `N`) loops and checks the drafts at the
+  request's count, vLLM's `loop_draft`. The output is the same, as with any helper; it reads the
+  prompt twice, and rests when it does not pay. Requests of no more loops than it drafts with run
+  without it.
+
+Prefix and memo files belong to one count and cache mode. It all runs on the CPU: `--gpu-token` and
+the other GPU modes do not take this model yet.
+
+The Q6_K file on 4 threads of a cloud x86 box, a prompt of 363 tokens, then 24 tokens (two runs each,
+`--act 8 --no-lookup`; llama.cpp's branch at 98738892, CPU build):
+
+| loops | prompt tok/s | llama.cpp | generation tok/s | llama.cpp |
+|---|---|---|---|---|
+| 1 | 65.6-67.7 | 59.8-59.9 | 11.1-12.0 | 6.5-6.7 |
+| 2 | 44.1-44.7 | 39.2-40.1 | 7.8 | 4.4-4.5 |
+| 4 | 26.2-27.0 | 24.9 | 5.2-5.3 | 2.9 |
+
 ## The checker gate, an opt-in mode (`--gate`)
 
 Off unless asked for. With `--gate` each finished line of generated AIL is checked by
@@ -3879,6 +3914,7 @@ and exit with 2, so "the name is not there" is the safe answer for them too.
 | `seedvc-gpu` | `seedvc run --gpu` |
 | `serve-prefix-dir` | `serve --gpu-token q35 --prefix-dir DIR`, to keep the starts of prompts between runs of `serve` |
 | `serve-think-prefill` | `serve`: `"think": false` and `"prefill": "TEXT"` with `"messages"` |
+| `loop-count` | `--loops`, `--loop-kv`, `--helper loop` and a request's `num_loops` (Dory 2.0) |
 | `serve-grammar` | `serve`: `response_format`, `json_schema`, `grammar`, and `tool_choice` `required` or a function |
 | `serve-logprobs` | `serve`: `logprobs`, `top_logprobs`, `frequency_penalty`, `logit_bias`, `repeat_last_n` and `ignore_eos` |
 | `serve-tokenize` | `serve --http`: `/health`, `/v1/models`, `/tokenize`, `/detokenize` and `/apply-template` |
