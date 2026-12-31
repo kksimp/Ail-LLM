@@ -12,7 +12,7 @@ ail-llm runs language models on your own computer. It needs no Python and no too
 |---|---|
 | Windows x64 | Windows 10 or 11, a processor with AVX2 (Intel from 2013, AMD from 2015) |
 | Linux x64 | a processor with AVX2 (Intel from 2013, AMD from 2015) |
-| macOS arm64 | a Mac with Apple silicon (M1 or later) |
+| macOS arm64 | macOS 13 or later on a Mac with Apple silicon (M1 or later) |
 
 The GPU is optional: Metal on a Mac; CUDA (an NVIDIA driver) or Vulkan on Windows and Linux, still experimental. A model needs about its
 file's size in free memory.
