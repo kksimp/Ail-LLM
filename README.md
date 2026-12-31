@@ -22,7 +22,7 @@ Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 | Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
 | Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
 
-Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
+Against [llama.cpp](https://github.com/ggml-org/llama.cpp), GGUF files, Q4_K_M where nothing else is named:
 
 | model | measure | ail-llm | llama.cpp |
 |---|---|---|---|
@@ -30,6 +30,8 @@ Against [llama.cpp](https://github.com/ggml-org/llama.cpp), Q4_K_M GGUF files:
 | Qwen2.5-Coder-1.5B | prompt | 424 to 664 | **641 to 880** |
 | Qwen2.5-Coder-7B | decode | 19.9 to 20.1 | 19.8 to 19.9 |
 | Qwen2.5-Coder-7B | prompt | 82 to 85 | 52 to 117 |
+| Dory 2.0 4B (Q6_K), 1 to 4 loops | decode | **11.0 to 25.8** | 10.7 to 24.7 |
+| Dory 2.0 4B (Q6_K), 1 to 4 loops | prompt | 106 to 242 | **107 to 252** |
 
 On the CPU alone, the same Q4_K_M file, 4 threads:
 
