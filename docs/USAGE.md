@@ -3909,6 +3909,13 @@ the CPU path only, so no reference program is installed. It uses the models it f
 commands, copies and deletes no model, and stops with under 10 GB free or with Discord open. On Linux without a GPU,
 `VK_ICD_FILENAMES` naming Mesa's lavapipe runs the plain kernels; the SIMD-group and half-precision ones need a real GPU.
 
+## Making a release
+
+`ail-llm --version` prints `VERSION` of src/main.ail. `tools/release/package.sh` builds the downloads for Windows x64,
+Linux x64 and macOS arm64 from one commit into `build/release`, with [INSTALL.md](INSTALL.md) as their guide, the
+licences and `SHA256SUMS`; it publishes nothing. `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1` on Windows)
+unpacks one on its own system and tries it as a user would: a greedy answer twice and the HTTP server.
+
 ## Layout
 
 ```

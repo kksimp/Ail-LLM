@@ -89,6 +89,10 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Quick start
 
+**Downloads** for Windows x64, Linux x64 and macOS arm64 are on the
+[releases page](https://github.com/kksimp/Ail-LLM/releases); [docs/INSTALL.md](docs/INSTALL.md) is the guide that comes
+with them. From a source checkout:
+
 ```sh
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat                    # CPU
 ./run.sh MODEL_DIR "Write hello world in AIL" --chat --gpu-token stdh   # GPU (Metal)
@@ -118,6 +122,7 @@ On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 m
 
 | doc | what is in it |
 |---|---|
+| [docs/INSTALL.md](docs/INSTALL.md) | the downloads: what they need, first steps |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | full tables, models, machine, reproduce |
 | [docs/QUALITY.md](docs/QUALITY.md) | what each file type and CPU mode loses against the full-precision model, beside llama.cpp |
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
@@ -128,4 +133,4 @@ On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 m
 
 ## Licence
 
-AGPL-3.0, see [LICENSE](LICENSE).
+AGPL-3.0, see [LICENSE](LICENSE). [THIRD-PARTY.md](THIRD-PARTY.md) names the work of others in it.
