@@ -20,7 +20,9 @@ ail="${AIL:-$PWD/.ail-src/ail}"
 out=build/release
 rm -rf "$out"
 mkdir -p "$out"
-for t in "$@"; do
+# The targets build side by side (about 3 GB of memory and 6 minutes each on 4 cores).
+one() {
+    local t="$1" name exe dir
     case "$t" in
         x86_64-linux) name=linux-x64 exe=ail-llm ;;
         x86_64-windows) name=windows-x64 exe=ail-llm.exe ;;
@@ -54,7 +56,13 @@ for t in "$@"; do
         COPYFILE_DISABLE=1 tar -C "$out" -czf "$out/$dir.tar.gz" "$dir"
     fi
     rm -rf "${out:?}/$dir"
+}
+pids=()
+for t in "$@"; do
+    one "$t" &
+    pids+=($!)
 done
+for p in "${pids[@]}"; do wait "$p"; done
 cd "$out"
 if command -v sha256sum >/dev/null; then sha256sum ail-llm-* > SHA256SUMS; else shasum -a 256 ail-llm-* > SHA256SUMS; fi
 cat SHA256SUMS

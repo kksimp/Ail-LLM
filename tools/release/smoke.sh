@@ -23,8 +23,8 @@ v="$("$exe" --version)"
 case "$dir" in "ail-llm-${v#ail-llm }-"*) ;; *) fail "--version says '$v' in $dir" ;; esac
 "$exe" features | grep -qx chat-completions || fail "features"
 "$exe" info "$model" | grep -q '"ok":true' || fail "info"
-"$exe" "$model" "Name three colors." --chat -n 24 --quiet "$@" > a.txt
-"$exe" "$model" "Name three colors." --chat -n 24 --quiet "$@" > b.txt
+"$exe" "$model" "Name three colors." --chat -n 24 "$@" > a.txt 2>a.log
+"$exe" "$model" "Name three colors." --chat -n 24 "$@" > b.txt 2>b.log
 [ -s a.txt ] || fail "no answer"
 cmp -s a.txt b.txt || fail "two greedy answers differ"
 cat a.txt

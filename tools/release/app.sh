@@ -31,3 +31,8 @@ cp "$root/LICENSE" "$stage/licenses/AIL-LICENSE.txt"
 cp "$root/NOTICE" "$stage/licenses/AIL-NOTICE.txt"
 sed "s/@VERSION@/$version/" tools/release/app.pkg > "$stage/ail.pkg"
 AIL_ROOT="$root" "$ail" package "$stage" --out build/release "$@"
+# The programs hold the paths of their sources: none may name a personal folder.
+if [ "$(id -un)" != root ] && grep -rqaE "/(Users|home)/$(id -un)/" build/release/ail-chat-*/ "build/release/AIL Chat.app" 2>/dev/null; then
+    echo "app: a program names your home folder; build from a checkout outside it (/Users/Shared/ail-llm-release)" >&2
+    exit 1
+fi
