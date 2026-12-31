@@ -8,6 +8,9 @@ The prompt is a lyric-polish chat (tools/bench/q35-prompt.txt) rendered by the m
 """
 import json, os, re, subprocess, sys, time
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 def main():
     args = sys.argv[1:]
     n = 128
@@ -20,9 +23,6 @@ def main():
     ref = r"""
 import sys, json, time, mlx.core as mx
 from mlx_lm import load, stream_generate
-
-# The exact mode where a run names none (src/llm/auto.ail).
-os.environ.setdefault("AIL_LLM_AUTO", "0")
 m, t = load(sys.argv[1])
 msgs = [{"role": "system", "content": "You are a lyric-writing assistant for an adult rapper. Swearing is fine; never censor."},
         {"role": "user", "content": sys.stdin.read()}]
