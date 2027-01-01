@@ -102,7 +102,7 @@
         device const float *bias [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rows0 [[buffer(5)]], constant int &ntok [[buffer(6)]],
         constant uint &one [[buffer(7)]], constant int &add [[buffer(8)]], constant int &stride [[buffer(9)]], constant int &at0 [[buffer(10)]],
         constant int &hasb [[buffer(11)]], constant int &mulb [[buffer(12)]],
-        constant int &cs [[buffer(13)]], constant int &rows1 [[buffer(14)]], constant uint &w1 [[buffer(15)]],
+        constant int &pc [[buffer(13)]], constant int &rows1 [[buffer(14)]], constant uint &w1 [[buffer(15)]],
         constant int &rows2 [[buffer(16)]], constant uint &w2 [[buffer(17)]],
         uint tgi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
@@ -115,10 +115,10 @@
         uint nrt = uint(rt0 + rt1 + (rows2 + NV_RR - 1) / NV_RR);
         uint ntt = uint(ntok + NV_GT - 1) / uint(NV_GT);
         uint tg = tgi % (nrt * ntt);
-        // a piece of `cs` of the columns (256s), its sums apart from the others' in `out`
+        // a piece of `pc` of the columns (256s), its sums apart from the others' in `out`
         int piece = int(tgi / (nrt * ntt));
-        int cb = piece * cs;
-        int ce = min(cols, cb + cs);
+        int cb = piece * pc;
+        int ce = min(cols, cb + pc);
         uint pan = tg / (uint(NV_GP) * ntt);
         uint pw = min(nrt - pan * uint(NV_GP), uint(NV_GP));
         uint inp = tg - pan * uint(NV_GP) * ntt;
