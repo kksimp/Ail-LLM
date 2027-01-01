@@ -1,0 +1,129 @@
+use std.gpu
+
+# The plan for CUDA and Vulkan (gnv.ail) against the CPU, on a made-up model whose matrices are K-quants. It runs where
+# `gpu.open` gives such a device (in a container: `AIL_GPU=vulkan AIL_GPU_VK_SPLIT=1`, a software one); elsewhere nothing is checked.
+
+## `n` blocks of `fmt` with weights of a few tenths at most.
+fn nvt_blocks(fmt int, n int, seed int) bytes
+    if fmt == FMT_Q8_0
+        mut raw := List[u8]()
+        mut s := seed
+        for b in 0..n
+            raw.push_u16_le(0x0C00 + 8 * (b % 60))
+            for _k in 0..32
+                s = (s * 1103515245 + 12345) % 2147483648
+                raw.push(((s >> 16) & 255).to_u8())
+        return bytes.from_list(raw)
+    bs := kblock_bytes(fmt)
+    d := test_kblocks(fmt, n, seed)
+    hat := if fmt == FMT_Q4_K then 0 else bs - 2
+    mut raw := d.to_list()
+    for b in 0..n
+        for h in 0..(if fmt == FMT_Q4_K then 2 else 1)
+            # 2^-13 and up: small enough that the attention is not sharp, where rounding would count for more
+            v := 0x0800 + 8 * (b % 60)
+            raw[b * bs + hat + 2 * h] = (v & 255).to_u8()
+            raw[b * bs + hat + 2 * h + 1] = (v >> 8).to_u8()
+    bytes.from_list(raw)
+
+## Two layers of width 256, four heads of 64 of which two KV heads, 512 features inside, 99 tokens; `fmts` of q, k, v, o,
+## gate, up, down and the head.
+fn nvt_model(fmts List[int]) Model
+    mut m := test_model32(256, 2, 4, 2, 512, 99)
+    mut all := b""
+    mut seed := 5
+    for li in 0..2
+        for k in 0..7
+            l := m.layers[li]
+            q := [l.q, l.k, l.v, l.o, l.gate, l.up, l.down][k]
+            n := nvt_lin(q, fmts[k], all.len())
+            b := nvt_blocks(
+                fmts[k],
+                q.rows * q.cols / (if fmts[k] == FMT_Q8_0 then 32 else 256),
+                seed,
+            )
+            all = all + b
+            seed += 7
+            match k
+                0 => m.layers[li].q = n
+                1 => m.layers[li].k = n
+                2 => m.layers[li].v = n
+                3 => m.layers[li].o = n
+                4 => m.layers[li].gate = n
+                5 => m.layers[li].up = n
+                _ => m.layers[li].down = n
+    h := nvt_lin(m.head, fmts[7], all.len())
+    all = all + nvt_blocks(fmts[7], 99 * 256 / (if fmts[7] == FMT_Q8_0 then 32 else 256), 3)
+    m.head = h
+    m.embed = h
+    m.d = all
+    m
+
+fn nvt_lin(q QLin, fmt int, off int) QLin
+    mut n := test_glin(off, q.rows, q.cols, fmt, 0, 0)
+    n.bias = q.bias
+    n
+
+## The plan on the device, or none where there is none.
+fn nvt_open(m Model) NvDev?
+    dev := gpu.open() else return none
+    if not nv_on(dev)
+        return none
+    d := nv_open(m, 256) else err
+        assert_eq(err.msg, "")
+        return none
+    d
+
+## The largest difference of two rows of logits, as a part of the largest.
+fn nvt_far(got List[float], want List[float]) float
+    mut d := 0.0
+    mut top := 0.0
+    for i in 0..want.len()
+        d = d.max((got[i] - want[i]).abs())
+        top = top.max(want[i].abs())
+    d / top
+
+## A prompt in passes of each tile width (136 tokens: also a second tile), a prompt a token at a time, and greedy tokens
+## chained on the device: the CPU's, to what a pass's half-precision inputs round.
+fn nvt_check(fmts List[int], ns List[int])
+    m := nvt_model(fmts)
+    d := nvt_open(m) else return
+    for n in ns
+        toks := [(7 * i * i + 3 * i) % 99 for i in 0..n]
+        mut c := new_cache(m)
+        want := prefill(m, mut c, toks)
+        out := nv_read(m, d, toks, 0, 2) else err
+            assert_eq(err.msg, "")
+            return
+        far := nvt_far(out.logits, want)
+        assert(far < 0.005, "{n} tokens in a pass: {far}")
+        assert_eq(out.tok, argmax(out.logits))
+        if n > 33
+            continue
+        mut one := d
+        one.pass = none
+        alone := nv_read(m, one, toks, 0, 2) else err
+            assert_eq(err.msg, "")
+            return
+        near := nvt_far(alone.logits, want)
+        assert(near < 0.005, "{n} tokens one at a time: {near}")
+        # Greedy tokens: eight chained are eight alone.
+        made := one.steps(m, alone.tok, n, 8) else err
+            assert_eq(err.msg, "")
+            return
+        mut t := alone.tok
+        for i in 0..8
+            s := nv_read(m, one, [t], n + i, 2) else err
+                assert_eq(err.msg, "")
+                return
+            t = s.tok
+            assert_eq(made[i], t)
+
+@needs(fs) @test fn nv_plan_follows_the_cpu()
+    nvt_check(
+        [FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q6_K],
+        [5, 33, 64, 136],
+    )
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_q8()
+    nvt_check([FMT_Q8_0 for _ in 0..8], [5])
