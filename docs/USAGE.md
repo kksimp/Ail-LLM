@@ -685,13 +685,14 @@ phase 2's head over the end and code rows only. Its forms, each with a switch to
 | Part | Default | Switch |
 |---|---|---|
 | Q6_K rows | CUDA and Vulkan: two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`; the fused and split rows below build on it); Metal: a row a SIMD group (faster there) | `AIL_LLM_G3_Q6=item\|b` |
+| steps of an all-Q6_K model on CUDA | weights repacked at load (same size), five dispatches a layer, a third of the instructions a weight (`gq3_nv.ail`); prompt passes read the same weights on the tensor cores (a tile of 64 tokens; `AIL_LLM_G3_NVT=128`), or unpack each matrix first where there are none | `AIL_LLM_G3_NV=0` for the rows below, `=1` wherever SIMD groups run |
 | q, k, v and gate, up, SwiGLU | one dispatch each group (Q6_K) | `AIL_LLM_G3_FUSE=0` |
 | o and down in steps | a row pair's columns over four SIMD groups, up to 4,096 rows | `AIL_LLM_G3_SPLIT=0` (`=N` rows) |
 | fused products' SIMD groups a row pair | 1 | `AIL_LLM_G3_SPQKV=2\|4`, `AIL_LLM_G3_SPGU=2\|4` |
 | prompt passes | tensor-core tiles (`gemm_c`) of 256 tokens where the device has them, else std.gpu.quant's tiled products of 64 | `AIL_LLM_G3_COOP=0\|nodown`, `AIL_LLM_G3_PT=N`, `AIL_LLM_G3_PREFILL=rows` |
 | attention | a threadgroup a query head, in steps with the norms and rotation in the same dispatch (`g3_attn_f`) | `AIL_LLM_G3_ATTN=head\|kv\|split`, `AIL_LLM_G3_FATTN=0` |
 | norms and rotation | SIMD sums, the rotation from a host table | `AIL_LLM_G3_SMALL=tree`, `AIL_LLM_G3_ROPE=trig` |
-| caches | f32 | `AIL_LLM_G3_KV=f16` (half precision, opt-in) |
+| caches | f32; half precision for the all-Q6_K steps on CUDA above | `AIL_LLM_G3_KV=f16\|f32` |
 
 Metal's steps (`src/llm/gq3_step.ail`) replace the rows of that table for products, attention and norms; a model
 in one format (Q8_0 or Q6_K) takes them:
@@ -705,6 +706,18 @@ in one format (Q8_0 or Q6_K) takes them:
 | command buffers | each step is encoded while the one before it runs | `AIL_LLM_G3_ENC=spin` (not ahead), `wait` (one buffer, a sleeping wait) |
 
 `tools/media/g3_gpu_sim.sh` checks these kernels' numbers on any host. `AIL_LLM_G3_SKIP` does not apply to them.
+
+The plan of a 3-minute song with the all-Q6_K planner on an RTX 3070 (CUDA under WSL2, 2027-01-01, quiet card, medians of 3):
+
+| planner | whole plan | peak memory of the process |
+|---|---|---|
+| ail-llm | 13.17 s | 3,527 MB |
+| `AIL_LLM_G3_KV=f32` | 13.47 s | not measured |
+| acestep.cpp | 14.18 s | 3,494 MB |
+| `AIL_LLM_G3_NV=0` (one run) | 20.72 s | not measured |
+
+The top token was the CPU's in all five checks (logits within 0.031). Two streams take 9.9 ms a step at position 0 and 10.8 at 1,000.
+acestep.cpp is still faster on the prompt both streams share (133 ms against 250).
 
 `AIL_LLM_G3_SKIP=g3_rms_s,..` leaves those kernels out of every run, to time what each costs (the
 logits are then wrong). `AIL_LLM_ACE_CHECK=N` prints the largest CPU/GPU logit difference over the
@@ -2814,7 +2827,8 @@ the memo; the others get a sealed copy of the saved or live cache that shares th
 their prompt; while others are live, prompts are fed between their passes, 64 ids for each
 live request in all: 64 of the prompt that came first and the rest of the shortest, so that
 short prompts are answered before the last long one is read; a beginning that several waiting
-prompts share is read once), then runs one pass over the weights for all live requests (`steps_streams`:
+prompts share is read once; each prompt's first token is sent as soon as its last id is read, before
+the next prompt or pass), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
@@ -3582,9 +3596,12 @@ sixth less memory. `SV_GPU_MM` changes the product: `packed` and
 a tile in 8 x 8 fragments (`packed 4x4`; 3 of rows by 6 of channels otherwise) or `half` for weights rounded to half precision
 (59 dB from PyTorch instead of 95; half their memory), `mm` for the music VAE encoder's kernel
 ([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, `96` for that with
-96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
-64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
-device puts them in the product's order; the CPU's copy is not loaded,
+96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices run (`SV_GPU_TILE=64` picks its
+64 x 64 tiles). An NVIDIA card with cooperative matrices runs the music VAE's tensor-core kernel
+([acevae_gpu_coop.ail](../src/media/acevae_gpu_coop.ail)) in tiles of 16 to 128 channels over weights in half precision, which
+is what those cores take; there `SV_GPU_MM` is `96` for no tile past 96 channels, `half` for half-precision activations as
+well, or `conv`. A small kernel does the anti-aliased activation. Four tasks read the weights from the file (on CUDA and
+Vulkan one of them copies to the device, `q35_put_cuts`) and the device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
 (`SV_FRAMES=N` takes the first N frames, `SV_PROF=gpu` runs each job alone and prints its time, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip. `convert --gpu`
@@ -3599,6 +3616,15 @@ and 432 are 64).
 | peak of the process | 889 MB | 821 MB | about 800 MB |
 
 (Medians of 3; 94.6 dB from PyTorch. Inside `convert --gpu` it took 2.55 s with `av_mm`; `av_pk` has not been timed there.)
+
+On an RTX 3070 (CUDA under WSL2, 2027-01-01, quiet card, medians of 4 runs; accuracy against PyTorch `float32` on the CPU):
+
+| vocoder, 10 s clip | whole | in 96-frame pieces | accuracy |
+|---|---|---|---|
+| tensor cores (the default) | 0.30 s | 0.40 s | 59.1 dB |
+| `SV_GPU_MM=half` | 0.25 s | 0.36 s | 40.5 dB |
+| `SV_GPU_MM=conv` | 0.76 s | 1.21 s | 95.4 dB |
+| PyTorch on the card | 0.74 s | not run | 40.3 dB |
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
@@ -3887,6 +3913,23 @@ The CPU encodes 30 s in 28.3 s.
 `av_pk`'s audio is 118 dB and its latents 98 dB from `av_mm`'s, whose audio is 112 dB from
 `std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
+On an NVIDIA card whose driver has cooperative matrices it is `av_coop` (`src/media/acevae_gpu_coop.ail`): the same jobs
+and weights in 16 x 16 products on the card's tensor cores (CUDA's `mma.sync`), 64 keys by 128 heads a tile. Those cores
+take half-precision numbers and add in f32, so an activation goes in as two halves (its rounded value and what that lost, 22
+of its 24 bits) and costs two products. `AIL_VAE_GPU_MM=half` leaves the second one out, `128x128` is a larger tile and
+`conv` is `std.gpu.conv`.
+
+A song of 180 s on an RTX 3070 (CUDA under WSL2, 2027-01-01, quiet card, medians; accuracy against `conv`):
+
+| music VAE, 180 s | decode | encode | accuracy, decode and encode |
+|---|---|---|---|
+| tensor cores (the default) | 3.57 s, 591 MB | 3.26 s, 805 MB | 82.3, 80.5 dB |
+| `AIL_VAE_GPU_MM=half` | 3.20 s | 2.91 s | 58.5, 40.8 dB |
+| `AIL_VAE_GPU_MM=conv` | 6.32 s | 5.94 s | the reference |
+| acestep.cpp | 5.99 s, 520 MB | 5.45 s, 702 MB | 43.5, 36.6 dB |
+
+10 s of audio decodes in 0.62 s (acestep.cpp 1.49 s) and encodes in 0.59 s (1.34 s). The memory is the process's, on the host.
+
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
 the CPU and about 43 dB on CUDA (half-precision convs); ours is 116 dB.
 
@@ -3908,7 +3951,7 @@ latents are at 25 dB (the same f32 reference with the convs' inputs and weights 
 precision gives the same 25 dB).
 
 With `--gpu` (`src/media/acevae_gpu_enc.ail`) the encoder runs on the system's GPU with the decoder's products, layers
-and weights, in windows of at least `AIL_VAE_GPU_ECHUNK` frames (256, about 0.5 GB of activations). `ace-synth
+and weights, in windows of at least `AIL_VAE_GPU_ECHUNK` frames (512; 256 on Metal, about 0.5 GB of activations). `ace-synth
 --device MTL0` uses it for the source of a cover or repaint and for a reference recording.
 
 ## Text to image (`flux`)
