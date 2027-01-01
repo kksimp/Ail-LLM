@@ -56,6 +56,7 @@ struct HybLayer
     ## The recurrent part's convolution inputs and scan state, and the attention's keys and values.
     rec DevState?
     rw HybRwkv? = none
+    moe HybMoe? = none
 
 pub struct HybDev
     dev gpu.Device
@@ -71,6 +72,8 @@ pub struct HybDev
     emb gpu.Buffer?
     embb gpu.Buffer?
     mix HybMix?
+    ## The experts' kernels and buffers.
+    ex HybExperts?
     inv gpu.Buffer
     ones gpu.Buffer
     x gpu.Buffer
@@ -159,7 +162,8 @@ fn hyb_why(m Model) str
     mut taps := 0
     for l in m.layers
         if has_moe(l)
-            return "experts are not in the plan yet"
+            if why := nonempty(hyb_moe_why(m, l))
+                return why
         if has_gdn(l)
             or has_mla(l)
             or has_vheads(l)
@@ -209,8 +213,10 @@ fn hyb_why(m Model) str
                 return "{c.n_heads} heads of {c.hd} for {c.n_kv} key heads"
             if c.n_rot != 0 and c.n_rot != c.hd or l.rope and m.inv_freq.len() != c.hd / 2
                 return "a rotation of part of a head"
-        if hyb_mlp(l) and (not l.gated or c.act != ACT_SILU or l.ln2.is_empty() and l.lone == 0)
-            return "an MLP that is not SwiGLU"
+        if hyb_mlp(l)
+            and not has_moe(l)
+            and ((if l.gated then c.act != ACT_SILU else c.act_plain != PLAIN_RELU_SQR or not l.xielu.is_empty()) or l.ln2.is_empty() and l.lone == 0)
+            return "an MLP that is neither SwiGLU nor the squares of a ReLU"
     ""
 
 ## Whether layer `l` attends.
@@ -237,7 +243,13 @@ fn hyb_mats(l Layer) List[QLin]
     if hyb_att(l)
         qs.extend([l.q, l.k, l.v, l.o])
     if hyb_mlp(l)
-        qs.extend([l.gate, l.up, l.down])
+        qs.extend(
+            if has_moe(l) then hyb_moe_mats(l) elif l.gated then [
+                l.gate,
+                l.up,
+                l.down,
+            ] else [l.up, l.down],
+        )
     qs
 
 ## The plan for `m` with room for `maxn` positions, or why it cannot run.
@@ -262,7 +274,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     else
         for l in m.layers
             mats.extend(hyb_mats(l))
-    kp := kprod_open(dev, mats, "HYB")?
+    kp := kprod_open(dev, mats, "HYB", more: hyb_router_fmts(m))?
     mut ps := hyb_kernels(dev, m)?
     if atts
         open := "#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ {nq}\n#define Q35_GATE(g) 1.0f\n#define Q35_OT float\n#define Q35_OT4 float4\n"
@@ -282,6 +294,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     # that read the same input in a copy.
     apart := (env.get("AIL_LLM_HYB_STACK") else (if metal then "0" else "1")) == "0"
     mut layers := List[HybLayer]()
+    mut moes := List[HybMoe]()
     kv := ref HybKv(at: Map[int, DevState](), maxn: maxn)
     mut ch := 1
     mut di := 1
@@ -359,10 +372,20 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         if hyb_mlp(l)
             if l.lone == 0
                 y.ln2 = fbuf(dev, l.ln2)?
-            y.gate = kmat(dev, m, [l.gate], apart)?
-            y.up = kmat(dev, m, [l.up], apart)?
-            y.down = kmat(dev, m, [l.down], apart)?
-            ffn = ffn.max(l.up.rows)
+            if e := hyb_moe(dev, m, l)?
+                moes.push(e)
+                y.moe = e
+            # Gate, up and down: the MLP's, or the shared expert's where the layer has experts.
+            mut ff := if l.gated then [l.gate, l.up, l.down] else [l.up, l.down]
+            if mo := l.moe
+                if has_moe(l)
+                    ff = mo.sh
+            if not ff.is_empty()
+                if ff.len() == 3
+                    y.gate = kmat(dev, m, [ff[0]], apart)?
+                y.up = kmat(dev, m, [ff[ff.len() - 2]], apart)?
+                y.down = kmat(dev, m, [ff[ff.len() - 1]], apart)?
+                ffn = ffn.max(ff[ff.len() - 2].rows)
         layers.push(y)
     qs := if atts then c.n_heads * c.hd else 1
     mut out := HybDev(
@@ -377,6 +400,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         emb: if m.embd_norm.is_empty() then none else fbuf(dev, m.embd_norm)?,
         embb: if m.embd_norm_b.is_empty() then none else fbuf(dev, m.embd_norm_b)?,
         mix: mix,
+        ex: hyb_experts(dev, moes, c.dim, tm)?,
         inv: fbuf(dev, if m.inv_freq.is_empty() then [0.0] else m.inv_freq)?,
         ones: hyb_zeros(dev, 1)?,
         x: hyb_zeros(dev, tm * c.dim)?,
@@ -447,6 +471,7 @@ HYB_KERNELS := [
     "norm",
     "add",
     "swiglu",
+    "relusq",
     "prep",
     "sconv",
     "conv",
@@ -625,41 +650,27 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, mut js HybJobs)
         js.add("add", [self.join(nt)])
     if w := l.ln2
         js.add("norm", [self.norm(self.x, 0, w, self.h, nt)])
+    if e := l.moe
+        if b := self.ex
+            self.moe_jobs(e, b, nt, mut js)
     self.mlp_jobs(l, nt, mut js)
 
-## The SwiGLU MLP of `nt` tokens whose normed inputs `h` holds, into the residual; nothing in a layer without one.
+## The MLP of `nt` tokens whose normed inputs `h` holds, into the residual: SwiGLU, or without a gate the squares of a ReLU;
+## nothing in a layer without one.
 fn HybDev.mlp_jobs(self, l HybLayer, nt int, mut js HybJobs)
+    up := l.up else return
+    down := l.down else return
+    n := nt * up.rows
     if gate := l.gate
-        if up := l.up
-            if down := l.down
-                js.add("mlp gate", self.kp.prod(
-                    gate,
-                    self.h,
-                    0,
-                    self.ga,
-                    gate.rows,
-                    nt,
-                    false,
-                    false,
-                ))
-                js.add("mlp up", self.kp.prod(up, self.h, 0, self.up, up.rows, nt, false, false))
-                js.add("swiglu", [self.each(
-                    "swiglu",
-                    [self.ga, self.up, self.ga],
-                    [],
-                    nt * up.rows,
-                )])
-                js.add("mlp down", self.kp.prod(
-                    down,
-                    self.ga,
-                    0,
-                    self.y,
-                    self.dim,
-                    nt,
-                    false,
-                    false,
-                ))
-                js.add("add", [self.join(nt)])
+        js.add("mlp gate", self.kp.prod(gate, self.h, 0, self.ga, up.rows, nt, false, false))
+        js.add("mlp up", self.kp.prod(up, self.h, 0, self.up, up.rows, nt, false, false))
+        js.add("swiglu", [self.each("swiglu", [self.ga, self.up, self.ga], [], n)])
+    else
+        js.add("mlp up", self.kp.prod(up, self.h, 0, self.ga, up.rows, nt, false, false))
+        js.add("relu", [self.each("relusq", [self.ga], [], n)])
+    # Squares can pass half's range.
+    js.add("mlp down", self.kp.prod(down, self.ga, 0, self.y, self.dim, nt, false, l.gate == none))
+    js.add("add", [self.join(nt)])
 
 fn HybDev.ssm_jobs(self, s HybSsm, st DevState, nt int, mut js HybJobs)
     rs := s.inp.rows
@@ -892,6 +903,13 @@ HYB_MSL := """
             kc[at] = half(y);
             vc[at] = half(raw[long(tt) * long(rs) + long((g + nkv) * hd) + long(t)]);
         }
+    }
+
+    // x = max(x, 0) squared.
+    kernel void hyb_relusq(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        float v = max(x[i], 0.0f);
+        x[i] = v * v;
     }
 
     // LFM2's short convolution: b * x over the last L positions by each channel's L taps (tap L - 1 the newest), times c. Rows b, c

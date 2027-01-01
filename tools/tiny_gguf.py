@@ -5,7 +5,7 @@ machine. Its weights are random F32 numbers and its text is noise; only the arit
 being checked. The tokenizer is copied from another GGUF file's metadata (tools/vocab_head.py makes
 one from the first bytes of a model too big to download).
 
-    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...] [--experts F16|BF16|Q8_0]
+    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...] [--experts F16|BF16|Q8_0|Q4_0]
 
 --experts stores the routed experts' matrices (`*_exps`) in that type instead of F32 (the
 float-expert rows of tools/prefixcheck.py).
@@ -213,6 +213,8 @@ def main():
         return encoder(arch, out, vocab_from, seed)
     if arch in ("rwkv7", "arwkv7"):
         return rwkv7(arch, out, vocab_from, seed)
+    if arch in ("nemotron_h", "falcon_mamba", "granitehybrid", "lfm2moe"):
+        return mambas(arch, out, vocab_from, seed)
     if arch == "sensenova_loop":
         return snloop(out, vocab_from, seed, "--fixed" in sys.argv)
     if arch in ("quokka", "mallard"):
@@ -664,7 +666,14 @@ class Tiny:
 
     def t(self, name, *shape, one=False):
         a = self.rng.standard_normal(shape)
-        self.w.add_tensor(name, (1.0 + 0.1 * a if one else a / np.sqrt(shape[-1])).astype(np.float32))
+        a = (1.0 + 0.1 * a if one else a / np.sqrt(shape[-1])).astype(np.float32)
+        if "--experts" in sys.argv and "_exps" in name:
+            from gguf import quants
+            qt = getattr(gguf.GGMLQuantizationType, sys.argv[sys.argv.index("--experts") + 1])
+            q = quants.quantize(a, qt)
+            self.w.add_tensor(name, q, raw_shape=q.shape, raw_dtype=qt)
+            return
+        self.w.add_tensor(name, a)
 
     def end(self):
         self.w.write_header_to_file()
@@ -780,6 +789,81 @@ def rwkv7(arch, out, vocab_from, seed):
             f.t(f"{p}.channel_mix_lerp_k.weight", 1, 1, dim)
             f.t(f"{p}.channel_mix_key.weight", ffn, dim)
             f.t(f"{p}.channel_mix_value.weight", dim, ffn)
+    f.end()
+
+
+def mambas(arch, out, vocab_from, seed):
+    """Nemotron-H: a Mamba 2 mixer, a ReLU squared MLP, attention, a mixer and an MLP, 64 wide, 8 heads of 16 in 2 groups,
+    32 state numbers. Falcon Mamba (`mamba` with normed time steps, B and C): 2 mixers, 16 state numbers. Granite 4.0 H and LFM2
+    (short convolutions of 3) with 8 experts, 3 used, and Granite's shared expert, after each mixer or attention."""
+    v2, gran, lfm = arch in ("nemotron_h", "granitehybrid"), arch == "granitehybrid", arch == "lfm2moe"
+    f = Tiny("mamba" if arch == "falcon_mamba" else arch, out, vocab_from, seed)
+    dim, di, ds, rank, ng, nh, nkv, hd, ffn = 64, 128, 32 if v2 else 16, 8 if v2 else 4, 2 if v2 else 1, 4, 2, 32, 96
+    kinds = {"nemotron_h": "MFAMF", "granitehybrid": "MAM", "lfm2moe": "CAC"}.get(arch, "MM")
+    f.k(context_length=32768, embedding_length=dim, block_count=len(kinds), attention__layer_norm_rms_epsilon=1e-5,
+        rope__freq_base=10000.0)
+    if not lfm:
+        f.k(ssm__conv_kernel=4, ssm__inner_size=di, ssm__state_size=ds, ssm__time_step_rank=rank)
+    if gran or lfm:
+        f.k(expert_count=8, expert_used_count=3, expert_feed_forward_length=32, expert_shared_feed_forward_length=ffn)
+    if gran:
+        f.k(attention__scale=0.05, embedding_scale=3.0, residual_scale=0.3, logit_scale=2.0, rope__scaling__finetuned=False)
+    if lfm:
+        f.k(shortconv__l_cache=3, leading_dense_block_count=1, expert_gating_func=2)
+    if v2 or lfm:
+        f.k(ssm__group_count=ng, attention__head_count=nh, attention__key_length=hd, attention__value_length=hd)
+        for name, xs in (("attention.head_count_kv", [nkv * (c == "A") for c in kinds]), ("feed_forward_length", [ffn * (c == "F" or gran or lfm) for c in kinds])):
+            f.w.add_key_value(f"{arch}.{name}", xs, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT32)
+    else:
+        f.k(ssm__dt_b_c_rms=True, feed_forward_length=0, attention__head_count=0)
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output.weight", f.vocab, dim)
+    f.t("token_embd_norm.weight" if lfm else "output_norm.weight", dim, one=True)
+    for i, c in enumerate(kinds):
+        p = f"blk.{i}"
+        f.t(f"{p}.attn_norm.weight", dim, one=True)
+        if gran or lfm:
+            f.t(f"{p}.ffn_norm.weight", dim, one=True)
+            if lfm and i == 0:
+                names = [("gate", ""), ("up", ""), ("down", "")]
+            else:
+                f.t(f"{p}.ffn_gate_inp.weight", 8, dim)
+                for n in "gate", "up":
+                    f.t(f"{p}.ffn_{n}_exps.weight", 8, 32, dim)
+                f.t(f"{p}.ffn_down_exps.weight", 8, dim, 32)
+                if lfm:
+                    f.t(f"{p}.exp_probs_b.bias", 8)
+                names = [("gate", "_shexp"), ("up", "_shexp"), ("down", "_shexp")] if gran else []
+            for n, tail in names:
+                f.t(f"{p}.ffn_{n}{tail}.weight", *((dim, ffn) if n == "down" else (ffn, dim)))
+        if c == "C":
+            f.t(f"{p}.shortconv.in_proj.weight", 3 * dim, dim)
+            f.t(f"{p}.shortconv.out_proj.weight", dim, dim)
+            f.t(f"{p}.shortconv.conv.weight", dim, 3)
+        elif c == "F":
+            f.t(f"{p}.ffn_up.weight", ffn, dim)
+            f.t(f"{p}.ffn_down.weight", dim, ffn)
+        elif c == "A":
+            for n, r in ("q", nh), ("k", nkv), ("v", nkv):
+                f.t(f"{p}.attn_{n}.weight", r * hd, dim)
+                if lfm and n != "v":
+                    f.t(f"{p}.attn_{n}_norm.weight", hd, one=True)
+            f.t(f"{p}.attn_output.weight", dim, nh * hd)
+        else:
+            ch = di + 2 * ng * ds if v2 else di
+            f.t(f"{p}.ssm_in.weight", 2 * di + (2 * ng * ds + rank if v2 else 0), dim)
+            f.t(f"{p}.ssm_out.weight", dim, di)
+            f.t(f"{p}.ssm_conv1d.weight", ch, *([1] if v2 else []), 4)
+            f.t(f"{p}.ssm_conv1d.bias", ch)
+            f.w.add_tensor(f"{p}.ssm_a", -np.exp(f.rng.standard_normal((rank,) if v2 else (di, ds))).astype(np.float32))
+            f.t(f"{p}.ssm_d", rank if v2 else di, one=True)
+            if v2:
+                f.t(f"{p}.ssm_norm.weight", ng, di // ng, one=True)
+                f.t(f"{p}.ssm_dt.bias", rank)
+            else:
+                f.t(f"{p}.ssm_x.weight", rank + 2 * ds, di)
+                f.t(f"{p}.ssm_dt.weight", di, rank)
+                f.t(f"{p}.ssm_dt.bias", di)
     f.end()
 
 
