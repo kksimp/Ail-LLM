@@ -287,18 +287,20 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
     d.ps.coop = coop
     if coop == 1
         # All a prompt can take, at the load: the driver keeps them, but the first start makes them.
-        mut sizes := List[(int, int, int, bool)]()
+        mut sizes := List[(int, int, int, int, bool)]()
         for l in d.layers
             for a in [l.qkv, l.o, l.gu, l.down]
                 glu := nv_glu(a)
                 for p in a.parts
                     for nt in [32, 64, 128, 512]
-                        gt, gr := nv_shape(p.rows, nt, glu)
-                        if not sizes.any(|z| z.0 == p.fmt and z.1 == gt and z.2 == gr and z.3 == glu)
-                            sizes.push((p.fmt, gt, gr, glu))
-        dev.translate([(nv_tile_msl(coop, z.0, z.1, z.2, z.3), "nv_gemm") for z in sizes])
+                        gt, gr, k := d.shape(p.fmt, p.rows, nt, glu)
+                        z := (p.fmt, gt, gr, k, glu)
+                        if not sizes.contains(z)
+                            sizes.push(z)
+        hs := d.half_sums()
+        dev.translate([(nv_tile_msl(coop, hs, z.0, z.1, z.2, z.3, z.4), "nv_gemm") for z in sizes])
         for z in sizes
-            _ := d.tile(z.0, z.1, z.2, z.3)?
+            _ := d.tile(z.0, z.1, z.2, z.3, z.4)?
     # a product's tiles read whole strips of tokens
     tt := (t + 127) / 128 * 128
     NvPass(
@@ -538,28 +540,31 @@ fn nv_glu(a NvMat) bool
         and a.parts[0].fmt == a.parts[1].fmt
         and (env.get("AIL_LLM_NV_GLU") else "1") != "0"
 
-## The tile of a product with a matrix of `rows` rows for `nt` tokens: its tokens and rows.
-fn nv_shape(rows int, nt int, glu bool)(int, int)
-    gt := if nt <= 32 then 32 elif nt <= 64 then 64 else 128
-    # Narrow tiles where wide ones would leave most of the card without work.
-    (gt, if glu or rows * nt <= 2048 * 512 then 64 else 128)
+## The tile of a product with a matrix of `rows` rows for `nt` tokens: its tokens, its rows and the columns it takes at a
+## time, the fastest of tools/nvbench on a card of 46 processors. Small products take few tokens a tile, or most of the
+## card has no work; 6 bits' unpacking is the slower half of a step under CUDA, and longer steps hide more of it.
+fn NvDev.shape(self, f int, rows int, nt int, glu bool)(int, int, int)
+    gt := if nt <= 32 or (not glu and rows * nt <= 1536 * 128) then 32 else 64
+    k := if f == 6 and rows >= 1024 and gt == 64 and self.dev.cuda() then 64 else 32
+    (gt, 64, (env.get("AIL_LLM_NV_K") else "").to_int() else k)
 
-## The columns a tile takes at a time.
-fn nv_wide() int
-    (env.get("AIL_LLM_NV_K") else "").to_int() else 32
+fn nv_tile_msl(coop int, hs str, f int, gt int, gr int, k int, glu bool) str
+    "#define NV_COOP {coop}\n#define NV_HALF {hs}\n#define NV_K {k}\n#define NV_GLU {if glu then 1 else 0}\n#define NV_F {f}\n#define NV_GT {gt}\n#define NV_GR {gr}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_GEMM_MSL}"
 
-fn nv_tile_msl(coop int, f int, gt int, gr int, glu bool) str
-    hs := if coop == 1 then env.get("AIL_LLM_NV_HALF") else "0" else "0"
-    "#define NV_COOP {coop}\n#define NV_HALF {hs}\n#define NV_K {nv_wide()}\n#define NV_GLU {if glu then 1 else 0}\n#define NV_F {f}\n#define NV_GT {gt}\n#define NV_GR {gr}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_GEMM_MSL}"
+## The columns whose sums tensor cores keep in halves before they join the `float` ones (`AIL_LLM_NV_HALF`); "0": none.
+fn NvDev.half_sums(self) str
+    if self.ps.coop != 1 or not self.dev.coop_half_sums()
+        return "0"
+    env.get("AIL_LLM_NV_HALF") else "256"
 
 ## A pass's product kernel for format `f` and tiles of `gt` tokens by `gr` rows.
-fn NvDev.tile(self, f int, gt int, gr int, glu bool) gpu.Pipeline ! Fail
-    k := "gemm {f} {gt} {gr} {glu}"
-    if p := self.ps.m.get(k)
+fn NvDev.tile(self, f int, gt int, gr int, k int, glu bool) gpu.Pipeline ! Fail
+    name := "gemm {f} {gt} {gr} {k} {glu}"
+    if p := self.ps.m.get(name)
         return p
-    p := self.dev.pipeline(nv_tile_msl(self.ps.coop, f, gt, gr, glu), "nv_gemm") else err
+    p := self.dev.pipeline(nv_tile_msl(self.ps.coop, self.half_sums(), f, gt, gr, k, glu), "nv_gemm") else err
         return Fail(msg: "nv_gemm: {err}")
-    self.ps.m[k] = p
+    self.ps.m[name] = p
     p
 
 ## `out[t][at ..] (+)= mul a x[t]` for `nt` tokens, a job a matrix of the stack.
@@ -575,9 +580,9 @@ fn NvDev.gemm(
 ) ! Fail
     mut at := 0
     for p in a.parts
-        gt, gr := nv_shape(p.rows, nt, false)
+        gt, gr, k := self.shape(p.fmt, p.rows, nt, false)
         js.push(gpu.Job(
-            p: self.tile(p.fmt, gt, gr, false)?,
+            p: self.tile(p.fmt, gt, gr, k, false)?,
             bufs: [a.w, x, out, a.bias],
             consts: [
                 a.cols,
@@ -599,9 +604,9 @@ fn NvDev.gemm(
 ## `mid[t] = act(gate x[t]) * (up x[t]) / 16` for `nt` tokens and the stack `a` of gate and up.
 fn NvDev.glu(self, a NvMat, x gpu.Buffer, mid gpu.Buffer, nt int) gpu.Job ! Fail
     g := a.parts[0]
-    gt, gr := nv_shape(g.rows, nt, true)
+    gt, gr, k := self.shape(g.fmt, g.rows, nt, true)
     gpu.Job(
-        p: self.tile(g.fmt, gt, gr, true)?,
+        p: self.tile(g.fmt, gt, gr, k, true)?,
         bufs: [a.w, x, mid, a.bias],
         consts: [
             a.cols,
@@ -645,8 +650,8 @@ fn NvDev.pass_jobs(self, p NvPass, embed bool, pos0 int, nt int, head bool) List
             p: self.ps.m["pass att"],
             bufs: [p.q, l.kc, l.vc, p.att],
             consts: [self.nh, self.nkv, pos0, nt],
-            n: (nt + 31) / 32 * self.nh * 128,
-            tg: 128,
+            n: (nt + 31) / 32 * self.nh * 64,
+            tg: 64,
         ))
         self.gemm(l.o, p.att, p.x, nt, true, 1.0, mut js)?
         js.push(self.rms(p.x, l.ln2, p.h, nt))

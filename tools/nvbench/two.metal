@@ -21,6 +21,7 @@
     #define NV_GETB(m, p, o, s, t) coop_load(m, p + (o), s, t);
     #define NV_MUL(c, i, a, pa, sa, b, pb, sb, t) coop_multiply_accumulate(c[i], a, b, c[i]);
     #define NV_PUT(c, i, p, o, s) coop_store(c[i], p + (o), s, 0);
+    #define NV_GETC(c, i, p, o, s) coop_load(c[i], p + (o), s, 0);
     #else
     #define NV_ACCS(c, n) float c[(n) * 8]; for (int z = 0; z < (n) * 8; z++) c[z] = 0.0f;
     #define NV_ZERO(c, n) for (int z = 0; z < (n) * 8; z++) c[z] = 0.0f;
@@ -37,6 +38,8 @@
         }
     #define NV_PUT(c, i, p, o, s) \
         for (int z = 0; z < 8; z++) p[(o) + (int(lane) + 32 * z) / 16 * s + (int(lane) + 32 * z) % 16] = c[(i) * 8 + z];
+    #define NV_GETC(c, i, p, o, s) \
+        for (int z = 0; z < 8; z++) c[(i) * 8 + z] = p[(o) + (int(lane) + 32 * z) / 16 * s + (int(lane) + 32 * z) % 16];
     #endif
 #ifndef NV_K
 #define NV_K 64
