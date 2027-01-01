@@ -526,8 +526,8 @@ parallel-block and plain-MLP decoders through std.gpu.64; `bloom` and the other 
 through std.gpu.65. Learned positions (`gpt2`) are added to the embedding row on the CPU.
 Experts (`TokenLayer.moe`, `std_moe`) take softmax, sigmoid or picked-softmax routing, a
 selection bias, a scale and a shared expert; latent experts, group-limited routing, clamped or
-ungated experts and those weighed before the product stay on the CPU (`std_moe_why` says which),
-as do latent attention and the recurrent families.
+ungated experts and those weighed before the product stay on the CPU (`std_moe_why` says which).
+Latent attention and the recurrent families have their own plan (`hyb`, below).
 
 Checked 2026-12-22 on the device path itself, on Mesa's CPU Vulkan driver (`AIL_GPU_VK_SPLIT=1`,
 which runs the 32-lane kernels there): 10 greedy tokens of a short and a long prompt with `stdf`
@@ -928,6 +928,39 @@ plain decoder path.
 
 ### On the GPU: the recurrent layers
 
+`--gpu-token hyb` ([USAGE.md](USAGE.md#recurrent-and-hybrid-models-on-the-gpu)) runs these models whole on the GPU in single
+precision, prompts in passes of up to 256 tokens. Checked on a cloud x86-64 box with Mesa's lavapipe (`AIL_GPU_VK_SPLIT=1`,
+correctness only), greedy tokens against the CPU's exact mode after a prompt of about 10 tokens (24 written) and one of 200 to
+300 (16 written):
+
+| model | architecture | weights | tokens equal the CPU's |
+|---|---|---|---|
+| Granite 4.0 H 350M | `granitehybrid` | Q4_K_M | yes, both |
+| Falcon-H1 0.5B Instruct | `falcon-h1` | Q4_K_M | yes, both |
+| LFM2 350M | `lfm2` | Q4_K_M | yes, both |
+| Mamba 130M | `mamba` | Q4_K_M | yes, both |
+| RWKV-v7 World 191M | `rwkv7` | Q4_K_M | yes, both |
+| Granite 4.0 H Tiny (64 experts) | `granitehybrid` | Q4_K_M | yes, both |
+| ZAYA1 8B (16 experts) | `zaya1` | Q4_K_M | yes, both (16 tokens) |
+| RWKV 6 World 1.6B | `rwkv6` | Q4_K_M | yes, both |
+| ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, both |
+| Mamba-2 130M | `mamba2` | Q8_0 | yes, both |
+| MiniCPM3 4B (latent attention) | `minicpm3` | Q4_K_M | yes, both |
+| LFM3 1.7B | `lfm3` | Q4_K_M | yes, both |
+| Spark-X 2.5 4B | `spark2_5` | Q4_K_M | yes, both |
+| K2-Horizon 3.7B | `k2-horizon` | Q4_K_M | yes, both |
+| Nanbeige 4.3 3B | `nanbeige` | Q4_K_M | yes, both |
+| Qwen 3.5 0.8B | `qwen35` | Q4_K_M | yes, both |
+| GigaChat 3.1 10B-A1.8B (latent attention, 64 experts) | `deepseek2` | Q4_K_M | yes, both |
+| made by `tools/tiny_gguf.py`, random weights, latent attention and experts in groups | `deepseek2` | F32 | yes, both |
+| made by `tools/tiny_gguf.py`, random weights, 8 experts with a gated shared one | `qwen35moe`, `qwen3next` | F32 | yes, both |
+| made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, `rwkv6`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
+
+`tools/hybcheck.py` compares a model with the CPU on a short prompt, one longer than a pass, four follow-up requests to
+`serve`, and (`--long`) a prompt past the first 4,096 positions.
+
+The rest of this section is about `--gpu-layers exact`.
+
 `--gpu-layers exact` on these models runs each recurrent layer's state update on the GPU
 (`src/llm/grec.ail`, [USAGE.md](USAGE.md)): Mamba's and Mamba 2's convolution, selective scan,
 gate and grouped norm (`mamba`, `mamba2`, `granitehybrid`, `falcon-h1`, `jamba`), LFM2's short
@@ -969,6 +1002,20 @@ RWKV's products on the GPU (`grwkv.ail`, 2026-12-08) were checked on cloud x86-6
 on the rows above that name the matrices: 32 greedy tokens (16 for ARWKV) of both prompts with and
 without the option, and the same with `check.py` and `trace` where the row says so. RWKV plans
 no drafts (`spec.ail`), so its passes are the prompt's and `serve`'s reuse.
+
+### On the GPU: Gemma 4
+
+`--gpu-token gem` ([USAGE.md](USAGE.md#gemma-4-on-the-gpu)) runs Gemma 4's decoders without experts whole on the GPU in single
+precision. Checked as the recurrent layers above (lavapipe, `AIL_GPU_VK_SPLIT=1`, `tools/hybcheck.py --form gem`), greedy tokens
+against the CPU's exact mode:
+
+| model | weights | tokens equal the CPU's |
+|---|---|---|
+| Gemma 4 E2B it | Q4_K_M | short prompt, one longer than a pass, four requests to `serve` |
+| Gemma 3n E2B it | Q4_K_M | short prompt (16 tokens), one of 900 characters (16 tokens) |
+| made by `tools/tiny_gguf.py gemma4`, random weights, a window of 24 | F32 | short prompt, one longer than a pass, one past the first 4,096 positions, four requests to `serve` |
+
+The small model's logits after 20 to 300 tokens are within 0.00002 of the CPU's, as a share of the largest.
 
 ### Hybrids (LFM2, Qwen3-Next, Kimi Linear)
 

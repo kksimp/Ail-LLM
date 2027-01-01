@@ -1,0 +1,290 @@
+use std.env
+use std.gpu
+use std.gpu.kquant
+use std.gpu.quant
+use std.time
+
+# The matrix products of ail-llm's own whole-token GPU plans (gdory.ail, ghyb.ail): matrices in the file's GGUF blocks, in
+# single precision in the GPU's order of sums. One token takes a SIMD-group kernel, a prompt's pass tiles of its tokens.
+
+## A stretch of rows of a matrix in one format, in the file's blocks (`kquant.row_bytes`).
+struct KPart
+    w gpu.Buffer
+    fmt int
+    rows int
+
+struct KMat
+    parts List[KPart]
+    rows int
+    cols int
+
+## A device's kernels for the products of some formats.
+struct KProd
+    ps Map[str, gpu.Pipeline]
+    kq kquant.KQuant
+    ## Metal's tiled products (`quant.gemm_x_pipeline`).
+    tiled bool
+    ## The tile of passes of more than 32 tokens (`AIL_LLM_<plan>_GX`, in the words of `quant.gemm_x_parse`).
+    big quant.GemmX
+    ## A pass's tiled products elsewhere (`quant.gemm_k_pipeline`) by format.
+    gks Map[int, gpu.Pipeline]
+    ## Rows a SIMD group of a token's products makes (`AIL_LLM_<plan>_ROWS`).
+    nr int
+
+fn kp_fail(err gpu.GpuError) Fail
+    Fail(msg: "{err}")
+
+## The kernels for `mats` and for matrices in the formats `more`, or why one has none. `plan` names the plan's settings in the environment.
+fn kprod_open(dev gpu.Device, mats List[QLin], plan str, more List[int] = []) KProd ! Fail
+    metal := not dev.spirv()
+    mut ps := Map[str, gpu.Pipeline]()
+    mut fmts := List[int]()
+    for f in more
+        if not fmts.contains(f)
+            fmts.push(f)
+    for qm in mats
+        f := std_fmt(qm.fmt)
+        if f == 0
+            return Fail(msg: "a matrix in {fmt_name(qm.fmt)}, which has no product there")
+        if kquant.row_bytes(f, qm.cols) == 0
+            return Fail(msg: "a matrix of {qm.cols} columns in {fmt_name(qm.fmt)}")
+        if not fmts.contains(f)
+            fmts.push(f)
+    kq := kquant.open(dev) else err
+        return kp_fail(err)
+    kqs := kq.with_formats(dev, fmts) else err
+        return kp_fail(err)
+    nr := (env.get("AIL_LLM_{plan}_ROWS") else "").to_int() else 2
+    tiled := metal and (env.get("AIL_LLM_{plan}_TILES") else "") != "0"
+    big := quant.gemm_x_parse(env.get("AIL_LLM_{plan}_GX") else KP_BIG)
+    mut gks := Map[int, gpu.Pipeline]()
+    for f in fmts
+        # Its pointers to pointers are Metal's; elsewhere std.gpu.kquant's products of one vector.
+        if metal and (f == 6 or f == 8)
+            for n in [nr, 4]
+                slib := dev.library("#define G3M_FMT {if f == 6 then 3 else 2}\n#define G3M_NT 1\n#define G3M_NR {n}\n#define G3M_XT float\n#define G3M_XT4 float4\n{G3_MV_MSL}") else err
+                    return kp_fail(err)
+                ps["mv {f} {n}"] = slib.pipeline(dev, "g3m_mv") else err
+                    return kp_fail(err)
+        if tiled and quant.gemm_x_block(f) > 0
+            for kind in ["", "res", "xf"]
+                ps["x {f} big {kind}"] = quant.gemm_x_pipeline(dev, kp_kind(big, f, kind)) else err
+                    return kp_fail(err)
+            for bm in KP_TILES
+                for kind in ["", "res", "xf"]
+                    ps["x {f} {bm} {kind}"] = quant.gemm_x_pipeline(
+                        dev,
+                        kp_tile(f, bm, kind),
+                    ) else err
+                        return kp_fail(err)
+        elif not metal and [
+            4, 6, 8,
+        ].contains(f) and (env.get("AIL_LLM_{plan}_TILES") else "") != "0"
+            # A device that cannot make them multiplies token by token.
+            gks[f] = quant.gemm_k_pipeline(dev, f, 32, false) else continue
+    KProd(ps: ps, kq: kqs, tiled: tiled, big: big, gks: gks, nr: nr)
+
+## The tiles of a prompt's products in tokens; the last pass takes the smallest that holds it.
+KP_TILES := [8, 16, 32]
+
+## The tile of `bm` tokens for format `f`: "res" adds the product to what is there, "xf" keeps the activations in single
+## precision (the MLP's squares can pass half's range).
+fn kp_tile(f int, bm int, kind str) quant.GemmX
+    quant.GemmX(
+        bm: bm,
+        bn: if bm == 8 then 32 else 64,
+        bk: if bm == 8 then 64 else 32,
+        wm: if bm <= 16 then 1 else 2,
+        pf: false,
+        res: kind == "res",
+        xf: kind == "xf",
+        fmt: f,
+    )
+
+## The tile of passes of more than 32 tokens. A prompt of 467 tokens of the Q6_K file on an M2: 247 tokens a second, against
+## 190 at 32 64 32, std.gpu.55's own; `nopf`, no loads ahead of the products, makes most of it.
+KP_BIG := "64 64 32 hmma nopf"
+
+## The tile `g` for format `f` and a kind of `kp_tile`.
+fn kp_kind(g quant.GemmX, f int, kind str) quant.GemmX
+    mut o := g
+    o.res = kind == "res"
+    o.xf = kind == "xf"
+    o.hmma = g.hmma and not o.xf
+    o.sgl = g.sgl and o.hmma
+    o.fmt = f
+    o
+
+## The matrices `qs` stacked, neighbours of one format in one buffer. A lone matrix is the file's own pages where the device
+## can map them; a stacked one is a copy, whose pages of the file then leave memory;
+## with `apart` none are stacked.
+fn kmat(dev gpu.Device, m Model, qs List[QLin], apart bool) KMat ! Fail
+    mut parts := List[KPart]()
+    mut rows := 0
+    mut i := 0
+    while i < qs.len()
+        f := std_fmt(qs[i].fmt)
+        rb := kquant.row_bytes(f, qs[i].cols)
+        mut j := i
+        mut n := 0
+        while j < qs.len() and std_fmt(qs[j].fmt) == f and (j == i or not apart)
+            n += qs[j].rows
+            j += 1
+        if j == i + 1
+            w := dev.map_range(m.d, qs[i].woff, n * rb) else err
+                return kp_fail(err)
+            parts.push(KPart(w: w, fmt: f, rows: n))
+        else
+            w := dev.buffer(n * rb) else err
+                return kp_fail(err)
+            mut at := 0
+            for q in qs[i..j]
+                w.put_range(at, m.d, q.woff, q.rows * rb)
+                at += q.rows * rb
+                if m.d_map
+                    fs.drop(m.d, q.woff, q.rows * rb)
+            parts.push(KPart(w: w, fmt: f, rows: n))
+        rows += n
+        i = j
+    KMat(parts: parts, rows: rows, cols: qs[0].cols)
+
+## `out[t * ostride + r] = a[r] . x[t]` for `nt` tokens (`x` from byte `xo` on), added to what is there with `res`; `wide`: `x` can pass
+## half's range.
+fn KProd.prod(
+    self,
+    a KMat,
+    x gpu.Buffer,
+    xo int,
+    out gpu.Buffer,
+    ostride int,
+    nt int,
+    res bool,
+    wide bool,
+) List[gpu.Job]
+    self.prod_at(a, x, xo, out, 0, ostride, nt, res, wide)
+
+## `prod` into `out` from number `to` on.
+fn KProd.prod_at(
+    self,
+    a KMat,
+    x gpu.Buffer,
+    xo int,
+    out gpu.Buffer,
+    to int,
+    ostride int,
+    nt int,
+    res bool,
+    wide bool,
+) List[gpu.Job]
+    mut js := List[gpu.Job]()
+    mut at := to
+    for p in a.parts
+        blk := quant.gemm_x_block(p.fmt)
+        if self.tiled and nt > 1 and blk > 0
+            tile := KP_TILES.find(|t| t >= nt) else 32
+            kind := if res then "res" elif wide then "xf" else ""
+            name := if nt > 32 then "big" else "{tile}"
+            js.push(quant.gemm_x_job_k(
+                self.ps["x {p.fmt} {name} {kind}"],
+                if nt > 32 then kp_kind(self.big, p.fmt, kind) else kp_tile(p.fmt, tile, kind),
+                p.w,
+                p.w,
+                x,
+                x,
+                out,
+                out,
+                p.rows,
+                a.cols,
+                nt,
+                false,
+                ostride,
+                at,
+                [0, 0, 0, xo],
+            ))
+        elif nt > 1 and not res and self.gks.contains(p.fmt)
+            js.push(quant.gemm_k_job(
+                self.gks[p.fmt],
+                p.w,
+                x,
+                x,
+                out,
+                p.rows,
+                a.cols,
+                nt,
+                false,
+                32,
+                ostride,
+                at,
+                [0, 0, 0, xo],
+            ))
+        elif nt == 1 and self.ps.contains("mv {p.fmt} {self.nr}")
+            # The head's many short sums: four rows a group read each number of `x` once.
+            n := if a.rows > 4 * a.cols then 4 else self.nr
+            js.push(gpu.Job(
+                p: self.ps["mv {p.fmt} {n}"],
+                bufs: [p.w, x, out],
+                consts: [
+                    a.cols,
+                    kquant.row_bytes(p.fmt, a.cols),
+                    0,
+                    p.rows,
+                    if res then 1 else 0,
+                    p.rows,
+                ],
+                n: g3_step_n(p.rows, n),
+                tg: 128,
+                offs: [0, xo, 4 * at],
+            ))
+        elif p.fmt == 4 or p.fmt == 6 or res
+            for t in 0..nt
+                mut j := self.kq.part_at(
+                    p.fmt,
+                    p.w,
+                    x,
+                    false,
+                    out,
+                    res,
+                    out,
+                    p.rows,
+                    a.cols,
+                    t * ostride + at,
+                )
+                j.offs = [0, xo + 4 * t * a.cols]
+                js.push(j)
+        else
+            mut j := self.kq.block_at(
+                p.fmt,
+                p.w,
+                x,
+                false,
+                out,
+                false,
+                out,
+                p.rows,
+                a.cols,
+                at,
+                nt,
+                ostride,
+            )
+            j.offs = [0, xo]
+            js.push(j)
+        at += p.rows
+    js
+
+## `AIL_LLM_<plan>_PROF=1`: each job alone, and each kind's time on standard error.
+fn own_profile(dev gpu.Device, plan str, js List[gpu.Job], ns List[str], pos int, nt int) ! Fail
+    mut us := Map[str, int]()
+    mut count := Map[str, int]()
+    mut order := List[str]()
+    for i, j in js.enumerate()
+        t0 := time.mono_ns()
+        dev.run_all([j]) else err
+            return Fail(msg: "{ns[i]}: {err}")
+        if not us.contains(ns[i])
+            order.push(ns[i])
+        us[ns[i]] = (us.get(ns[i]) else 0) + (time.mono_ns() - t0) / 1000
+        count[ns[i]] = (count.get(ns[i]) else 0) + 1
+    mut line := "{plan} prof: {nt} tok at {pos}, {js.len()} jobs:"
+    for k in order
+        line = "{line} {k} {us.get(k) else 0}us/{count.get(k) else 0}"
+    io.eprint(line)

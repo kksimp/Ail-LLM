@@ -1,0 +1,384 @@
+use std.gpu
+
+# RWKV 6 (rwkv.ail) on the plan of ghyb.ail, beside RWKV 7 (ghyb_rwkv.ail): the token shift's mixes take a LoRA's numbers, the
+# heads' matrices only fade and add, and both mixes end in a gate that is a product of its own.
+
+## What a layer of RWKV 6 has beside `HybRwkv`'s (there `lerp` holds the five mixes, `w1`, `w2` and `bias` the decays' LoRA,
+## `kw` the bonus for the token itself).
+struct HybRwkv6
+    ## The shift before the mixes' LoRA, its first matrix, and the five second ones, one under the other.
+    lerp_x gpu.Buffer
+    m1 gpu.Buffer
+    m2 gpu.Buffer
+    rows int
+    gate KMat
+    c_r KMat
+    ## Whether the residual is halved after the layer.
+    half bool
+
+HYB_RWKV6_KERNELS := ["lerp6", "tanh6", "mix6", "decay6", "wkv6", "out6", "gate6", "half6"]
+
+## Why the plan cannot run the RWKV 6 `r` of `m`, or "".
+fn hyb_rwkv6_why(m Model, r Rwkv) str
+    if r.qrwkv or r.mlp
+        return "RWKV 6 in a Qwen 2 model is not in the plan"
+    dim := m.cfg.dim
+    for l in r.layers
+        if l.gn.len() != dim
+            or l.gnb.len() != dim
+            or l.lerp.len() != 5 * dim
+            or l.lerp_x.len() != dim
+            or l.first.len() != dim
+            or l.w1.q.rows % 5 != 0
+            or l.ln1b.is_empty()
+            return "a layer's norm or token shift has another shape"
+    ""
+
+fn hyb_rwkv6(dev gpu.Device, m Model, r Rwkv, l RwkvLayer, li int, apart bool) HybRwkv ! Fail
+    n := l.dw1.q.rows
+    HybRwkv(
+        lnb: fbuf(dev, l.ln1b)?,
+        ln2b: fbuf(dev, l.ln2b)?,
+        lerp: fbuf(dev, l.lerp)?,
+        r: kmat(dev, m, [l.r], apart)?,
+        k: kmat(dev, m, [l.k], apart)?,
+        v: kmat(dev, m, [l.v], apart)?,
+        w1: hyb_halves(dev, m, [l.dw1.q])?,
+        w2: hyb_halves(dev, m, [l.dw2.q])?,
+        bias: fbuf(dev, l.w0)?,
+        ends: [n, n, n, n],
+        kw: fbuf(dev, l.first)?,
+        gn: fbuf(dev, l.gn.concat(l.gnb))?,
+        gated: true,
+        c_lerp: fbuf(dev, l.c_lerp_k.concat(l.c_lerp_r))?,
+        c_k: kmat(dev, m, [l.c_k], apart)?,
+        c_v: kmat(dev, m, [l.c_v], apart)?,
+        v6: HybRwkv6(
+            lerp_x: fbuf(dev, l.lerp_x)?,
+            m1: hyb_halves(dev, m, [l.w1.q])?,
+            m2: hyb_halves(dev, m, [w.q for w in l.w2s])?,
+            rows: l.w1.q.rows,
+            gate: kmat(dev, m, [l.gate], apart)?,
+            c_r: kmat(dev, m, [l.c_r], apart)?,
+            half: r.rescale > 0 and (li + 1) % r.rescale == 0,
+        ),
+    )
+
+## The time mix of `nt` tokens whose normed inputs `h` holds, into the residual.
+fn HybDev.time_mix6_jobs(
+    self,
+    w HybRwkv,
+    u HybRwkv6,
+    o KMat,
+    z HybMix,
+    st DevState,
+    nt int,
+    mut js HybJobs,
+)
+    n := self.dim
+    hs := self.hd
+    row := 4 * nt * n
+    js.add("shift", [
+        gpu.Job(
+            p: self.ps["lerp6"],
+            bufs: [self.h, st.s0, u.lerp_x, z.l2],
+            consts: [n, nt],
+            n: nt * n,
+        ),
+        gpu.Job(
+            p: self.ps["tanh6"],
+            bufs: [u.m1, z.l2, z.l1],
+            consts: [n, nt, u.rows],
+            n: nt * u.rows * 32,
+            tg: 32,
+        ),
+        gpu.Job(
+            p: self.ps["mix6"],
+            bufs: [self.h, st.s0, w.lerp, u.m2, z.l1, z.sh],
+            consts: [n, nt, u.rows / 5],
+            n: n,
+        ),
+    ])
+    # The mixes are the decays', key's, value's, receptance's and gate's.
+    for i, a in [w.r, w.k, w.v].enumerate()
+        js.add("rkv", self.kp.prod_at(
+            a,
+            z.sh,
+            [3, 1, 2][i] * row,
+            self.raw,
+            i * nt * n,
+            n,
+            nt,
+            false,
+            false,
+        ))
+    js.add("rkv", self.kp.prod(u.gate, z.sh, 4 * row, z.m, n, nt, false, false))
+    js.add("lora", [
+        gpu.Job(
+            p: self.ps["tanh6"],
+            bufs: [w.w1, z.sh, z.l1],
+            consts: [n, nt, w.ends[0]],
+            n: nt * w.ends[0] * 32,
+            tg: 32,
+        ),
+        gpu.Job(
+            p: self.ps["decay6"],
+            bufs: [w.w2, z.l1, w.bias, z.l2],
+            consts: [n, nt, w.ends[0]],
+            n: nt * n,
+        ),
+    ])
+    js.add("wkv", [gpu.Job(
+        p: self.ps["wkv6"],
+        bufs: [self.raw, z.l2, w.kw, st.s1, self.o],
+        consts: [n, nt, hs],
+        n: n / 4 * 32,
+        tg: 128,
+    )])
+    js.add("wkv out", [gpu.Job(
+        p: self.ps["out6"],
+        bufs: [self.o, z.m, w.gn else self.ones, self.o2],
+        consts: [n, hs],
+        n: nt * n,
+        tg: hs,
+    )])
+    js.add("wkv prod", self.kp.prod(o, self.o2, 0, self.y, n, nt, false, false))
+    js.hold(self.join(nt))
+
+## The channel mix of `nt` tokens whose normed inputs `h` holds, into the residual.
+fn HybDev.channel_mix6_jobs(
+    self,
+    w HybRwkv,
+    u HybRwkv6,
+    z HybMix,
+    st DevState,
+    nt int,
+    mut js HybJobs,
+)
+    lerp := w.c_lerp else return
+    ck := w.c_k else return
+    cv := w.c_v else return
+    n := nt * self.dim
+    js.add("shift", [self.shift(z, st, 4 * self.dim, lerp, 2, nt)])
+    js.add("channel k", self.kp.prod(ck, z.sh, 0, self.ga, ck.rows, nt, false, false))
+    js.add("channel r", self.kp.prod(u.c_r, z.sh, 4 * n, self.o2, self.dim, nt, false, false))
+    js.add("relu", [self.each("relusq", [self.ga], [], nt * ck.rows)])
+    # Squares can pass half's range.
+    js.add("channel v", self.kp.prod(cv, self.ga, 0, self.y, self.dim, nt, false, true))
+    js.add("gate", [self.each("gate6", [self.y, self.o2], [], n)])
+    js.hold(self.join(nt))
+    if u.half
+        js.add("half", [self.each("half6", [self.x], [], n)])
+
+HYB_RWKV6_MSL := """
+
+    // x + (the token before - x) * lerp; hist the token before these, left as it is for hyb_mix6.
+    kernel void hyb_lerp6(device const float *x [[buffer(0)]], device const float *hist [[buffer(1)]],
+        device const float *lerp [[buffer(2)]], device float *out [[buffer(3)]], constant int &n [[buffer(4)]],
+        constant int &nt [[buffer(5)]], uint tid [[thread_position_in_grid]]) \{
+        int e = int(tid);
+        if (e >= nt * n) return;
+        float v = x[e];
+        float p = e < n ? hist[e] : x[e - n];
+        out[e] = v + (p - v) * lerp[e % n];
+    }
+
+    // The tanh of R rows times each token. A SIMD group a row and token, four columns a lane at a time.
+    kernel void hyb_tanh6(device const half4 *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &R [[buffer(5)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int e = int(tid) / 32;
+        if (e >= nt * R) return;
+        int n4 = n / 4;
+        device const half4 *wp = w + long(e % R) * long(n4);
+        device const float4 *xp = x + long(e / R) * long(n4);
+        float s = 0.0f;
+        for (int c = int(lane); c < n4; c += 32) s += dot(float4(wp[c]), xp[c]);
+        s = simd_sum(s);
+        if (lane == 0) out[e] = tanh(s);
+    }
+
+    // The five mixes x + (the token before - x) * (lerp + its LoRA's), mix j's nt tokens from j * nt * n on, each of K inner numbers
+    // of its own; the last token stays in hist. A thread a feature.
+    kernel void hyb_mix6(device const float *x [[buffer(0)]], device float *hist [[buffer(1)]], device const float *lerp [[buffer(2)]],
+        device const half *w [[buffer(3)]], device const float *z [[buffer(4)]], device float *out [[buffer(5)]],
+        constant int &n [[buffer(6)]], constant int &nt [[buffer(7)]], constant int &K [[buffer(8)]],
+        uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid);
+        if (i >= n) return;
+        float p0 = hist[i];
+        for (int j = 0; j < 5; j++) \{
+            float l = lerp[j * n + i];
+            float p = p0;
+            device const half *wp = w + (long(j) * long(n) + long(i)) * long(K);
+            device float *o = out + long(j) * long(nt) * long(n) + long(i);
+            for (int t = 0; t < nt; t++) \{
+                device const float *zp = z + (long(t) * 5 + long(j)) * long(K);
+                float v = x[long(t) * long(n) + long(i)];
+                float s = l;
+                for (int c = 0; c < K; c++) s += float(wp[c]) * zp[c];
+                o[long(t) * long(n)] = v + (p - v) * s;
+                p = v;
+            }
+        }
+        hist[i] = x[long(nt - 1) * long(n) + long(i)];
+    }
+
+    // Each feature's decay: exp(-exp(b + the LoRA's)).
+    kernel void hyb_decay6(device const half *w [[buffer(0)]], device const float *z [[buffer(1)]], device const float *b [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &nt [[buffer(5)]], constant int &K [[buffer(6)]],
+        uint tid [[thread_position_in_grid]]) \{
+        int e = int(tid);
+        if (e >= nt * n) return;
+        int i = e % n;
+        device const half *wp = w + long(i) * long(K);
+        device const float *zp = z + long(e / n) * long(K);
+        float s = b[i];
+        for (int c = 0; c < K; c++) s += float(wp[c]) * zp[c];
+        out[e] = exp(-exp(s));
+    }
+
+    // RWKV 6's wkv: a SIMD group four values v of a head, each lane HY_W of the keys' numbers in registers for all tokens. A token:
+    // y = (S + u * k * v) . r; S = S * w + k * v. q: the receptance, key and value of nt tokens, one after the other.
+    kernel void hyb_wkv6(device const float *q [[buffer(0)]], device const float *L [[buffer(1)]], device const float *u [[buffer(2)]],
+        device float *S [[buffer(3)]], device float *o [[buffer(4)]], constant int &n [[buffer(5)]], constant int &nt [[buffer(6)]],
+        constant int &hs [[buffer(7)]], uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int row = int(tid) / 32 * 4;
+        if (row >= n) return;
+        int b = row / hs * hs + int(lane);
+        long block = long(nt) * long(n);
+        device float *S0 = S + long(row) * long(hs) + long(lane);
+        float4 s[HY_W];
+        for (int p = 0; p < HY_W; p++) s[p] = float4(S0[32 * p], S0[hs + 32 * p], S0[2 * hs + 32 * p], S0[3 * hs + 32 * p]);
+        for (int tt = 0; tt < nt; tt++) \{
+            device const float *rp = q + long(tt) * long(n) + long(b);
+            device const float *kp = rp + block;
+            device const float *lp = L + long(tt) * long(n) + long(b);
+            device const float *vp = q + 2 * block + long(tt) * long(n) + long(row);
+            float4 v = float4(vp[0], vp[1], vp[2], vp[3]);
+            float4 y = float4(0.0f);
+            for (int p = 0; p < HY_W; p++) \{
+                int j = 32 * p;
+                float4 kv = v * kp[j];
+                y += (s[p] + kv * u[b + j]) * rp[j];
+                s[p] = s[p] * lp[j] + kv;
+            }
+            float y0 = simd_sum(y.x);
+            float y1 = simd_sum(y.y);
+            float y2 = simd_sum(y.z);
+            float y3 = simd_sum(y.w);
+            if (lane == 0) \{
+                device float *op = o + long(tt) * long(n) + long(row);
+                op[0] = y0;
+                op[1] = y1;
+                op[2] = y2;
+                op[3] = y3;
+            }
+        }
+        for (int p = 0; p < HY_W; p++) \{
+            S0[32 * p] = s[p].x;
+            S0[hs + 32 * p] = s[p].y;
+            S0[2 * hs + 32 * p] = s[p].z;
+            S0[3 * hs + 32 * p] = s[p].w;
+        }
+    }
+
+    // Each head of o through its LayerNorm (g: the weights, then the biases), times the SiLU of z. A threadgroup of hs a head and
+    // token.
+    kernel void hyb_out6(device const float *o [[buffer(0)]], device const float *z [[buffer(1)]], device const float *g [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &hs [[buffer(5)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        threadgroup float sv[8];
+        long at = long(gid) * long(hs) + long(t);
+        int i = int(at % long(n));
+        float y = o[at];
+        sh[sg] = simd_sum(y);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int j = 0; j < hs / 32; j++) a += sh[j];
+        y -= a / float(hs);
+        sv[sg] = simd_sum(y * y);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        a = 0.0f;
+        for (int j = 0; j < hs / 32; j++) a += sv[j];
+        y = y * rsqrt(a / float(hs) + 0.00064f) * g[i] + g[n + i];
+        out[at] = y * z[at] * hr_sigmoid(z[at]);
+    }
+
+    kernel void hyb_gate6(device float *y [[buffer(0)]], device const float *z [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint tid [[thread_position_in_grid]]) \{
+        if (int(tid) < n) y[tid] *= hr_sigmoid(z[tid]);
+    }
+
+    kernel void hyb_half6(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint tid [[thread_position_in_grid]]) \{
+        if (int(tid) < n) x[tid] *= 0.5f;
+    }
+"""
+
+## RWKV 6's wkv and the heads' norm and gate, in passes of three tokens, one and four that go on from each other's state, against
+## the processor's own (`wkv6_tok`, `rwkv_group_norm`).
+@needs(fs) @test fn a_wkv6_step_is_its_definition()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    assert(hyb_wkv6_far(dev)? < 1e-3)
+
+fn hyb_wkv6_far(dev gpu.Device) float ! Fail
+    n := 64
+    hs := 32
+    lib := dev.library("#define HY_W 1\n{HYB_RWKV_MSL}{HYB_RWKV6_MSL}") else err
+        return hyb_fail(err)
+    step := lib.pipeline(dev, "hyb_wkv6") else err
+        return hyb_fail(err)
+    end := lib.pipeline(dev, "hyb_out6") else err
+        return hyb_fail(err)
+    u := q35_noise(n, 1)
+    g := q35_noise(2 * n, 2)
+    state := hyb_zeros(dev, n * hs)?
+    o := hyb_zeros(dev, 4 * n)?
+    out := hyb_zeros(dev, 4 * n)?
+    mut s := [[0.0 for _i in 0..hs * hs] for _h in 0..2]
+    mut far := 0.0
+    for nt in [3, 1, 4]
+        q := q35_noise(3 * nt * n, 10 + nt)
+        w := [sigmoid(v) for v in q35_noise(nt * n, 20 + nt)]
+        z := q35_noise(nt * n, 30 + nt)
+        mut want := List[float]()
+        for t in 0..nt
+            part := |j int| q[(j * nt + t) * n..(j * nt + t + 1) * n]
+            mut ys := List[float]()
+            for h in 0..2
+                mut y := [0.0 for _i in 0..hs]
+                wkv6_tok(
+                    mut s[h],
+                    mut y,
+                    part(0),
+                    w[t * n..(t + 1) * n],
+                    part(1),
+                    part(2),
+                    u,
+                    h * hs,
+                )
+                b := h * hs
+                ys.extend(layer_norm(y, g[b..b + hs], g[n + b..n + b + hs], 0.00064))
+            want.extend(tm6_gate(ys, z[t * n..(t + 1) * n], false))
+        hyb_test_run(dev, [
+            gpu.Job(
+                p: step,
+                bufs: [fbuf(dev, q)?, fbuf(dev, w)?, fbuf(dev, u)?, state, o],
+                consts: [n, nt, hs],
+                n: n / 4 * 32,
+                tg: 128,
+            ),
+            gpu.Job(
+                p: end,
+                bufs: [o, fbuf(dev, z)?, fbuf(dev, g)?, out],
+                consts: [n, hs],
+                n: nt * n,
+                tg: hs,
+            ),
+        ])?
+        far = far.max(q35_far(want, out.read_f32(nt * n)))
+    far

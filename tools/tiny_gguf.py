@@ -5,7 +5,7 @@ machine. Its weights are random F32 numbers and its text is noise; only the arit
 being checked. The tokenizer is copied from another GGUF file's metadata (tools/vocab_head.py makes
 one from the first bytes of a model too big to download).
 
-    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...] [--experts F16|BF16|Q8_0]
+    tools/tiny_gguf.py ARCH OUT.gguf VOCAB_FROM.gguf [--seed N] [--size KEY=N,...] [--experts F16|BF16|Q8_0|Q4_0]
 
 --experts stores the routed experts' matrices (`*_exps`) in that type instead of F32 (the
 float-expert rows of tools/prefixcheck.py).
@@ -200,6 +200,15 @@ SPECS = {
     "clover_moe": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, norm=True,
                        rope=8, extra={"full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.state_size": 16,
                                       "ssm.group_count": 2, "ssm.time_step_rank": 4, "ssm.inner_size": 64}),
+    # Qwen 3.5 and 3.6 with experts, and Qwen3-Next: gated delta nets on three of four layers, gated queries on the
+    # fourth, a gated shared expert; Qwen3-Next's value heads read their key heads in another order.
+    "qwen35moe": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, rope=8,
+                      extra={"full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.state_size": 16,
+                             "ssm.group_count": 2, "ssm.time_step_rank": 4, "ssm.inner_size": 64,
+                             "rope.dimension_sections": [2, 1, 1, 0]}),
+    "qwen3next": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, rope=8,
+                      extra={"ssm.conv_kernel": 4, "ssm.state_size": 16, "ssm.group_count": 2,
+                             "ssm.time_step_rank": 4, "ssm.inner_size": 64}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -213,6 +222,12 @@ def main():
         return encoder(arch, out, vocab_from, seed)
     if arch in ("rwkv7", "arwkv7"):
         return rwkv7(arch, out, vocab_from, seed)
+    if arch == "gemma4":
+        return gemma4(out, vocab_from, seed)
+    if arch == "rwkv6":
+        return rwkv6(out, vocab_from, seed)
+    if arch in ("nemotron_h", "falcon_mamba", "granitehybrid", "lfm2moe"):
+        return mambas(arch, out, vocab_from, seed)
     if arch == "sensenova_loop":
         return snloop(out, vocab_from, seed, "--fixed" in sys.argv)
     if arch in ("quokka", "mallard"):
@@ -239,6 +254,10 @@ def main():
         for kv in sys.argv[sys.argv.index("--size") + 1].split(","):
             key, v = kv.split("=")
             s[key] = int(v)
+    # --delta H: the delta nets' heads of H numbers in place of 16.
+    if "--delta" in sys.argv:
+        h = int(sys.argv[sys.argv.index("--delta") + 1])
+        s["extra"] = dict(s["extra"], **{"ssm.state_size": h, "ssm.inner_size": 4 * h})
     rng = np.random.default_rng(seed)
     src = gguf.GGUFReader(vocab_from)
     vocab = len(src.fields["tokenizer.ggml.tokens"].data)
@@ -353,15 +372,20 @@ def main():
             t(f"{p}.attn_norm.bias", dim, sd=0.1)
         if s["gdn"] and (i + 1) % s["gdn"] != 0:
             # A gated delta net (llama.cpp's Qwen3.5 tensors): 2 key heads, 4 value heads of 16.
-            gk, gv, gh, gc = 2, 4, 16, 4
+            gk, gv, gh, gc = 2, 4, s["extra"]["ssm.state_size"], 4
             cd = 2 * gk * gh + gv * gh
             t(f"{p}.attn_qkv.weight", cd, dim)
             t(f"{p}.attn_gate.weight", gv * gh, dim)
             t(f"{p}.ssm_conv1d.weight", cd, gc, sd=0.5)
             t(f"{p}.ssm_dt.bias", gv, sd=0.5)
             w.add_tensor(f"{p}.ssm_a", (-np.abs(1.0 + 0.5 * rng.standard_normal(gv))).astype(np.float32))
-            t(f"{p}.ssm_beta.weight", gv, dim)
-            t(f"{p}.ssm_alpha.weight", gv, dim)
+            if arch == "qwen3next":
+                t(f"{p}.ssm_ba.weight", 2 * gv, dim)
+            elif arch == "qwen35moe":
+                t(f"{p}.ssm_beta_alpha.weight", 2 * gv, dim)
+            else:
+                t(f"{p}.ssm_beta.weight", gv, dim)
+                t(f"{p}.ssm_alpha.weight", gv, dim)
             t(f"{p}.ssm_norm.weight", gh, one=True)
             t(f"{p}.ssm_out.weight", dim, gv * gh)
         elif s["dots3"]:
@@ -662,9 +686,16 @@ class Tiny:
         for name, v in settings.items():
             self.w.add_key_value(f"{self.arch}.{name.replace('__', '.')}", v, kind(v))
 
-    def t(self, name, *shape, one=False):
+    def t(self, name, *shape, one=False, size=1.0):
         a = self.rng.standard_normal(shape)
-        self.w.add_tensor(name, (1.0 + 0.1 * a if one else a / np.sqrt(shape[-1])).astype(np.float32))
+        a = (size * (1.0 + 0.1 * a) if one else a / np.sqrt(shape[-1])).astype(np.float32)
+        if "--experts" in sys.argv and "_exps" in name:
+            from gguf import quants
+            qt = getattr(gguf.GGMLQuantizationType, sys.argv[sys.argv.index("--experts") + 1])
+            q = quants.quantize(a, qt)
+            self.w.add_tensor(name, q, raw_shape=q.shape, raw_dtype=qt)
+            return
+        self.w.add_tensor(name, a)
 
     def end(self):
         self.w.write_header_to_file()
@@ -780,6 +811,150 @@ def rwkv7(arch, out, vocab_from, seed):
             f.t(f"{p}.channel_mix_lerp_k.weight", 1, 1, dim)
             f.t(f"{p}.channel_mix_key.weight", ffn, dim)
             f.t(f"{p}.channel_mix_value.weight", dim, ffn)
+    f.end()
+
+
+def gemma4(out, vocab_from, seed):
+    """Gemma 4's small decoders: 6 layers, window, window, global, then a window and two global ones that share the caches of the
+    layers before, 64 wide, 4 heads of 64 (32 in the window layers) with 2 of keys (norms of 0.3: at 1 the scores of random heads
+    are so far apart that a rounding changes the text), a window of 24, per-layer inputs of 32."""
+    f = Tiny("gemma4", out, vocab_from, seed)
+    dim, nh, nkv, pl, nl, swa = 64, 4, 2, 32, 6, [True, True, False, True, False, False]
+    f.k(context_length=32768, embedding_length=dim, block_count=nl, attention__head_count=nh, attention__head_count_kv=nkv,
+        rope__freq_base=1000000.0, rope__freq_base_swa=10000.0, attention__layer_norm_rms_epsilon=1e-6, attention__key_length=64,
+        attention__value_length=64, attention__key_length_swa=32, attention__value_length_swa=32, final_logit_softcapping=30.0,
+        attention__sliding_window=24, attention__shared_kv_layers=3, embedding_length_per_layer_input=pl,
+        rope__dimension_count=64, rope__dimension_count_swa=32)
+    f.w.add_array("gemma4.feed_forward_length", [96] * 3 + [160] * 3)
+    f.w.add_array("gemma4.attention.sliding_window_pattern", swa)
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output_norm.weight", dim, one=True)
+    f.t("rope_freqs.weight", 32, one=True)
+    f.t("per_layer_token_embd.weight", f.vocab, nl * pl)
+    f.t("per_layer_model_proj.weight", nl * pl, dim)
+    f.t("per_layer_proj_norm.weight", pl, one=True)
+    for i, w in enumerate(swa):
+        p, hd, ffn = f"blk.{i}", 32 if w else 64, 96 if i < 3 else 160
+        for name in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm", "post_norm"):
+            f.t(f"{p}.{name}.weight", dim, one=True)
+        for name in ("attn_q_norm", "attn_k_norm"):
+            f.t(f"{p}.{name}.weight", hd, one=True, size=0.3)
+        f.t(f"{p}.layer_output_scale.weight", 1, one=True)
+        f.t(f"{p}.attn_q.weight", nh * hd, dim)
+        f.t(f"{p}.attn_k.weight", nkv * hd, dim)
+        f.t(f"{p}.attn_v.weight", nkv * hd, dim)
+        f.t(f"{p}.attn_output.weight", dim, nh * hd)
+        f.t(f"{p}.ffn_gate.weight", ffn, dim)
+        f.t(f"{p}.ffn_up.weight", ffn, dim)
+        f.t(f"{p}.ffn_down.weight", dim, ffn)
+        f.t(f"{p}.inp_gate.weight", pl, dim)
+        f.t(f"{p}.proj.weight", dim, pl)
+    f.end()
+
+
+def rwkv6(out, vocab_from, seed):
+    """RWKV 6: 3 layers, 64 wide, heads of 32, LoRAs of 8, the residual halved after every second layer. VOCAB_FROM is an RWKV file."""
+    f = Tiny("rwkv6", out, vocab_from, seed)
+    dim, r, ffn = 64, 8, 96
+    f.k(context_length=32768, embedding_length=dim, block_count=3, attention__layer_norm_epsilon=1e-5, wkv__head_size=32,
+        rescale_every_n_layers=2, time_mix_extra_dim=r, time_decay_extra_dim=r, feed_forward_length=ffn, attention__head_count=0)
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output.weight", f.vocab, dim)
+    for name in ("token_embd_norm", "output_norm"):
+        f.t(f"{name}.weight", dim, one=True)
+        f.t(f"{name}.bias", dim)
+    for i in range(3):
+        p = f"blk.{i}"
+        for name in ("attn_norm", "attn_norm_2", "time_mix_ln"):
+            f.t(f"{p}.{name}.weight", dim, one=True)
+            f.t(f"{p}.{name}.bias", dim)
+        for name in ("time_mix_lerp_x", "channel_mix_lerp_k", "channel_mix_lerp_r", "time_mix_first", "time_mix_decay"):
+            f.t(f"{p}.{name}.weight", dim, one=True)
+        f.t(f"{p}.time_mix_lerp_fused.weight", 5 * dim, one=True)
+        f.t(f"{p}.time_mix_w1.weight", 5 * r, dim)
+        f.t(f"{p}.time_mix_w2.weight", 5, dim, r)
+        f.t(f"{p}.time_mix_decay_w1.weight", r, dim)
+        f.t(f"{p}.time_mix_decay_w2.weight", dim, r)
+        for name in ("key", "value", "receptance", "gate", "output"):
+            f.t(f"{p}.time_mix_{name}.weight", dim, dim)
+        f.t(f"{p}.channel_mix_key.weight", ffn, dim)
+        f.t(f"{p}.channel_mix_value.weight", dim, ffn)
+        f.t(f"{p}.channel_mix_receptance.weight", dim, dim)
+    f.end()
+
+
+def mambas(arch, out, vocab_from, seed):
+    """Nemotron-H: a Mamba 2 mixer, a ReLU squared MLP, attention, a mixer and an MLP, 64 wide, 8 heads of 16 in 2 groups,
+    32 state numbers. Falcon Mamba (`mamba` with normed time steps, B and C): 2 mixers, 16 state numbers. Granite 4.0 H and LFM2
+    (short convolutions of 3) with 8 experts, 3 used, and Granite's shared expert, after each mixer or attention."""
+    v2, gran, lfm = arch in ("nemotron_h", "granitehybrid"), arch == "granitehybrid", arch == "lfm2moe"
+    f = Tiny("mamba" if arch == "falcon_mamba" else arch, out, vocab_from, seed)
+    dim, di, ds, rank, ng, nh, nkv, hd, ffn = 64, 128, 32 if v2 else 16, 8 if v2 else 4, 2 if v2 else 1, 4, 2, 32, 96
+    kinds = {"nemotron_h": "MFAMF", "granitehybrid": "MAM", "lfm2moe": "CAC"}.get(arch, "MM")
+    f.k(context_length=32768, embedding_length=dim, block_count=len(kinds), attention__layer_norm_rms_epsilon=1e-5,
+        rope__freq_base=10000.0)
+    if not lfm:
+        f.k(ssm__conv_kernel=4, ssm__inner_size=di, ssm__state_size=ds, ssm__time_step_rank=rank)
+    if gran or lfm:
+        f.k(expert_count=8, expert_used_count=3, expert_feed_forward_length=32, expert_shared_feed_forward_length=ffn)
+    if gran:
+        f.k(attention__scale=0.05, embedding_scale=3.0, residual_scale=0.3, logit_scale=2.0, rope__scaling__finetuned=False)
+    if lfm:
+        f.k(shortconv__l_cache=3, leading_dense_block_count=1, expert_gating_func=2)
+    if v2 or lfm:
+        f.k(ssm__group_count=ng, attention__head_count=nh, attention__key_length=hd, attention__value_length=hd)
+        for name, xs in (("attention.head_count_kv", [nkv * (c == "A") for c in kinds]), ("feed_forward_length", [ffn * (c == "F" or gran or lfm) for c in kinds])):
+            f.w.add_key_value(f"{arch}.{name}", xs, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT32)
+    else:
+        f.k(ssm__dt_b_c_rms=True, feed_forward_length=0, attention__head_count=0)
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output.weight", f.vocab, dim)
+    f.t("token_embd_norm.weight" if lfm else "output_norm.weight", dim, one=True)
+    for i, c in enumerate(kinds):
+        p = f"blk.{i}"
+        f.t(f"{p}.attn_norm.weight", dim, one=True)
+        if gran or lfm:
+            f.t(f"{p}.ffn_norm.weight", dim, one=True)
+            if lfm and i == 0:
+                names = [("gate", ""), ("up", ""), ("down", "")]
+            else:
+                f.t(f"{p}.ffn_gate_inp.weight", 8, dim)
+                for n in "gate", "up":
+                    f.t(f"{p}.ffn_{n}_exps.weight", 8, 32, dim)
+                f.t(f"{p}.ffn_down_exps.weight", 8, dim, 32)
+                if lfm:
+                    f.t(f"{p}.exp_probs_b.bias", 8)
+                names = [("gate", "_shexp"), ("up", "_shexp"), ("down", "_shexp")] if gran else []
+            for n, tail in names:
+                f.t(f"{p}.ffn_{n}{tail}.weight", *((dim, ffn) if n == "down" else (ffn, dim)))
+        if c == "C":
+            f.t(f"{p}.shortconv.in_proj.weight", 3 * dim, dim)
+            f.t(f"{p}.shortconv.out_proj.weight", dim, dim)
+            f.t(f"{p}.shortconv.conv.weight", dim, 3)
+        elif c == "F":
+            f.t(f"{p}.ffn_up.weight", ffn, dim)
+            f.t(f"{p}.ffn_down.weight", dim, ffn)
+        elif c == "A":
+            for n, r in ("q", nh), ("k", nkv), ("v", nkv):
+                f.t(f"{p}.attn_{n}.weight", r * hd, dim)
+                if lfm and n != "v":
+                    f.t(f"{p}.attn_{n}_norm.weight", hd, one=True)
+            f.t(f"{p}.attn_output.weight", dim, nh * hd)
+        else:
+            ch = di + 2 * ng * ds if v2 else di
+            f.t(f"{p}.ssm_in.weight", 2 * di + (2 * ng * ds + rank if v2 else 0), dim)
+            f.t(f"{p}.ssm_out.weight", dim, di)
+            f.t(f"{p}.ssm_conv1d.weight", ch, *([1] if v2 else []), 4)
+            f.t(f"{p}.ssm_conv1d.bias", ch)
+            f.w.add_tensor(f"{p}.ssm_a", -np.exp(f.rng.standard_normal((rank,) if v2 else (di, ds))).astype(np.float32))
+            f.t(f"{p}.ssm_d", rank if v2 else di, one=True)
+            if v2:
+                f.t(f"{p}.ssm_norm.weight", ng, di // ng, one=True)
+                f.t(f"{p}.ssm_dt.bias", rank)
+            else:
+                f.t(f"{p}.ssm_x.weight", rank + 2 * ds, di)
+                f.t(f"{p}.ssm_dt.weight", di, rank)
+                f.t(f"{p}.ssm_dt.bias", di)
     f.end()
 
 

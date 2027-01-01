@@ -1,0 +1,299 @@
+use std.gpu
+use std.gpu.kquant
+
+# The mixtures of experts of the recurrent and hybrid models (Granite 4.0 H Tiny, LFM2's, Jamba) on the plan of ghyb.ail, by
+# AIL's std.gpu.62: a token's picked experts at once, a prompt's tokens by expert on Metal. A shared expert is the layer's own
+# MLP (`HybLayer.gate`), which joins the residual after them.
+
+## A layer's experts on the device (`Moe`), their stacked matrices as the file holds them.
+struct HybMoe
+    shape kquant.ExpertShape
+    router KMat
+    gate KMat
+    up KMat
+    down KMat
+    sel gpu.Buffer?
+    ## `hyb_pick`'s constants where AIL's pick does not know the router (groups, `sqrt(softplus)`, a bias on the logits); else empty.
+    own List[int]
+
+## The kernels for the experts' formats, and the buffers between the jobs for a pass's tokens.
+struct HybExperts
+    ks kquant.Experts
+    lg gpu.Buffer
+    ids gpu.Buffer
+    wt gpu.Buffer
+    a gpu.Buffer
+
+## Why the plan cannot run the experts of layer `l`, or "".
+fn hyb_moe_why(m Model, l Layer) str
+    if why := nonempty(std_moe_why(m.cfg, l, own: true))
+        return "{why} not in the plan"
+    if mo := l.moe
+        if mo.router_raw
+            or not mo.res_norm.is_empty()
+            or not mo.exp_scale.is_empty()
+            return "a router of the layer's input and experts' scales are not in the plan"
+        if mo.dpad != 0
+            or not mo.xo.is_empty()
+            or mo.xin != none
+            or mo.xdn != none
+            or mo.shdn != none
+            return "the experts are not as a GGUF file has them"
+        if not mo.router.bias.is_empty() or [
+            mo.gate,
+            mo.up,
+            mo.down,
+        ].concat(mo.sh).any(|q| not q.bias.is_empty())
+            return "a matrix has a bias"
+        if mo.router.q.is_empty() and mo.router.dtype != "F32" and mo.router.dtype != "F16"
+            return "a router in {mo.router.dtype}"
+    ""
+
+## The matrices of layer `l` that run as single products: its router's, and its shared expert's.
+fn hyb_moe_mats(l Layer) List[QLin]
+    if mo := l.moe
+        return mo.router.q.concat(mo.sh)
+    []
+
+## The formats of the routers of `m` that are not matrices of the file's blocks.
+fn hyb_router_fmts(m Model) List[int]
+    mut out := List[int]()
+    for l in m.layers
+        if has_moe(l)
+            if mo := l.moe
+                if mo.router.q.is_empty()
+                    out.push(if mo.router.dtype == "F32" then 32 else 16)
+    out
+
+## The experts of `l` on the device; none for a layer without.
+fn hyb_moe(dev gpu.Device, m Model, l Layer) HybMoe? ! Fail
+    if not has_moe(l)
+        return none
+    mo := l.moe else return none
+    r := mo.router
+    mut router := KMat(parts: [], rows: r.rows, cols: r.cols)
+    if r.q.is_empty()
+        n := r.rows * r.cols * (if r.dtype == "F32" then 4 else 2)
+        b := dev.buffer(n) else err
+            return hyb_fail(err)
+        b.put_range(0, m.d, r.off, n)
+        router.parts = [KPart(w: b, fmt: if r.dtype == "F32" then 32 else 16, rows: r.rows)]
+    else
+        router = kmat(dev, m, [r.q[0]], true)?
+    gate := kmat(dev, m, [mo.gate], true)?
+    HybMoe(
+        shape: kquant.ExpertShape(
+            n: mo.n,
+            used: mo.used,
+            dim: m.cfg.dim,
+            ffn: mo.ffn,
+            gating: if mo.gating == GATE_SOFTMAX then 0 elif mo.gating == GATE_SIGMOID then 1 else 2,
+            norm: mo.norm,
+            scale: if mo.scale == 0.0 then 1.0 else mo.scale,
+            # By MOE_SILU, MOE_OAI, MOE_RELU and MOE_GELU.
+            act: [0, 5, 4, 1][mo.act],
+            stride: mo.gstride,
+            goff: mo.goff,
+            uoff: mo.uoff,
+        ),
+        router: router,
+        gate: gate,
+        up: if mo.up.woff == mo.gate.woff then gate else kmat(dev, m, [mo.up], true)?,
+        down: kmat(dev, m, [mo.down], true)?,
+        sel: if mo.sel_bias.is_empty() then none else fbuf(dev, mo.sel_bias)?,
+        own: if mo.gating != GATE_SQRT_SOFTPLUS and not mo.sel_logits and mo.groups < 2 then [] else [
+            mo.n,
+            mo.used,
+            mo.gating,
+            if mo.sel_bias.is_empty() then 0 else 1,
+            if mo.norm then 1 else 0,
+            fbits(if mo.scale == 0.0 then 1.0 else mo.scale),
+            if mo.groups < 2 then 1 else mo.groups,
+            mo.groups_used,
+            if mo.sel_logits then 1 else 0,
+        ],
+    )
+
+## What the experts `ms` need for passes of `tm` tokens; none without experts.
+fn hyb_experts(dev gpu.Device, ms List[HybMoe], dim int, tm int) HybExperts? ! Fail
+    if ms.is_empty()
+        return none
+    mut fmts := List[int]()
+    mut n := 1
+    mut used := 1
+    mut wide := 1
+    for e in ms
+        for q in [e.gate, e.down]
+            if not fmts.contains(q.parts[0].fmt)
+                fmts.push(q.parts[0].fmt)
+        n = n.max(e.shape.n)
+        used = used.max(e.shape.used)
+        wide = wide.max(e.shape.used * e.shape.ffn)
+    ks := kquant.open_experts(dev, fmts) else err
+        return hyb_fail(err)
+    HybExperts(
+        ks: ks,
+        lg: hyb_zeros(dev, tm * n)?,
+        ids: hyb_zeros(dev, tm * used)?,
+        wt: hyb_zeros(dev, tm * used)?,
+        a: hyb_zeros(dev, tm * wide)?,
+    )
+
+## The experts of `nt` tokens whose normed inputs `h` holds, into the residual.
+fn HybDev.moe_jobs(self, w HybMoe, b HybExperts, nt int, mut js HybJobs)
+    e := w.shape
+    js.add("router", self.kp.prod(w.router, self.h, 0, b.lg, e.n, nt, false, false))
+    js.add("pick", [
+        if w.own.is_empty() then b.ks.pick_job(e, b.lg, w.sel else self.ones, w.sel != none, b.ids, b.wt, nt) else self.each(
+            "pick",
+            [b.lg, w.sel else self.ones, b.ids, b.wt],
+            w.own,
+            nt,
+        ),
+    ])
+    g := w.gate.parts[0]
+    d := w.down.parts[0]
+    no := self.ones
+    js.add("experts", [
+        b.ks.gu_job(e, g.fmt, g.w, w.up.parts[0].w, self.h, b.ids, b.a, no, no, false, nt),
+        b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, self.y, no, false, nt),
+    ])
+    js.hold(self.join(nt))
+
+## A token's experts as the CPU picks them (`moe_pick`), for the routers AIL's pick does not know.
+HYB_PICK_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // A thread a token. gating as `Moe.gating`: 1 softmax, 2 sigmoid, 3 softmax of the picked ones, 4 sqrt(softplus). Of groups of
+    // experts only those with the largest sums of their two best scores are picked from.
+    kernel void hyb_pick(device const float *lg [[buffer(0)]], device const float *bias [[buffer(1)]], device int *ids [[buffer(2)]],
+        device float *wt [[buffer(3)]], constant int &n [[buffer(4)]], constant int &used [[buffer(5)]], constant int &gating [[buffer(6)]],
+        constant int &biased [[buffer(7)]], constant int &normed [[buffer(8)]], constant int &scaleb [[buffer(9)]],
+        constant int &groups [[buffer(10)]], constant int &gused [[buffer(11)]], constant int &onlogits [[buffer(12)]],
+        constant int &nt [[buffer(13)]], uint t [[thread_position_in_grid]]) \{
+        if (int(t) >= nt) return;
+        device const float *l = lg + long(t) * long(n);
+        device int *id = ids + long(t) * long(used);
+        device float *w = wt + long(t) * long(used);
+        float p[512];
+        float s[512];
+        float top = l[0];
+        for (int e = 1; e < n; e++) top = max(top, l[e]);
+        float sum = 0.0f;
+        for (int e = 0; e < n; e++) \{
+            float v = l[e];
+            if (gating == 1) v = exp(v - top);
+            else if (gating == 2) v = 1.0f / (1.0f + exp(-v));
+            else if (gating == 4) v = sqrt(v > 15.0f ? v : log(1.0f + exp(v)));
+            sum += v;
+            p[e] = v;
+        }
+        for (int e = 0; e < n; e++) \{
+            if (gating == 1) p[e] /= sum;
+            s[e] = (onlogits != 0 ? l[e] : p[e]) + (biased != 0 ? bias[e] : 0.0f);
+        }
+        if (groups > 1) \{
+            int per = n / groups;
+            float gs[64];
+            for (int g = 0; g < groups; g++) \{
+                float a = -1e30f;
+                float b = -1e30f;
+                for (int e = g * per; e < (g + 1) * per; e++) \{
+                    float v = s[e];
+                    if (v > a) \{ b = a; a = v; }
+                    else if (v > b) b = v;
+                }
+                gs[g] = per > 1 ? a + b : a;
+            }
+            for (int k = 0; k < groups - gused; k++) \{
+                // The worst group that is left goes, the last of equals.
+                int worst = -1;
+                for (int g = 0; g < groups; g++)
+                    if (gs[g] < 1e30f && (worst < 0 || gs[g] <= gs[worst])) worst = g;
+                for (int e = worst * per; e < (worst + 1) * per; e++) s[e] = -1e30f;
+                gs[worst] = 2e30f;
+            }
+        }
+        float all = 0.0f;
+        float big = -1e30f;
+        for (int k = 0; k < used; k++) \{
+            int best = 0;
+            for (int e = 1; e < n; e++)
+                if (s[e] > s[best]) best = e;
+            s[best] = -2e30f;
+            id[k] = best;
+            w[k] = p[best];
+            big = max(big, p[best]);
+        }
+        for (int k = 0; k < used; k++) \{
+            if (gating == 3) w[k] = exp(w[k] - big);
+            all += w[k];
+        }
+        float f = as_type<float>(scaleb);
+        if (gating == 3) f /= all;
+        if (normed != 0) f /= gating == 3 ? 1.0f : max(all, 0.00006103515625f);
+        for (int k = 0; k < used; k++) w[k] *= f;
+    }
+"""
+
+## Skipped where there is no GPU. Tokens' experts and weights against `moe_pick` for each router.
+@needs(fs) @test fn a_routers_pick_is_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    m := test_model32s(64, 1, 4, 2, 128, 96, false)
+    q := m.layers[0].up
+    lib := dev.library(HYB_PICK_MSL)?
+    p := lib.pipeline(dev, "hyb_pick")?
+    n := 32
+    nt := 5
+    lg := q35_noise(nt * n, 11)
+    for c in [[2, 4, 2, 0], [1, 8, 3, 0], [4, 0, 0, 0], [3, 0, 0, 1], [2, 0, 0, 1]]
+        mo := Moe(
+            n: n,
+            used: 6,
+            ffn: 32,
+            dim: 64,
+            router: Router(off: 0, dtype: "F32", rows: n, cols: 64, q: [], bias: []),
+            gate: q,
+            up: q,
+            down: q,
+            gate_dt: "Q4_K",
+            up_dt: "Q4_K",
+            down_dt: "Q4_K",
+            gstride: 32,
+            goff: 0,
+            uoff: 0,
+            gating: c[0],
+            norm: c[0] != 3,
+            scale: 2.5,
+            act: MOE_SILU,
+            sel_bias: [v * 0.1 for v in q35_noise(n, 13)],
+            sh: [],
+            sh_inp: [],
+            groups: c[1],
+            groups_used: c[2],
+            sel_logits: c[3] == 1,
+        )
+        ids := dev.buffer(4 * nt * 6)?
+        wt := dev.buffer(4 * nt * 6)?
+        consts := [n, 6, c[0], 1, if mo.norm then 1 else 0, fbits(2.5), c[1].max(1), c[2], c[3], nt]
+        hyb_test_run(dev, [gpu.Job(
+            p: p,
+            bufs: [fbuf(dev, lg)?, fbuf(dev, mo.sel_bias)?, ids, wt],
+            consts: consts,
+            n: nt,
+        )])?
+        gi := ids.read_i32(nt * 6)
+        gw := wt.read_f32(nt * 6)
+        for t in 0..nt
+            want, ws := moe_pick(mo, [v.to_f32().to_float() for v in lg[t * n..(t + 1) * n]])
+            assert_eq(gi[t * 6..(t + 1) * 6], want)
+            for k in 0..6
+                assert(
+                    (gw[t * 6 + k] - ws[k]).abs() < 1e-5,
+                    "router {c}: {gw[t * 6 + k]} for {ws[k]}",
+                )
