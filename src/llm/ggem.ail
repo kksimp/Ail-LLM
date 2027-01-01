@@ -90,6 +90,7 @@ pub struct GemDev
     eps float
     tmax int
     upload_ms int
+    ahead ref OwnAhead
 
 ## SIMD groups that share a query head's positions.
 GEM_ATT := 16
@@ -219,7 +220,7 @@ fn GemAtt.job(
         tg: if self.fl then 128 else 32,
     )
 
-GEM_KERNELS := ["norm", "res", "glu", "gate", "pli", "prep", "last", "ban"]
+GEM_KERNELS := ["norm", "res", "resnorm", "glu", "gate", "pli", "prep", "last", "ban"]
 
 fn gem_open(m Model, maxn int) GemDev ! Fail
     if why := nonempty(gem_why(m))
@@ -364,6 +365,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         eps: c.eps,
         tmax: tm,
         upload_ms: 0,
+        ahead: own_ahead(dev, "GEM")?,
     )
     out.upload_ms = (time.mono_ns() - t0) / 1000000
     out
@@ -421,28 +423,40 @@ fn GemDev.join(self, w gpu.Buffer?, scale float, nt int) gpu.Job
         tg: 256,
     )
 
+## `h` = the norm by `w` of the residual of `nt` tokens, which first takes what is held for it (`join`).
+fn GemDev.norm_x(self, w gpu.Buffer, nt int, mut js HybJobs)
+    one := self.norm(self.x, w, self.h, nt)
+    j := js.held else one
+    js.normed(one, gpu.Job(
+        p: self.ps["resnorm"],
+        bufs: j.bufs.concat([w, self.h]),
+        consts: j.consts,
+        n: 256 * nt,
+        tg: 256,
+    ))
+
 ## Layer `li` of `nt` tokens at positions `pos0` on; its per-layer inputs in `pli` from number `at` on, `stride` a token.
 fn GemDev.layer_jobs(self, li int, pos0 int, nt int, at int, stride int, mut js HybJobs)
     l := self.layers[li]
     kp := self.kp
     st := self.kv.at[l.src]
-    js.add("norm", [self.norm(self.x, l.ln, self.h, nt)])
+    self.norm_x(l.ln, nt, mut js)
     js.add("att in", kp.prod(l.qkv, self.h, 0, self.raw, l.qkv.rows, nt, false, false))
     js.add("prep", [self.prep_job(l, li, st, pos0, nt)])
     js.add("attn", [self.att_job(l, st, pos0, nt)])
     js.add("att out", kp.prod(l.o, self.o, 0, self.y, self.dim, nt, false, false))
-    js.add("res", [self.join(l.post1, 1.0, nt)])
-    js.add("norm", [self.norm(self.x, l.ln2, self.h, nt)])
+    js.hold(self.join(l.post1, 1.0, nt))
+    self.norm_x(l.ln2, nt, mut js)
     self.mlp_jobs(l, none, nt, mut js)
     ig := l.ig else
-        js.add("res", [self.join(l.post2, l.scale, nt)])
+        js.hold(self.join(l.post2, l.scale, nt))
         return
     back := l.proj else return
-    js.add("res", [self.join(l.post2, 1.0, nt)])
+    js.hold(self.join(l.post2, 1.0, nt))
     js.add("pl gate", kp.prod(ig, self.x, 0, self.ga, self.pl, nt, false, false))
     js.add("glu", [self.gate_job(nt, at, stride)])
     js.add("pl proj", kp.prod(back, self.ga, 0, self.y, self.dim, nt, false, true))
-    js.add("res", [self.join(l.post3, l.scale, nt)])
+    js.hold(self.join(l.post3, l.scale, nt))
 
 ## The queries, and the keys and values of a layer that keeps its own, from the rows `raw`.
 fn GemDev.prep_job(self, l GemLayer, li int, st DevState, pos0 int, nt int) gpu.Job
@@ -520,6 +534,7 @@ fn GemDev.jobs(self, pos0 int, nt int, head bool) HybJobs
     for li in 0..self.full
         self.one_layer(li, pos0, nt, li * self.pl, stride, mut js)
     if not head
+        js.settle()
         return js
     last := nt - 1
     if last > 0
@@ -533,7 +548,7 @@ fn GemDev.jobs(self, pos0 int, nt int, head bool) HybJobs
         self.one_layer(li, pos0 + last, 1, last * stride + li * self.pl, stride, mut js)
     if e := self.n3
         self.g3n_end(e, mut js)
-    js.add("norm", [self.norm(self.x, self.lnf, self.h, 1)])
+    self.norm_x(self.lnf, 1, mut js)
     js.add("head", self.kp.prod(self.head, self.h, 0, self.logits, self.head.rows, 1, false, false))
     if b := self.bans
         n := b.size() / 4
@@ -578,8 +593,12 @@ fn GemDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, hea
             for t in toks
         ]
         self.rows.write_f32(rows.flatten())
+    prof := (env.get("AIL_LLM_GEM_PROF") else "") == "1"
+    if nt == 1 and head and not prof
+        if own_step(self.dev, self.ahead, self.kv.maxn, pos, |p int| self.jobs(p, 1, true).js)?
+            return self.tok.read_i32(1)[0]
     all := self.jobs(pos, nt, head)
-    if (env.get("AIL_LLM_GEM_PROF") else "") == "1"
+    if prof
         own_profile(self.dev, "gem", all.js, all.ns, pos, nt)?
     else
         # As `HybDev.run_tokens`.
@@ -637,6 +656,29 @@ GEM_MSL := """
         }
         GEM_RMS(y, o, n, t, sg, r)
         for (int i = int(t); i < n; i += 256) x[o + i] = (x[o + i] + y[o + i] * r * w[i]) * c;
+    }
+
+    // gem_res, and out = the RMS norm by v of the x it makes.
+    kernel void gem_resnorm(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *w [[buffer(2)]],
+        device const float *v [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], constant int &epsb [[buffer(6)]],
+        constant int &normed [[buffer(7)]], constant int &scaleb [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sx[8];
+        long o = long(g) * long(n);
+        float c = as_type<float>(scaleb);
+        GEM_RMS(y, o, n, t, sg, r)
+        s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float z = (x[o + i] + (normed != 0 ? y[o + i] * r * w[i] : y[o + i])) * c;
+            x[o + i] = z;
+            s += z * z;
+        }
+        sx[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s = 0.0f;
+        for (int k = 0; k < 8; k++) s += sx[k];
+        float q = rsqrt(s / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) out[o + i] = x[o + i] * q * v[i];
     }
 
     // a = the gate a's GELU (silu 1: SiLU) times u.
