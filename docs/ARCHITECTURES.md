@@ -950,8 +950,10 @@ correctness only), greedy tokens against the CPU's exact mode after a prompt of 
 | Spark-X 2.5 4B | `spark2_5` | Q4_K_M | yes, both |
 | K2-Horizon 3.7B | `k2-horizon` | Q4_K_M | yes, both |
 | Nanbeige 4.3 3B | `nanbeige` | Q4_K_M | yes, both |
+| Qwen 3.5 0.8B | `qwen35` | Q4_K_M | yes, both |
 | GigaChat 3.1 10B-A1.8B (latent attention, 64 experts) | `deepseek2` | Q4_K_M | yes, both |
 | made by `tools/tiny_gguf.py`, random weights, latent attention and experts in groups | `deepseek2` | F32 | yes, both |
+| made by `tools/tiny_gguf.py`, random weights, 8 experts with a gated shared one | `qwen35moe`, `qwen3next` | F32 | yes, both |
 | made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, `rwkv6`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
 
 `tools/hybcheck.py` compares a model with the CPU on a short prompt, one longer than a pass, four follow-up requests to
