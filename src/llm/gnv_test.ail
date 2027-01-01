@@ -3,8 +3,20 @@ use std.gpu
 # The plan for CUDA and Vulkan (gnv.ail) against the CPU, on a made-up model whose matrices are K-quants. It runs where
 # `gpu.open` gives such a device (in a container: `AIL_GPU=vulkan AIL_GPU_VK_SPLIT=1`, a software one); elsewhere nothing is checked.
 
+## `n` weights of a format of 16 bits, a hundredth at most.
+fn nvt_halves(n int, seed int) bytes
+    mut raw := List[u8]()
+    mut s := seed
+    for _ in 0..n
+        s = (s * 1103515245 + 12345) % 2147483648
+        raw.push(((s >> 8) & 255).to_u8())
+        raw.push(((s >> 16) & 159).to_u8())
+    bytes.from_list(raw)
+
 ## `n` blocks of `fmt` with weights of a few tenths at most.
 fn nvt_blocks(fmt int, n int, seed int) bytes
+    if fmt == FMT_F16
+        return nvt_halves(256 * n, seed)
     if fmt == FMT_Q8_0
         mut raw := List[u8]()
         mut s := seed
@@ -16,10 +28,11 @@ fn nvt_blocks(fmt int, n int, seed int) bytes
         return bytes.from_list(raw)
     bs := kblock_bytes(fmt)
     d := test_kblocks(fmt, n, seed)
-    hat := if fmt == FMT_Q4_K then 0 else bs - 2
+    two := fmt == FMT_Q4_K or fmt == FMT_Q5_K or fmt == FMT_Q2_K
+    hat := if fmt == FMT_Q2_K then bs - 4 elif two then 0 else bs - 2
     mut raw := d.to_list()
     for b in 0..n
-        for h in 0..(if fmt == FMT_Q4_K then 2 else 1)
+        for h in 0..(if two then 2 else 1)
             # 2^-13 and up: small enough that the attention is not sharp, where rounding would count for more
             v := 0x0800 + 8 * (b % 60)
             raw[b * bs + hat + 2 * h] = (v & 255).to_u8()
@@ -190,3 +203,108 @@ NVT_MIX := [FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q4_K, FMT_Q6_K
         [5],
     )
     env.set("AIL_LLM_NV_SPLIT", "")
+
+## Every format repacked in another layout (`nv_packer`): the card's weights are the file's, but for a scale's or a minimum's rounding to a half.
+@needs(fs) @test fn nv_repacks_formats_of_one_scale()
+    m0 := nvt_model(NVT_MIX, 256, 4)
+    dev := gpu.open() else return
+    if not nv_on(dev)
+        return
+    lib := dev.library("{GNV_HEAD_MSL}\n{GNV_AT_MSL}") else err
+        assert(false, "{err}")
+        return
+    embed := lib.pipeline(dev, "nv_embed") else err
+        assert(false, "{err}")
+        return
+    for fmt in [
+        FMT_Q4_0,
+        FMT_Q5_0,
+        FMT_IQ4_NL,
+        FMT_IQ4_XS,
+        FMT_MXFP4,
+        FMT_Q3_K,
+        FMT_Q5_K,
+        FMT_Q2_K,
+        FMT_Q4_1,
+        FMT_Q5_1,
+        FMT_F16,
+        FMT_BF16,
+    ]
+        mut q := test_glin(0, 10, 512, fmt, 0, 0)
+        rb := nv_rb(q)
+        mut raw := List[u8]()
+        mut s := 77
+        for i in 0..10 * rb
+            s = (s * 1103515245 + 12345) % 2147483648
+            raw.push((s / 65536 % 256).to_u8())
+        # every half a small number, every exponent near 2^-9
+        bs := if nv_fmt(fmt) == 16 then 2 else rb / (if nv_32(fmt) then 16 else 2)
+        hat := if fmt == FMT_Q3_K then 108 elif fmt == FMT_Q2_K then 80 else 0
+        two := [FMT_Q5_K, FMT_Q2_K, FMT_Q4_1, FMT_Q5_1].contains(fmt)
+        for b in 0..10 * rb / bs
+            at := b * bs + hat
+            if fmt == FMT_MXFP4
+                raw[at] = (116 + b % 7).to_u8()
+            elif fmt == FMT_BF16
+                raw[at + 1] = (0x38 + b % 5 + 128 * (b % 2)).to_u8()
+            elif fmt == FMT_F16
+                raw[at + 1] = (raw[at + 1].to_int() % 48 + 128 * (b % 2)).to_u8()
+            else
+                for h in 0..(if two then 2 else 1)
+                    v := 0x1000 + 37 * (b % 60) + 900 * h
+                    raw[at + 2 * h] = (v & 255).to_u8()
+                    raw[at + 2 * h + 1] = (v >> 8).to_u8()
+        mut m := m0
+        m.d = bytes.from_list(raw)
+        m.d_map = false
+        got := nvt_repacked(dev, embed, m, q) else err
+            assert(false, err.msg)
+            return
+        for r in 0..10
+            want := dequant_row(m.d, q, m.bf, r)
+            top := want.map(|x| x.abs()).max() else 0.0
+            for c in 0..512
+                assert(
+                    (got[r * 512 + c] - want[c]).abs() <= top * 0.001,
+                    "{fmt_name(fmt)}, row {r}, column {c}: {got[r * 512 + c]}, the file's {want[c]}",
+                )
+
+## The rows of `q` read back from the card.
+fn nvt_repacked(dev gpu.Device, embed gpu.Pipeline, m Model, q QLin) List[float] ! Fail
+    ps := ref NvPipes(m: Map[str, gpu.Pipeline](), runs: Map[int, List[gpu.Job]]())
+    zero := nv_buf(dev, 16)?
+    up := NvUp(dev: dev, ps: ps, stage: nv_buf(dev, 65536)?, most: 65536, perm: zero, none: zero)
+    a := up.mat(m, [q], [0])?
+    t := nv_buf(dev, 4 * q.rows)?
+    t.write_i32([r for r in 0..q.rows])
+    x := nv_buf(dev, 4 * q.rows * q.cols)?
+    dev.run_all([gpu.Job(
+        p: embed,
+        bufs: [a.w, t, x],
+        consts: [nv_fmt(q.fmt), (q.rows + 3) / 4, q.cols, fbits(1.0)],
+        n: q.rows * q.cols,
+    )]) else err
+        return nv_fail(err)
+    x.read_f32(q.rows * q.cols)
+
+## The other layouts: five bits, bytes with a scale and a minimum for 16 weights, bytes made of three bits, halves.
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_more_formats()
+    nvt_check(
+        [FMT_Q5_K, FMT_Q2_K, FMT_Q5_K, FMT_Q3_K, FMT_Q5_K, FMT_Q5_K, FMT_F16, FMT_Q6_K],
+        256,
+        4,
+        [5],
+    )
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_halves_and_two_bits()
+    nvt_check(
+        [FMT_F16, FMT_F16, FMT_Q3_K, FMT_Q2_K, FMT_Q2_K, FMT_Q2_K, FMT_Q5_K, FMT_F16],
+        256,
+        4,
+        [5],
+    )
+
+NVT_MORE := [FMT_Q5_K, FMT_Q2_K, FMT_Q5_K, FMT_Q3_K, FMT_Q5_K, FMT_Q5_K, FMT_F16, FMT_Q2_K]
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_more_formats_and_wide_rows()
+    nvt_steps(NVT_MORE, 1024, 8, [5, 1, 77, 30])

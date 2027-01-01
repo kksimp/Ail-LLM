@@ -8,7 +8,11 @@
 #   six-bit scales, the high 8 the start of four six-bit minimums, whose other 16 bits are in the halfwords after them;
 # - Q6_K: 12 words a (group, unit), three a row, five weights of six bits in each and two bits of the sixteenth on top; then
 #   a word a (group, unit): the rows' scales, a byte each; then 2 words a (group, block): the rows' halves;
-# - Q8_0: 16 words a (group, unit), four a row, the bytes plus 128; then 2 words a (group, 32 columns): the rows' halves.
+# - Q5_K: Q4_K's, then 2 words a (group, unit): the fifth bits, a halfword a row;
+# - Q8_0: 16 words a (group, unit), four a row, the bytes plus 128; then 2 words a (group, 32 columns): the rows' halves. The
+#   formats with one scale for 32 weights and no minimum come to this layout too;
+# - 9, for the others with small integers: Q8_0's bytes, then 4 words a (group, unit): the rows' scales and their minimums, halves;
+# - 16, for F16 and BF16: 32 words a (group, unit), eight a row, halves.
 # So a weight's bits land in a float's mantissa with one shift and one mask, and a SIMD group reads a row of the matrix in
 # whole lines of the card's memory.
 
@@ -30,6 +34,10 @@ GNV_PACK_MSL := """
         return ph == 0u ? r : r / ph * ph + uint(perm[r % ph]);
     }
 
+    // A block's bytes: Q4_K's, or Q5_K's, which has the fifth bits before the others.
+    #ifndef NV_BB
+    #define NV_BB 144
+    #endif
     kernel void nv_pack4(NV_ARGS) \{
         uint nh = cols / 16u;
         uint nb = cols / 256u;
@@ -47,16 +55,27 @@ GNV_PACK_MSL := """
         uint mi = 0u;
         uint dd[4];
         for (int t = 0; t < 4; t++) dd[t] = 0u;
+    #if NV_BB == 176
+        device uint *hw = w + long(ng * nh) * 8 + long(ng * nb) * 16 + long(i) * 2;
+        uint hp[2];
+        hp[0] = 0u;
+        hp[1] = 0u;
+    #endif
         for (uint r = 0; r < 4u; r++) \{
-            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(nb * 144u) + long(b) * 144;
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(nb * uint(NV_BB)) + long(b) * NV_BB;
             // 64 weights share 32 bytes: the first 32 in the low nibbles, the others in the high ones
-            device const uchar *qp = bp + 16u + 32u * (s >> 1) + 16u * (u & 1u);
+            device const uchar *qp = bp + uint(NV_BB - 128) + 32u * (s >> 1) + 16u * (u & 1u);
             uint hi = 4u * (s & 1u);
             for (uint t = 0; t < 2u; t++) \{
                 uint v = 0u;
                 for (uint m = 0; m < 8u; m++) v |= ((uint(qp[8u * t + m]) >> hi) & 15u) << (4u * m);
                 w[long(i) * 8 + long(2u * r + t)] = v;
             }
+    #if NV_BB == 176
+            uint z = 0u;
+            for (uint m = 0; m < 16u; m++) z |= ((uint(bp[16u + 16u * (u & 1u) + m]) >> s) & 1u) << m;
+            hp[r >> 1] |= z << (16u * (r & 1u));
+    #endif
             uint j = s & 3u;
             uint ls;
             uint lm;
@@ -72,6 +91,10 @@ GNV_PACK_MSL := """
             dd[r >> 1] |= (uint(bp[0]) | (uint(bp[1]) << 8)) << (16u * (r & 1u));
             dd[2u + (r >> 1)] |= (uint(bp[2]) | (uint(bp[3]) << 8)) << (16u * (r & 1u));
         }
+    #if NV_BB == 176
+        hw[0] = hp[0];
+        hw[1] = hp[1];
+    #endif
         if ((u & 1u) == 0u) \{
             sp[at] = sc | (mi << 24);
             tp[at] = ushort(mi >> 8);
@@ -150,6 +173,169 @@ GNV_PACK_MSL := """
     }
 """
 
+# The formats with one scale for 32 weights and no minimum, repacked as Q8_0 (GNV_PACK_MSL's layout): every weight is a small
+# integer times a half. NV_SRC is the file's format: 40 Q4_0, 50 Q5_0, 42 IQ4_NL, 43 IQ4_XS, 48 MXFP4, 3 Q3_K, whose six-bit
+# scales of 16 weights go into the integers. The results are the file's weights, but IQ4_XS's
+# scale is the nearest half to a product of a half and six bits.
+GNV_PACK_AS8_MSL := """
+    // The sixteen values four bits stand for, a byte each in four words.
+    #if NV_SRC == 48
+    #define NV_T(k) (k == 0u ? 0x03020100u : (k == 1u ? 0x0C080604u : (k == 2u ? 0xFDFEFF00u : 0xF4F8FAFCu)))
+    #else
+    #define NV_T(k) (k == 0u ? 0xBFAD9881u : (k == 1u ? 0xF6EADDCFu : (k == 2u ? 0x26190D01u : 0x71594535u)))
+    #endif
+    static inline int nv_table(uint z) \{
+        uint k = z >> 2;
+        return int(NV_T(k) << (24u - 8u * (z & 3u))) >> 24;
+    }
+
+    // The half before the 32 weights of unit u (16 columns) in the row at bp, and weight m of the unit.
+    static inline uint nv_scale(device const uchar *bp, uint u) \{
+    #if NV_SRC == 43
+        device const uchar *b = bp + long(u >> 4) * 136;
+        uint ib = (u >> 1) & 7u;
+        uint ls = ((uint(b[4u + ib / 2u]) >> (4u * (ib & 1u))) & 15u)
+            | ((((uint(b[2]) | (uint(b[3]) << 8)) >> (2u * ib)) & 3u) << 4);
+        float d = nv_h(ushort(uint(b[0]) | (uint(b[1]) << 8)));
+        return uint(as_type<ushort>(half(d * float(int(ls) - 32))));
+    #elif NV_SRC == 3
+        device const uchar *b = bp + long(u >> 4) * 110 + 108;
+        // negative, as its weights are: -32 times -4 is 128, and a byte holds -128
+        return (uint(b[0]) | (uint(b[1]) << 8)) ^ 0x8000u;
+    #elif NV_SRC == 48
+        return uint(as_type<ushort>(half(exp2(float(int(bp[long(u >> 1) * 17]) - 128)))));
+    #else
+        device const uchar *b = bp + long(u >> 1) * (NV_SRC == 50 ? 22 : 18);
+        return uint(b[0]) | (uint(b[1]) << 8);
+    #endif
+    }
+
+    static inline int nv_weight(device const uchar *bp, uint u, uint m) \{
+    #if NV_SRC == 3
+        device const uchar *b = bp + long(u >> 4) * 110;
+        uint g = u & 15u;
+        uint j = g * 16u + m;
+        int q = int((uint(b[32u + 32u * (j >> 7) + (j & 31u)]) >> (2u * ((j >> 5) & 3u))) & 3u);
+        q -= ((uint(b[j & 31u]) >> (j >> 5)) & 1u) != 0u ? 0 : 4;
+        uint ls = ((uint(b[96u + (g & 7u)]) >> (4u * (g >> 3))) & 15u) | (((uint(b[104u + (g & 3u)]) >> (2u * (g >> 2))) & 3u) << 4);
+        return q * (32 - int(ls));
+    #else
+        uint hi = 4u * (u & 1u);
+    #if NV_SRC == 43
+        uint z = (uint(bp[long(u >> 4) * 136 + long(8u + 16u * ((u >> 1) & 7u) + m)]) >> hi) & 15u;
+        return nv_table(z);
+    #elif NV_SRC == 42
+        return nv_table((uint(bp[long(u >> 1) * 18 + long(2u + m)]) >> hi) & 15u);
+    #elif NV_SRC == 48
+        return nv_table((uint(bp[long(u >> 1) * 17 + long(1u + m)]) >> hi) & 15u);
+    #elif NV_SRC == 50
+        device const uchar *b = bp + long(u >> 1) * 22;
+        uint j = 16u * (u & 1u) + m;
+        return int(((uint(b[6u + m]) >> hi) & 15u) | (((uint(b[2u + (j >> 3)]) >> (j & 7u)) & 1u) << 4)) - 16;
+    #else
+        return int((uint(bp[long(u >> 1) * 18 + long(2u + m)]) >> hi) & 15u) - 8;
+    #endif
+    #endif
+    }
+
+    kernel void nv_pack8as(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device uint *w = (device uint *)(wb + long(off));
+        device uint *dp = w + long(ng * nh) * 16 + long(i >> 1) * 2;
+        uint dd[2];
+        dd[0] = 0u;
+        dd[1] = 0u;
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb);
+            for (uint t = 0; t < 4u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 4u; m++) v |= uint(nv_weight(bp, u, 4u * t + m) + 128) << (8u * m);
+                w[long(i) * 16 + long(4u * r + t)] = v;
+            }
+            dd[r >> 1] |= nv_scale(bp, u) << (16u * (r & 1u));
+        }
+        if ((u & 1u) == 0u) \{
+            dp[0] = dd[0];
+            dp[1] = dd[1];
+        }
+    }
+"""
+
+# The formats with a minimum but Q4_K and Q5_K, and those of 16 bits, in the layouts 9 and 16. NV_SRC: 2 Q2_K, 41 Q4_1, 51 Q5_1;
+# 16 F16, 17 BF16, whose numbers under 2^-14 lose bits in a half. A scale or a minimum is the nearest half.
+GNV_PACK_AS9_MSL := """
+    #if NV_SRC >= 16 && NV_SRC <= 17
+    kernel void nv_pack16(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device ushort *w = (device ushort *)(wb + long(off)) + long(i) * 64;
+        for (uint r = 0; r < 4u; r++) \{
+            device const ushort *bp = (device const ushort *)(q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb)) + long(u) * 16;
+            for (uint m = 0; m < 16u; m++) \{
+    #if NV_SRC == 17
+                w[16u * r + m] = as_type<ushort>(half(as_type<float>(uint(bp[m]) << 16)));
+    #else
+                w[16u * r + m] = bp[m];
+    #endif
+            }
+        }
+    }
+    #else
+    static inline uint nv_u16(device const uchar *b) \{ return uint(b[0]) | (uint(b[1]) << 8); }
+    static inline uint nv_half(float v) \{ return uint(as_type<ushort>(half(v))); }
+
+    // The scale (low half) and the minimum of the 16 weights of unit u in the row at bp, and weight m of them.
+    static inline uint nv_two(device const uchar *bp, uint u) \{
+    #if NV_SRC == 2
+        device const uchar *b = bp + long(u >> 4) * 84;
+        uint z = uint(b[u & 15u]);
+        return nv_half(nv_h(ushort(nv_u16(b + 80))) * float(z & 15u)) | (nv_half(nv_h(ushort(nv_u16(b + 82))) * -float(z >> 4)) << 16);
+    #else
+        device const uchar *b = bp + long(u >> 1) * (NV_SRC == 51 ? 24 : 20);
+        return nv_u16(b) | (nv_u16(b + 2) << 16);
+    #endif
+    }
+
+    static inline uint nv_weight(device const uchar *bp, uint u, uint m) \{
+    #if NV_SRC == 2
+        uint j = (u & 15u) * 16u + m;
+        return (uint(bp[long(u >> 4) * 84 + long(16u + 32u * (j >> 7) + (j & 31u))]) >> (2u * ((j >> 5) & 3u))) & 3u;
+    #elif NV_SRC == 51
+        device const uchar *b = bp + long(u >> 1) * 24;
+        uint j = 16u * (u & 1u) + m;
+        return ((uint(b[8u + m]) >> (4u * (u & 1u))) & 15u) | (((uint(b[4u + (j >> 3)]) >> (j & 7u)) & 1u) << 4);
+    #else
+        return (uint(bp[long(u >> 1) * 20 + long(4u + m)]) >> (4u * (u & 1u))) & 15u;
+    #endif
+    }
+
+    kernel void nv_pack9(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device uint *w = (device uint *)(wb + long(off));
+        device ushort *dp = (device ushort *)(w + long(ng * nh) * 16 + long(i) * 4);
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb);
+            for (uint t = 0; t < 4u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 4u; m++) v |= (nv_weight(bp, u, 4u * t + m) + 128u) << (8u * m);
+                w[long(i) * 16 + long(4u * r + t)] = v;
+            }
+            uint d = nv_two(bp, u);
+            dp[r] = ushort(d & 65535u);
+            dp[4u + r] = ushort(d >> 16);
+        }
+    }
+    #endif
+"""
+
 # One weight, for the embedding rows and the tests: row r, column c of a matrix of `ng` groups at w.
 GNV_AT_MSL := """
     static inline float nv_at(device const uchar *wb, int fmt, uint ng, uint cols, uint r, uint c) \{
@@ -162,7 +348,8 @@ GNV_AT_MSL := """
         uint m = c & 15u;
         long i = long(gr) * long(nh) + long(u);
         long all = long(ng) * long(nh);
-        if (fmt == 4) \{
+        if (fmt == 16) return nv_h(((device const ushort *)w)[i * 64 + long(16u * e + m)]);
+        if (fmt == 4 || fmt == 5) \{
             uint z = (w[i * 8 + long(2u * e + (m >> 3))] >> (4u * (m & 7u))) & 15u;
             device const uint *dp = w + all * 8 + long(gr * nb + (u >> 4)) * 4;
             long at = long(gr) * long(nb * 8u) + long(u >> 1);
@@ -172,6 +359,7 @@ GNV_AT_MSL := """
             uint t = (s >> 24) | (uint(tp[at]) << 8);
             float d = nv_h(ushort((dp[e >> 1] >> (16u * (e & 1u))) & 65535u));
             float n = nv_h(ushort((dp[2u + (e >> 1)] >> (16u * (e & 1u))) & 65535u));
+            if (fmt == 5) z |= ((w[all * 8 + long(ng * nb) * 16 + i * 2 + long(e >> 1)] >> (16u * (e & 1u) + m)) & 1u) << 4;
             return d * float((s >> (6u * e)) & 63u) * float(z) - n * float((t >> (6u * e)) & 63u);
         }
         if (fmt == 6) \{
@@ -182,6 +370,10 @@ GNV_AT_MSL := """
             return nv_h(ushort((d >> (16u * (e & 1u))) & 65535u)) * float(s) * float(int(z) - 32);
         }
         uint z = (w[i * 16 + long(4u * e + (m >> 2))] >> (8u * (m & 3u))) & 255u;
+        if (fmt == 9) \{
+            device const ushort *dp = (device const ushort *)(w + all * 16 + i * 4) + e;
+            return nv_h(dp[0]) * float(int(z) - 128) + nv_h(dp[4]);
+        }
         uint d = w[all * 16 + (i >> 1) * 2 + long(e >> 1)];
         return nv_h(ushort((d >> (16u * (e & 1u))) & 65535u)) * float(int(z) - 128);
     }
@@ -195,7 +387,8 @@ GNV_AT_MSL := """
 """
 
 # The products. NV_IN 1: of the RMS norm of x by the weights gw; NV_OUT 0: to out, 1: added to out, 2: act(part 0) times
-# part 1. NV_F4, NV_F6, NV_F8: the formats among the parts.
+# part 1. NV_F4 to NV_F16: the formats among the parts. The source is `nv_mv_msl` (gnv.ail): this, a lane's walk for each format
+# the parts have, GNV_MV_END_MSL.
 GNV_MV_MSL := """
     // A weight's bits at the top of the mantissa under the exponent of 1 (`one`, a constant of the job: a literal would be
     // moved to a register again for every weight) are 1 + q / 16 (Q4_K), 1 + q / 64 (Q6_K) or 1 + q / 256 (Q8_0).
@@ -318,15 +511,24 @@ GNV_MV_MSL := """
             float4 c4 = (x0 + x1) + (x2 + x3); \\
             float c = (c4.x + c4.y) + (c4.z + c4.w);
 
+    // A fifth bit: bit 22 of 1 + q / 32.
+    #define NV_W5(v, sh, hi, x) t = fma(as_type<float>((((v sh) & 0x3C0000u) | ((h5 hi) & 0x400000u)) | one), x, t);
     // A lane's part of the sums of the four rows of group gr: every 32nd unit from `lane` on.
-    #if NV_F4
-    static inline void nv_lane4(NV_LANE) \{
+"""
+
+# Q4_K's walk; with NV_HI Q5_K's, which has fifth bits. NV_LN: its name, NV_TOP: 16 or 32.
+GNV_LANE4_MSL := """
+    static inline void NV_LN(NV_LANE) \{
         device const uint *w = (device const uint *)wb;
         uint nb = nh >> 4;
         device const uint4 *wg = (device const uint4 *)w + long(gr * nh) * 2;
         device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 8) + long(gr * nb) * 2;
         device const uint *sg = w + long(ng * nh) * 8 + long(ng * nb) * 4 + long(gr * nb) * 8;
         device const ushort *tg = (device const ushort *)(w + long(ng * nh) * 8 + long(ng * nb) * 12) + long(gr * nb) * 8;
+    #if NV_HI
+        device const ushort4 *hg = (device const ushort4 *)(w + long(ng * nh) * 8 + long(ng * nb) * 16) + long(gr * nh);
+        ushort4 nh4[NV_NP];
+    #endif
         uint4 na[NV_NP];
         uint4 nb4[NV_NP];
         ushort4 nd[NV_NP];
@@ -334,6 +536,11 @@ GNV_MV_MSL := """
         uint ns[NV_NP];
         uint nt[NV_NP];
         NV_Y
+    #if NV_HI
+    #define NV_LOADH(u) nh4[k] = hg[NV_PO(8, nh) + u];
+    #else
+    #define NV_LOADH(u)
+    #endif
     #define NV_LOAD4(u) \\
             if (u < nh) \{ \\
                 for (int k = 0; k < NV_NP; k++) \{ \\
@@ -343,6 +550,7 @@ GNV_MV_MSL := """
                     nm[k] = dg[NV_PO(8, nb * 2u) + (u >> 4) * 2u + 1u]; \\
                     ns[k] = sg[NV_PO(4, nb * 8u) + (u >> 1)]; \\
                     nt[k] = uint(tg[NV_PO(2, nb * 8u) + (u >> 1)]); \\
+                    NV_LOADH(u) \\
                 } \\
             }
         NV_LATER(NV_LOAD4(lane))
@@ -350,6 +558,10 @@ GNV_MV_MSL := """
         for (uint u = lane; u < nh; u += 32u) \{
             NV_HERE(NV_LOAD4(u))
             NV_HERE(NV_NEXT(u))
+    #if NV_HI
+            ushort4 ch[NV_NP];
+            for (int k = 0; k < NV_NP; k++) ch[k] = nh4[k];
+    #endif
             uint4 ca[NV_NP];
             uint4 cb[NV_NP];
             ushort4 cd[NV_NP];
@@ -378,6 +590,25 @@ GNV_MV_MSL := """
                 uint v0 = r == 0 ? a.x : (r == 1 ? a.z : (r == 2 ? b.x : b.z));
                 uint v1 = r == 0 ? a.y : (r == 1 ? a.w : (r == 2 ? b.y : b.w));
                 float t = -c;
+    #if NV_HI
+                uint h5 = uint(NV4(ch[z / 4], r));
+                NV_W5(v0, << 18, << 22, x0.x)
+                NV_W5(v0, << 14, << 21, x0.y)
+                NV_W5(v0, << 10, << 20, x0.z)
+                NV_W5(v0, << 6, << 19, x0.w)
+                NV_W5(v0, << 2, << 18, x1.x)
+                NV_W5(v0, >> 2, << 17, x1.y)
+                NV_W5(v0, >> 6, << 16, x1.z)
+                NV_W5(v0, >> 10, << 15, x1.w)
+                NV_W5(v1, << 18, << 14, x2.x)
+                NV_W5(v1, << 14, << 13, x2.y)
+                NV_W5(v1, << 10, << 12, x2.z)
+                NV_W5(v1, << 6, << 11, x2.w)
+                NV_W5(v1, << 2, << 10, x3.x)
+                NV_W5(v1, >> 2, << 9, x3.y)
+                NV_W5(v1, >> 6, << 8, x3.z)
+                NV_W5(v1, >> 10, << 7, x3.w)
+    #else
                 NV_W(v0, << 19, 0x780000u, x0.x)
                 NV_W(v0, << 15, 0x780000u, x0.y)
                 NV_W(v0, << 11, 0x780000u, x0.z)
@@ -394,14 +625,18 @@ GNV_MV_MSL := """
                 NV_W(v1, >> 1, 0x780000u, x3.y)
                 NV_W(v1, >> 5, 0x780000u, x3.z)
                 NV_W(v1, >> 9, 0x780000u, x3.w)
-                float ds = nv_h(NV4(dh, r)) * float((s >> uint(6 * r)) & 63u) * 16.0f;
+    #endif
+                float ds = nv_h(NV4(dh, r)) * float((s >> uint(6 * r)) & 63u) * NV_TOP;
                 float ms = nv_h(NV4(mh, r)) * float((m >> uint(6 * r)) & 63u) * 16.0f;
                 p[z] = fma(ds, t, fma(ms, c16, p[z]));
             }
         }
     }
-    #endif
+    #undef NV_LOAD4
+    #undef NV_LOADH
+"""
 
+GNV_LANE6_MSL := """
     #if NV_F6
     static inline void nv_lane6(NV_LANE) \{
         device const uint *w = (device const uint *)wb;
@@ -479,11 +714,47 @@ GNV_MV_MSL := """
     }
     #endif
 
-    #if NV_F8
-    static inline void nv_lane8(NV_LANE) \{
+    #if NV_F16
+    static inline void nv_lane16(NV_LANE) \{
+        device const half4 *wg = (device const half4 *)wb + long(gr * nh) * 16;
+        half4 nv[16 * NV_NP];
+        NV_Y
+    #define NV_LOAD16(u) \\
+            if (u < nh) \{ \\
+                for (int k = 0; k < NV_NP; k++) \\
+                    for (int r = 0; r < 16; r++) nv[16 * k + r] = wg[NV_PO(8, nh * 16u) + u * 16u + uint(r)]; \\
+            }
+        NV_LATER(NV_LOAD16(lane))
+        NV_LATER(NV_NEXT(lane))
+        for (uint u = lane; u < nh; u += 32u) \{
+            NV_HERE(NV_LOAD16(u))
+            NV_HERE(NV_NEXT(u))
+            half4 cv[16 * NV_NP];
+            for (int r = 0; r < 16 * NV_NP; r++) cv[r] = nv[r];
+            NV_LATER(NV_LOAD16((u + 32u)))
+            NV_X(u)
+            for (int z = 0; z < 4 * NV_NP; z++)
+                p[z] += (dot(float4(cv[4 * z]), x0) + dot(float4(cv[4 * z + 1]), x1)) + (dot(float4(cv[4 * z + 2]), x2) + dot(float4(cv[4 * z + 3]), x3));
+        }
+    }
+    #endif
+"""
+
+# Q8_0's walk; with NV_HI that of the layout 9, whose scales are for 16 columns and which has minimums.
+GNV_LANE8_MSL := """
+    static inline void NV_LN(NV_LANE) \{
         device const uint *w = (device const uint *)wb;
         device const uint4 *wg = (device const uint4 *)w + long(gr * nh) * 4;
+    #if NV_HI
+        device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 16) + long(gr * nh) * 2;
+        ushort4 nm[NV_NP];
+    #define NV_LOADD(u) \\
+                    nd[k] = dg[NV_PO(8, nh * 2u) + u * 2u]; \\
+                    nm[k] = dg[NV_PO(8, nh * 2u) + u * 2u + 1u];
+    #else
         device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 16) + long(gr * (nh >> 1));
+    #define NV_LOADD(u) nd[k] = dg[NV_PO(8, nh >> 1) + (u >> 1)];
+    #endif
         uint4 nv[4 * NV_NP];
         ushort4 nd[NV_NP];
         NV_Y
@@ -491,7 +762,7 @@ GNV_MV_MSL := """
             if (u < nh) \{ \\
                 for (int k = 0; k < NV_NP; k++) \{ \\
                     for (int r = 0; r < 4; r++) nv[4 * k + r] = wg[NV_PO(16, nh * 4u) + u * 4u + uint(r)]; \\
-                    nd[k] = dg[NV_PO(8, nh >> 1) + (u >> 1)]; \\
+                    NV_LOADD(u) \\
                 } \\
             }
         NV_LATER(NV_LOAD8(lane))
@@ -502,9 +773,14 @@ GNV_MV_MSL := """
             ushort4 cd[NV_NP];
             uint4 cv[4 * NV_NP];
             for (int k = 0; k < NV_NP; k++) cd[k] = nd[k];
+    #if NV_HI
+            ushort4 cm[NV_NP];
+            for (int k = 0; k < NV_NP; k++) cm[k] = nm[k];
+    #endif
             for (int r = 0; r < 4 * NV_NP; r++) cv[r] = nv[r];
             NV_LATER(NV_LOAD8((u + 32u)))
             NV_X(u)
+            float ca = c;
             c = c * -1.5f;
             for (int z = 0; z < 4 * NV_NP; z++) \{
                 int r = z % 4;
@@ -528,22 +804,37 @@ GNV_MV_MSL := """
                 NV_W(v.w, >> 1, 0x7F8000u, x3.z)
                 NV_W(v.w, >> 9, 0x7F8000u, x3.w)
                 p[z] = fma(nv_h(NV4(dh, r)) * 256.0f, t, p[z]);
+    #if NV_HI
+                p[z] = fma(nv_h(NV4(cm[z / 4], r)), ca, p[z]);
+    #endif
             }
         }
     }
-    #endif
+    #undef NV_LOAD8
+    #undef NV_LOADD
+"""
 
+GNV_MV_END_MSL := """
     static inline void nv_lanes(int fmt, NV_LANE) \{
         for (int r = 0; r < 4 * NV_NP; r++) p[r] = 0.0f;
         ss = 0.0f;
     #if NV_F4
         if (fmt == 4) nv_lane4(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
     #endif
+    #if NV_F5
+        if (fmt == 5) nv_lane5(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+    #endif
     #if NV_F6
         if (fmt == 6) nv_lane6(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
     #endif
     #if NV_F8
         if (fmt == 8) nv_lane8(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+    #endif
+    #if NV_F9
+        if (fmt == 9) nv_lane9(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+    #endif
+    #if NV_F16
+        if (fmt == 16) nv_lane16(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
     #endif
     }
 
@@ -1173,6 +1464,7 @@ GNV_GEMM_MSL := """
     // x's numbers of a step: eight at a time, NV_Q times a thread
     #define NV_Q (NV_GT * NV_K / 8 / NV_TH)
     #define NV_U(v, sh, m) half(fma(as_type<float>(((v sh) & m) | one), fa, fb))
+    #define NV_U5(v, sh, hi) half(fma(as_type<float>((((v sh) & 0x3C0000u) | ((h5 hi) & 0x400000u)) | one), fa, fb))
     #define NV_U2(v, s0, s1, m) as_type<uint>(half2(NV_U(v, s0, m), NV_U(v, s1, m)))
 
     kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[buffer(1)]], device NV_OT *out [[buffer(2)]],
@@ -1238,7 +1530,7 @@ GNV_GEMM_MSL := """
         uint xq = uint(NV_TH / NV_XC) * uint(cols);
         int xt = int(tid / uint(NV_XC)) * NV_GL + int(tid % uint(NV_XC)) * 8;
         int wo = int(tid / uint(NV_XC) * 4u + rp) * NV_GL + 16 * int(un);
-    #if NV_F == 4
+    #if NV_F == 4 || NV_F == 5
         uint nb = uint(cols) / 256u;
         device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 8u) + rp / 2u;
         device const ushort *dp = (device const ushort *)(w + all * 8u) + gw * (nb * 8u) + rp;
@@ -1249,6 +1541,16 @@ GNV_GEMM_MSL := """
         ushort tw;
         ushort2 dd;
         ushort2 dm;
+    #if NV_F == 5
+        device const ushort *hp = (device const ushort *)(w + all * 8u + ng * nb * 16u) + (gw * nh + un) * 4u + rp;
+        ushort2 hv;
+    #endif
+    #elif NV_F == 16
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 32u) + rp * 2u;
+        uint4 v;
+        uint4 v2;
+        uint4 v3;
+        uint4 v4;
     #elif NV_F == 6
         device const uint *wp = w + (gw * nh + un) * 12u;
         device const uint *sp = w + all * 12u + gw * nh + un;
@@ -1259,7 +1561,12 @@ GNV_GEMM_MSL := """
         ushort2 dd;
     #else
         device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 16u) + rp;
+    #if NV_F == 9
+        device const ushort *dp = (device const ushort *)(w + all * 16u) + (gw * nh + un) * 8u + rp;
+        ushort2 dm;
+    #else
         device const ushort *dp = (device const ushort *)(w + all * 16u) + gw * (nh * 2u) + un / 2u * 4u + rp;
+    #endif
         uint4 v;
         uint4 v2;
         ushort2 dd;
@@ -1287,6 +1594,19 @@ GNV_GEMM_MSL := """
                         NV_U2(v0, >> 5, >> 9, 0x780000u)))
                     NV_ST8(ws, o + 8, uint4(NV_U2(v1, << 19, << 15, 0x780000u), NV_U2(v1, << 11, << 7, 0x780000u), NV_U2(v1, << 3, >> 1, 0x780000u),
                         NV_U2(v1, >> 5, >> 9, 0x780000u)))
+    #elif NV_F == 5
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * float((sw >> sh) & 63u) * 32.0f;
+                    float fb = -fa - nv_h(e == 0 ? dm.x : dm.y) * float((((sw >> 24) | (uint(tw) << 8)) >> sh) & 63u);
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+                    uint h5 = uint(e == 0 ? hv.x : hv.y);
+                    NV_ST8(ws, o, uint4(as_type<uint>(half2(NV_U5(v0, << 18, << 22), NV_U5(v0, << 14, << 21))), as_type<uint>(half2(NV_U5(v0, << 10, << 20), NV_U5(v0, << 6, << 19))),
+                        as_type<uint>(half2(NV_U5(v0, << 2, << 18), NV_U5(v0, >> 2, << 17))), as_type<uint>(half2(NV_U5(v0, >> 6, << 16), NV_U5(v0, >> 10, << 15)))))
+                    NV_ST8(ws, o + 8, uint4(as_type<uint>(half2(NV_U5(v1, << 18, << 14), NV_U5(v1, << 14, << 13))), as_type<uint>(half2(NV_U5(v1, << 10, << 12), NV_U5(v1, << 6, << 11))),
+                        as_type<uint>(half2(NV_U5(v1, << 2, << 10), NV_U5(v1, >> 2, << 9))), as_type<uint>(half2(NV_U5(v1, >> 6, << 8), NV_U5(v1, >> 10, << 7)))))
+    #elif NV_F == 16
+                    NV_ST8(ws, o, (e == 0 ? v : v3))
+                    NV_ST8(ws, o + 8, (e == 0 ? v2 : v4))
     #elif NV_F == 6
                     int si = int(sw << (24u - 8u * (rp + uint(e)))) >> 24;
                     float fa = nv_h(e == 0 ? dd.x : dd.y) * float(si) * 64.0f;
@@ -1303,6 +1623,9 @@ GNV_GEMM_MSL := """
     #else
                     float fa = nv_h(e == 0 ? dd.x : dd.y) * 256.0f;
                     float fb = fa * -1.5f;
+    #if NV_F == 9
+                    fb += nv_h(e == 0 ? dm.x : dm.y);
+    #endif
                     uint4 y = e == 0 ? v : v2;
                     NV_ST8(ws, o, uint4(NV_U2(y.x, << 15, << 7, 0x7F8000u), NV_U2(y.x, >> 1, >> 9, 0x7F8000u), NV_U2(y.y, << 15, << 7, 0x7F8000u),
                         NV_U2(y.y, >> 1, >> 9, 0x7F8000u)))
@@ -1316,7 +1639,10 @@ GNV_GEMM_MSL := """
                 // what the loads bring is not looked at before the next step
                 for (int q = 0; q < NV_Q; q++) u[q] = *(device const uint4 *)(x + (xo + uint(q) * xq + uint(k1)));
                 uint c = uint(k1) / 16u;
-    #if NV_F == 4
+    #if NV_F == 4 || NV_F == 5
+    #if NV_F == 5
+                hv = *(device const ushort2 *)(hp + c * 4u);
+    #endif
                 v = wp[c * 2u];
                 sw = sp[c >> 1];
                 tw = tp[c >> 1];
@@ -1324,6 +1650,11 @@ GNV_GEMM_MSL := """
                     dd = *(device const ushort2 *)(dp + (c >> 4) * 8u);
                     dm = *(device const ushort2 *)(dp + (c >> 4) * 8u + 4u);
                 }
+    #elif NV_F == 16
+                v = wp[c * 8u];
+                v2 = wp[c * 8u + 1u];
+                v3 = wp[c * 8u + 2u];
+                v4 = wp[c * 8u + 3u];
     #elif NV_F == 6
                 v = *(device const uint4 *)(wp + c * 12u + 4u * rp);
                 v2 = *(device const uint2 *)(wp + c * 12u + 4u + rp);
@@ -1332,7 +1663,12 @@ GNV_GEMM_MSL := """
     #else
                 v = wp[c * 4u];
                 v2 = wp[c * 4u + 1u];
+    #if NV_F == 9
+                dd = *(device const ushort2 *)(dp + c * 8u);
+                dm = *(device const ushort2 *)(dp + c * 8u + 4u);
+    #else
                 dd = *(device const ushort2 *)(dp + (c >> 1) * 4u);
+    #endif
     #endif
             }
             if (k0 < cb) continue;

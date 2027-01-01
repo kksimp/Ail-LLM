@@ -3,7 +3,7 @@ use std.gpu
 use std.gpu.kquant
 use std.time
 
-# `--gpu-token stdh` and `stdf` on CUDA and Vulkan for the dense families whose matrices are all Q4_K, Q6_K or Q8_0: a
+# `--gpu-token stdh` and `stdf` on CUDA and Vulkan for the dense families whose matrices are K-quants or GGUF's other small formats (`nv_fmt`): a
 # plan of our own in place of std.gpu.token's. What a model needs of it is the plan `std_plan` makes (gstd_dense.ail), from
 # the file's metadata; what it does not run stays with std.gpu.token (`nv_why`).
 #
@@ -125,7 +125,7 @@ fn nv_fail(err gpu.GpuError) Fail
 ## Why the plan cannot run `m`, or "".
 fn nv_why(m Model) str
     c := m.cfg
-    if not std_kq(m)
+    if m.head.fmt == FMT_MLX
         return "its weights are not GGUF's"
     p := std_plan(m) else err
         return err.msg
@@ -165,14 +165,92 @@ fn nv_mats(l Layer) List[QLin]
     [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
 
 fn nv_mat_why(q QLin) str
-    f := std_fmt(q.fmt)
-    if not [4, 6, 8].contains(f) or q.cols % (if f == 8 then 32 else 256) != 0
+    if nv_fmt(q.fmt) == 0 or q.cols % (if nv_32(q.fmt) then 32 else 256) != 0
         return "a matrix of {q.cols} columns in {fmt_name(q.fmt)}"
     ""
 
+## The layout a matrix of `fmt` has on the card (gnv_msl.ail), 0 for none. With one scale for 32 weights and no minimum a
+## format goes into Q8_0's layout as it is (`nv_src`).
+fn nv_fmt(fmt int) int
+    if nv_src(fmt) > 0
+        return 8
+    for p in [
+        (FMT_Q4_K, 4),
+        (FMT_Q5_K, 5),
+        (FMT_Q6_K, 6),
+        (FMT_Q8_0, 8),
+        (FMT_Q2_K, 9),
+        (FMT_Q4_1, 9),
+        (FMT_Q5_1, 9),
+        (FMT_F16, 16),
+        (FMT_BF16, 16),
+    ]
+        if p.0 == fmt
+            return p.1
+    0
+
+## Whether `fmt` has blocks of 32 weights or none, not of 256.
+fn nv_32(fmt int) bool
+    [
+        FMT_Q8_0,
+        FMT_Q4_0,
+        FMT_Q5_0,
+        FMT_MXFP4,
+        FMT_IQ4_NL,
+        FMT_Q4_1,
+        FMT_Q5_1,
+        FMT_F16,
+        FMT_BF16,
+    ].contains(fmt)
+
+## The number `fmt` has in GNV_PACK_AS8_MSL, 0 for a format that is not repacked as Q8_0.
+fn nv_src(fmt int) int
+    for p in [
+        (FMT_Q4_0, 40),
+        (FMT_Q5_0, 50),
+        (FMT_IQ4_NL, 42),
+        (FMT_IQ4_XS, 43),
+        (FMT_MXFP4, 48),
+        (FMT_Q3_K, 3),
+    ]
+        if p.0 == fmt
+            return p.1
+    0
+
+## The bytes of a row of `q` in the file.
+fn nv_rb(q QLin) int
+    if q.fmt == FMT_Q4_0
+        return q.cols / 32 * 18
+    if q.fmt == FMT_Q3_K
+        return q.cols / 256 * Q3K_BLOCK
+    if q.fmt == FMT_Q5_K or q.fmt == FMT_Q2_K
+        return q.cols / 256 * kblock_bytes(q.fmt)
+    if nv_src(q.fmt) > 0 or nv_fmt(q.fmt) >= 9
+        return dq_row_bytes(q.fmt, q.cols)
+    kquant.row_bytes(nv_fmt(q.fmt), q.cols)
+
 ## The bytes of a repacked matrix.
 fn nv_size(fmt int, rows int, cols int) int
-    (rows + 3) / 4 * 4 * kquant.row_bytes(fmt, cols)
+    row := if fmt == 5
+        cols / 256 * 176
+    elif fmt == 9
+        cols / 16 * 20
+    elif fmt == 16
+        2 * cols
+    else
+        kquant.row_bytes(fmt, cols)
+    (rows + 3) / 4 * 4 * row
+
+## The kernel that packs `fmt`: its defines and its name; no name for those compiled with the others (`pack4`, `pack6`, `pack8`).
+fn nv_packer(fmt int)(str, str)
+    if nv_src(fmt) > 0
+        return ("#define NV_SRC {nv_src(fmt)}\n", "nv_pack8as")
+    f := nv_fmt(fmt)
+    if f == 5
+        return ("#define NV_BB 176\n", "nv_pack4")
+    if f >= 9
+        return ("#define NV_SRC {std_fmt(fmt)}\n", "nv_pack{f}")
+    ("", "")
 
 ## The plan on the device; without `passes` prompts are read a token at a time.
 fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
@@ -218,7 +296,7 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
     mut most := 32 * 1024 * 1024
     for l in m.layers
         for q in nv_mats(l)
-            most = most.max(nv_size(std_fmt(q.fmt), q.rows, q.cols))
+            most = most.max(nv_size(nv_fmt(q.fmt), q.rows, q.cols))
     stage := dev.buffer(most) else err
         return nv_fail(err)
     perm := dev.buffer(4 * c.hd) else err
@@ -405,7 +483,7 @@ fn NvUp.mat(self, m Model, qs List[QLin], ph List[int]) NvMat ! Fail
     mut rows := 0
     mut bias := List[float]()
     for q in qs
-        f := std_fmt(q.fmt)
+        f := nv_fmt(q.fmt)
         parts.push(NvPart(fmt: f, rows: q.rows, off: at))
         at += (nv_size(f, q.rows, q.cols) + 255) / 256 * 256
         rows += (q.rows + 3) / 4 * 4
@@ -438,7 +516,18 @@ fn NvUp.embed(self, m Model, head NvMat) NvMat? ! Fail
     self.mat(m, [m.embed], [0])?
 
 fn NvUp.pack(self, m Model, q QLin, ph int, w gpu.Buffer, p NvPart) ! Fail
-    rb := kquant.row_bytes(p.fmt, q.cols)
+    rb := nv_rb(q)
+    src, kernel := nv_packer(q.fmt)
+    k := if src == "" then "pack{p.fmt}" else "{kernel} {q.fmt}"
+    if not self.ps.m.contains(k)
+        more := if kernel
+            == "nv_pack8as" then GNV_PACK_AS8_MSL elif kernel
+            == "nv_pack4" then "" else GNV_PACK_AS9_MSL
+        self.ps.m[k] = self.dev.pipeline(
+            "{src}{GNV_HEAD_MSL}\n{GNV_PACK_MSL}\n{more}",
+            kernel,
+        ) else err
+            return Fail(msg: "{kernel}: {err}")
     ng := (q.rows + 3) / 4
     # whole heads at a time where the rows of a head change places
     unit := if ph == 0 then 1 else (ph / 4).max(1)
@@ -449,9 +538,16 @@ fn NvUp.pack(self, m Model, q QLin, ph int, w gpu.Buffer, p NvPart) ! Fail
         have := (4 * n).min(q.rows - 4 * g0)
         self.stage.put_range(0, m.d, q.woff + 4 * g0 * rb, have * rb)
         self.dev.run_all([gpu.Job(
-            p: self.ps.m["pack{p.fmt}"],
+            p: self.ps.m[k],
             bufs: [self.stage, self.perm, w],
-            consts: [q.cols, ng, g0, p.off, ph],
+            consts: if src == "" or kernel == "nv_pack4" then [q.cols, ng, g0, p.off, ph] else [
+                q.cols,
+                ng,
+                g0,
+                p.off,
+                ph,
+                rb,
+            ],
             n: n * (q.cols / 16),
         )]) else err
             return nv_fail(err)
@@ -461,12 +557,27 @@ fn NvUp.pack(self, m Model, q QLin, ph int, w gpu.Buffer, p NvPart) ! Fail
 
 # ---- A step ----
 
+NV_FMTS := [4, 5, 6, 8, 9, 16]
+
+## The source of `nv_mv` with the walks of the formats `a` has.
+fn nv_mv_msl(a NvMat) str
+    mut s := GNV_MV_MSL
+    for w in [
+        (4, "#define NV_HI 0\n#define NV_TOP 16.0f", GNV_LANE4_MSL),
+        (5, "#define NV_HI 1\n#define NV_TOP 32.0f", GNV_LANE4_MSL),
+        (8, "#define NV_HI 0", GNV_LANE8_MSL),
+        (9, "#define NV_HI 1", GNV_LANE8_MSL),
+    ]
+        if a.parts.any(|p| p.fmt == w.0)
+            s = "{s}\n#undef NV_HI\n#undef NV_TOP\n#undef NV_LN\n#define NV_LN nv_lane{w.0}\n{w.1}\n{w.2}"
+    "{s}\n{GNV_LANE6_MSL}\n{GNV_MV_END_MSL}"
+
 ## The product kernel's name for an input (1: normed), an output (`NV_OUT`) and the matrices' formats.
 fn nv_mv_name(a NvMat, norm bool, out int) str
-    mut fs := 0
-    for f in [4, 6, 8]
+    mut fs := ""
+    for f in NV_FMTS
         if a.parts.any(|p| p.fmt == f)
-            fs += f.max(1)
+            fs = "{fs}.{f}"
     "mv {if norm then 1 else 0} {out} {fs}{if nv_rows8(a) then " 8" else ""}"
 
 ## The threadgroups that share a query head's positions in a step: few heads alone would leave most of a card without work.
@@ -495,18 +606,18 @@ fn NvDev.need(self, a NvMat) ! Fail
             if self.ps.m.contains(k)
                 continue
             # 4 bits are faster without the loads ahead, 6 bits with them.
-            pre := (env.get("AIL_LLM_NV_PRE") else "").to_int() else (if a.parts.any(|p| p.fmt != 4) then 1 else 0)
+            pre := (env.get("AIL_LLM_NV_PRE") else "").to_int() else (if a.parts.any(|p| p.fmt > 5) then 1 else 0)
             mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n#define NV_PRE {pre}\n#define NV_PAIR {if out == 2 and nv_pair(a) then 1 else 0}\n#define NV_R8 {if out != 2 and nv_rows8(a) then 1 else 0}\n"
-            for f in [4, 6, 8]
+            for f in NV_FMTS
                 src = "{src}#define NV_F{f} {if a.parts.any(|p| p.fmt == f) then 1 else 0}\n"
             self.ps.m[k] = self.dev.pipeline(
-                "{src}#define NV_PP 0\n{GNV_HEAD_MSL}\n{GNV_MV_MSL}",
+                "{src}#define NV_PP 0\n{GNV_HEAD_MSL}\n{nv_mv_msl(a)}",
                 "nv_mv",
             ) else err
                 return Fail(msg: "nv_mv: {err}")
             if out == 1
                 self.ps.m["{k} parts"] = self.dev.pipeline(
-                    "{src}#define NV_PP {nv_parts(self.nh)}\n#define NV_PU {self.hd / 16}\n{GNV_HEAD_MSL}\n{GNV_MV_MSL}",
+                    "{src}#define NV_PP {nv_parts(self.nh)}\n#define NV_PU {self.hd / 16}\n{GNV_HEAD_MSL}\n{nv_mv_msl(a)}",
                     "nv_mv",
                 ) else err
                     return Fail(msg: "nv_mv: {err}")
