@@ -254,7 +254,7 @@ fn glue_norm_pack(cfg Config, x List[float], w List[float], nb List[float], dim 
         mut col := List[GRun]()
         for j in 0..nr
             col.push(rs[j].pop() else GRun(b: bytes.from_list([]), s: []))
-        out.push(gblock_join(col, nt, dim, ms[k]))
+        out.push(gblock_all(col, nt, dim, ms[k]))
     out.reverse()
     out
 
@@ -286,12 +286,12 @@ fn glue_norm_parts(nr int) int
 ## `j * np..`): each run's bytes, scales and corrections, part after part.
 fn glue_block(parts List[GRun], nr int, np int, nt int, cols int, m QLin) GBlock
     if np == 1
-        return gblock_join(parts, nt, cols, m)
+        return gblock_all(parts, nt, cols, m)
     rs := [glue_run(parts, j * np, np) par for j in 0..nr]
-    gblock_join(rs, nt, cols, m)
+    gblock_all(rs, nt, cols, m)
 
 ## Parts `a..a + np` of `parts` as one run: bytes one after the other, then
-## all the scales, then all the corrections (`gblock_join` splits them).
+## all the scales, then all the corrections (`gblock_all` splits them).
 fn glue_run(parts List[GRun], a int, np int) GRun
     mut n := 0
     mut ns := 0
@@ -388,8 +388,7 @@ fn glue_rows(d bytes, ms List[QLin], i int, a int, b int, gbs List[GBlock], p in
     gb := gbs[p]
     mut ys := List[float]()
     ys.reserve((b - a) * gb.nt)
-    for j in 0..gb.runs.len()
-        krows_n(mut ys, d, mm, a, b, gb, j)
+    krows_all(mut ys, d, mm, a, b, gb)
     ys
 
 ## The bias of rows `a..a + n` of `ms[i]`, empty for none.
@@ -714,6 +713,7 @@ fn glue_ffn_part(
         return glue_ffn_tile(d, cfg, l, a, b, gg, pack, j0, j1)
     # Run `j`'s activations, token-major (`t * nr + r`), a list a run so the packing takes it whole.
     mut os := [[0.0 for _i in 0..nr * gg.n[j]] for j in j0..j1]
+    one := glue_ffn_joined(gg, j0, j1)
     # The lists kept from tile to tile: the floats a block allocates are what
     # sets how often the collector stops every thread, and lists this long
     # come from the allocator under one lock for all threads.
@@ -726,9 +726,15 @@ fn glue_ffn_part(
     while c < b
         e := b.min(c + tile)
         nc := e - c
+        if one
+            glue_ffn_act(mut s, mut g, mut u, d, cfg, l, c, e, gg, -1)
+        mut so := 0
         for j in j0..j1
-            glue_ffn_act(mut s, mut g, mut u, d, cfg, l, c, e, gg, j)
-            glue_ffn_put(mut os[j - j0], c - a, nr, s, gg.n[j], nc)
+            if not one
+                glue_ffn_act(mut s, mut g, mut u, d, cfg, l, c, e, gg, j)
+            glue_ffn_put(mut os[j - j0], c - a, nr, s, so, gg.n[j], nc)
+            if one
+                so += nc * gg.n[j]
         c = e
     mut out := List[GRun]()
     for j in j0..j1
@@ -740,8 +746,12 @@ fn glue_ffn_part(
         out.push(GRun(b: bb, s: sc))
     out
 
-## Rows `a..b` of the MLP's activations for run `j` of `gg` into `s`, a row's tokens side by side. `g` and `u` are room for
-## gate's and up's products.
+## Whether the gate/up tasks of runs `j0..j1` take them in one call (`krows_all`): every run, joined.
+fn glue_ffn_joined(gg GBlock, j0 int, j1 int) bool
+    gg.sj.len() > 0 and j0 == 0 and j1 == gg.runs.len()
+
+## Rows `a..b` of the MLP's activations for run `j` of `gg` into `s`, a row's tokens side by side, or with `j` -1 for every
+## run, run after run. `g` and `u` are room for gate's and up's products.
 fn glue_ffn_act(
     mut s List[float],
     mut g List[float],
@@ -755,10 +765,16 @@ fn glue_ffn_act(
     j int,
 )
     u.clear()
-    krows_n(mut u, d, l.up, a, b, gg, j)
+    if j < 0
+        krows_all(mut u, d, l.up, a, b, gg)
+    else
+        krows_n(mut u, d, l.up, a, b, gg, j)
     if l.gated
         g.clear()
-        krows_n(mut g, d, l.gate, a, b, gg, j)
+        if j < 0
+            krows_all(mut g, d, l.gate, a, b, gg)
+        else
+            krows_n(mut g, d, l.gate, a, b, gg, j)
         if cfg.act == ACT_SILU and cfg.act32
             silu_into32(mut s, g, u)
         else
@@ -767,13 +783,16 @@ fn glue_ffn_act(
     # A plain MLP: up's bias, then `act_plain`, number by number as the
     # passes' `mlp_split` (row `a + i / n` of a row's `n` tokens).
     if not l.up.bias.is_empty()
-        glue_add_rows(mut u, l.up.bias, a, b - a, gg.n[j])
+        mut at := 0
+        for q in (if j < 0 then 0 else j)..(if j < 0 then gg.runs.len() else j + 1)
+            glue_add_rows(mut u, at, l.up.bias, a, b - a, gg.n[q])
+            at += (b - a) * gg.n[q]
     s = act_plain(cfg, l, u, 0, u.len())
 
-## A run's activations `s` (`nc` rows of its `n` tokens) token-major into `o`: token `t`'s from `at + t * nr`.
-fn glue_ffn_put(mut o List[float], at int, nr int, s List[float], n int, nc int)
+## A run's activations `s[so..]` (`nc` rows of its `n` tokens) token-major into `o`: token `t`'s from `at + t * nr`.
+fn glue_ffn_put(mut o List[float], at int, nr int, s List[float], so int, n int, nc int)
     for t in 0..n
-        mut i := t
+        mut i := so + t
         mut q := at + t * nr
         for _r in 0..nc
             o[q] = s[i]
@@ -806,15 +825,22 @@ fn glue_ffn_tile(
     u.reserve(nr * 16)
     o.reserve(nr * 16)
     mut out := List[GRun]()
+    one := glue_ffn_joined(gg, j0, j1)
+    if one
+        glue_ffn_act(mut s, mut g, mut u, d, cfg, l, a, b, gg, -1)
+    mut so := 0
     for j in j0..j1
         n := gg.n[j]
-        glue_ffn_act(mut s, mut g, mut u, d, cfg, l, a, b, gg, j)
+        if not one
+            glue_ffn_act(mut s, mut g, mut u, d, cfg, l, a, b, gg, j)
         o.clear()
         for t in 0..n
-            mut i := t
+            mut i := so + t
             for _r in 0..nr
                 o.push(s[i])
                 i += n
+        if one
+            so += nr * n
         if not pack
             out.push(GRun(b: b"", s: o))
             continue
@@ -823,11 +849,11 @@ fn glue_ffn_tile(
         out.push(GRun(b: bb, s: sc))
     out
 
-## `u[r * n + t] += bias[a + r]`: a row's `n` tokens side by side.
-fn glue_add_rows(mut u List[float], bias List[float], a int, nr int, n int)
+## `u[at + r * n + t] += bias[a + r]`: a row's `n` tokens side by side.
+fn glue_add_rows(mut u List[float], at int, bias List[float], a int, nr int, n int)
     for r in 0..nr
         bv := bias[a + r]
-        for i in r * n..(r + 1) * n
+        for i in at + r * n..at + (r + 1) * n
             u[i] = u[i] + bv
 
 ## Run `j` of down's input from the gate/up tasks' parts.
@@ -875,13 +901,13 @@ fn glue_att_pack(heads List[List[float]], nt int, nk int, o QLin, sw List[float]
     nr := (nt + 15) / 16
     if not sw.is_empty()
         rs := [glue_att_sub(heads, j * 16, nt.min(j * 16 + 16), nk, o, sw, eps) par for j in 0..nr]
-        return gblock_join(rs, nt, o.cols, o)
+        return gblock_all(rs, nt, o.cols, o)
     # A task a run, all its heads (one region, no join); by heads in parts
     # (`AIL_LLM_ATT_PARTS=1`, a task a run and KV head, then a join a run) for
     # timing. The same bytes.
     if not glue_att_parted() or w % agroup(o) != 0 or heads.any(|h| h.len() != w)
         rs := [glue_att_part(heads, j * 16, nt.min(j * 16 + 16), nk, 0, nk, o) par for j in 0..nr]
-        return gblock_join(rs, nt, o.cols, o)
+        return gblock_all(rs, nt, o.cols, o)
     parts := [
         glue_att_part(heads, i / nk * 16, nt.min(i / nk * 16 + 16), nk, i % nk, i % nk + 1, o) par
         for i in 0..nr * nk
@@ -904,7 +930,7 @@ fn glue_att_tiles(tiles List[List[float]], nt int, qb int, nkv int, qw int, o QL
     nr := (nt + 15) / 16
     nq := (nt + qb - 1) / qb
     rs := [glue_att_tiles_run(tiles, j * 16, nt.min(j * 16 + 16), qb, nq, nkv, qw, o) par for j in 0..nr]
-    gblock_join(rs, nt, o.cols, o)
+    gblock_all(rs, nt, o.cols, o)
 
 fn glue_att_tiles_run(tiles List[List[float]], t0 int, t1 int, qb int, nq int, nkv int, qw int, o QLin) GRun
     mut flat := List[float]()
@@ -1063,7 +1089,7 @@ fn glue_layer(
         glue_ffn_pack(parts, j, gg.n[j], l.down, l.sub2, cfg.eps) par
         for j in 0..gg.runs.len()
     ]
-    gd := [gblock_join(rs, nt, l.down.cols, l.down)]
+    gd := [gblock_all(rs, nt, l.down.cols, l.down)]
     t0 = tmark(mut tm, TM_FFN, t0)
     glue_out(m, l.down, gd, l.post2, mut x, nt)
     _t := tmark(mut tm, TM_DOWN, t0)
