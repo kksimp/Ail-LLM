@@ -1,0 +1,224 @@
+use std.env
+use std.gpu
+
+# The attention of one token's step over a long cache, spread over the whole chip (ghyb.ail). `q35_attn_simd` gives each key head
+# one threadgroup, and a threadgroup runs on one core: a model with two key heads (Falcon-H1, Qwen 3.5) then leaves the other
+# cores idle while two of them walk the cache. Here a threadgroup takes `HP_NQ` of a key head's query heads and every
+# `HP_P`-th part of the positions; with more than one part a second job adds the parts.
+
+## SIMD groups a threadgroup.
+HYB_ATTP_SG := 16
+
+## The form of a token's attention: `nq` query heads and one of `parts` parts of the positions a threadgroup.
+struct HybAttp
+    nq int
+    parts int
+    one gpu.Pipeline
+    sum gpu.Pipeline
+    pb gpu.Buffer
+
+## `AIL_LLM_HYB_ATTP`: "QUERY_HEADS PARTS"; 0: the form with a threadgroup a key head, or none of these.
+fn hyb_attp_shape(nh int, nkv int)(int, int)
+    nq := nh / nkv
+    if e := env.get("AIL_LLM_HYB_ATTP")
+        p := e.split(" ").map(|s| s.to_int() else 0)
+        if p.len() != 2 or p[0] <= 0 or p[1] <= 0
+            return (0, 0)
+        return (if nq % p[0] == 0 and p[0] <= 4 then p[0] else 1, p[1].min(32))
+    # As many threadgroups as keep every core of a small chip at work.
+    if nkv >= 8
+        return (0, 0)
+    (1, if nh >= 8 then 1 else 8 / nh + 1)
+
+fn hyb_attp(dev gpu.Device, nh int, nkv int, hd int, gate str) HybAttp? ! Fail
+    n, parts := hyb_attp_shape(nh, nkv)
+    hyb_attp_of(dev, n, parts, nh, hd, gate)
+
+fn hyb_attp_of(dev gpu.Device, n int, parts int, nh int, hd int, gate str) HybAttp? ! Fail
+    if n == 0
+        return none
+    vec := if n == 1 then "float" else "float{n}"
+    lib := dev.library("#define HP_V {vec}\n#define HP_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define HP_NQ {n}\n#define HP_HP {hd / 32}\n#define HP_N {HYB_ATTP_SG}\n#define HP_P {parts}\n#define HP_GATE(g) {gate}\n{HYB_ATTP_MSL}") else err
+        return hyb_fail(err)
+    one := lib.pipeline(dev, "hyb_attp") else err
+        return hyb_fail(err)
+    sum := lib.pipeline(dev, "hyb_attp_sum") else err
+        return hyb_fail(err)
+    HybAttp(
+        nq: n,
+        parts: parts,
+        one: one,
+        sum: sum,
+        pb: hyb_zeros(dev, if parts > 1 then nh * parts * (hd + 2) else 4)?,
+    )
+
+## The attention of the queries `qb` (their gates `goff` bytes into `gb`) at position `pos` over the cache `st`, into `out`, and
+## after it, with parts, the job that adds them. `shape`: query heads, key heads, a head's numbers.
+fn HybAttp.jobs(
+    self,
+    qb gpu.Buffer,
+    goff int,
+    st DevState,
+    out gpu.Buffer,
+    pos int,
+    shape List[int],
+    scale float,
+) List[gpu.Job]
+    nh := shape[0]
+    mut js := [gpu.Job(
+        p: self.one,
+        bufs: [qb, st.s0, st.s1, qb, out, self.pb],
+        offs: [0, 0, 0, goff],
+        consts: [pos].concat(shape).concat([fbits(scale)]),
+        n: nh / self.nq * self.parts * 32 * HYB_ATTP_SG,
+        tg: 32 * HYB_ATTP_SG,
+    )]
+    if self.parts > 1
+        js.push(gpu.Job(
+            p: self.sum,
+            bufs: [self.pb, qb, out],
+            offs: [0, goff],
+            consts: [shape[2]],
+            n: nh * shape[2],
+            tg: 128,
+        ))
+    js
+
+HYB_ATTP_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // A part's largest score and its sum of exponentials, then the `hd` sums of values, of each query head.
+    kernel void hyb_attp(device const float *q [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+        device const float *gate [[buffer(3)]], device float *out [[buffer(4)]], device float *pb [[buffer(5)]],
+        constant int &pos [[buffer(6)]], constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &hd [[buffer(9)]],
+        constant int &scaleb [[buffer(10)]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup HP_V to[HP_N * 32];
+        threadgroup HP_V tm[HP_N];
+        threadgroup HP_V ts[HP_N];
+        int part = int(gid) % HP_P;
+        int h0 = int(gid) / HP_P * HP_NQ;
+        int kh = h0 / (nh / nkv);
+        float scale = as_type<float>(scaleb);
+        HP_V qv[HP_HP];
+        HP_V o[HP_HP];
+        for (int r = 0; r < HP_HP; r++) \{
+            for (int e = 0; e < HP_NQ; e++) HP_AT(qv[r], e) = q[(h0 + e) * hd + int(lane) + 32 * r] * scale;
+            o[r] = HP_V(0.0f);
+        }
+        HP_V m = HP_V(-1e30f);
+        HP_V sum = HP_V(0.0f);
+        long w = long(nkv * hd);
+        // Every SIMD group walks as far as the first (`gem_attn` says why).
+        for (int p0 = part * HP_N; p0 <= pos; p0 += HP_N * HP_P) \{
+            bool in = p0 + int(sg) <= pos;
+            int p = in ? p0 + int(sg) : pos;
+            long at = long(p) * w + long(kh * hd + int(lane));
+            device const half *k = kc + at;
+            device const half *v = vc + at;
+            HP_V d = HP_V(0.0f);
+            for (int r = 0; r < HP_HP; r++) d += qv[r] * float(k[32 * r]);
+            d = simd_sum(d);
+            if (!in) d = HP_V(-1e30f);
+            HP_V nm = max(m, d);
+            HP_V f = exp(m - nm);
+            HP_V x = in ? exp(d - nm) : HP_V(0.0f);
+            m = nm;
+            sum = sum * f + x;
+            for (int r = 0; r < HP_HP; r++) o[r] = o[r] * f + x * float(v[32 * r]);
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        HP_V top = tm[0];
+        for (int i = 1; i < HP_N; i++) top = max(top, tm[i]);
+        HP_V all = HP_V(0.0f);
+        for (int i = 0; i < HP_N; i++) all += ts[i] * exp(tm[i] - top);
+        HP_V fac = HP_V(0.0f);
+        if (lane < HP_N) fac = exp(tm[lane] - top);
+    #if HP_P > 1
+        device float *pp = pb + long(h0 * HP_P + part * HP_NQ) * long(hd + 2);
+        if (sg == 0 && lane == 0)
+            for (int e = 0; e < HP_NQ; e++) \{
+                pp[e * (hd + 2)] = HP_AT(top, e);
+                pp[e * (hd + 2) + 1] = HP_AT(all, e);
+            }
+    #else
+        fac = fac / all;
+    #endif
+        for (int r = 0; r < HP_HP; r++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[sg * 32 + lane] = o[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += HP_N) \{
+                HP_V a = HP_V(0.0f);
+                if (lane < HP_N) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0)
+                    for (int e = 0; e < HP_NQ; e++) \{
+    #if HP_P > 1
+                        pp[e * (hd + 2) + 2 + j + 32 * r] = HP_AT(a, e);
+    #else
+                        int c = (h0 + e) * hd + j + 32 * r;
+                        out[c] = HP_AT(a, e) / HP_GATE(gate[c]);
+    #endif
+                    }
+            }
+        }
+    }
+
+    // The parts of each query head, `HP_NQ` heads beside each other within a part.
+    kernel void hyb_attp_sum(device const float *pb [[buffer(0)]], device const float *gate [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &hd [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        int h = int(i) / hd;
+        int c = int(i) % hd;
+        int h0 = h / HP_NQ * HP_NQ;
+        float top = -1e30f;
+        for (int p = 0; p < HP_P; p++) top = max(top, pb[long(h0 * HP_P + p * HP_NQ + h - h0) * long(hd + 2)]);
+        float all = 0.0f;
+        float s = 0.0f;
+        for (int p = 0; p < HP_P; p++) \{
+            device const float *pp = pb + long(h0 * HP_P + p * HP_NQ + h - h0) * long(hd + 2);
+            float f = exp(pp[0] - top);
+            all += pp[1] * f;
+            s += pp[2 + c] * f;
+        }
+        out[i] = s / all / HP_GATE(gate[i]);
+    }
+"""
+
+## Skipped where there is no GPU. Positions that fill no part, one and many; heads together and alone; gates.
+@needs(fs) @test fn attention_in_parts_is_the_softmax_as_written()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    hd := 64
+    nh := 8
+    nkv := 2
+    for c in [[1, 1], [4, 1], [1, 3], [2, 4], [4, 8]]
+        for pos in [0, 9, 130, 700]
+            w := hyb_attp_of(dev, c[0], c[1], nh, hd, "(1.0f + exp(-(g)))")? else continue
+            n := pos + 1
+            halves := |xs List[float]| [(v * 1024.0).round() / 1024.0 for v in xs]
+            ks := halves(q35_noise(n * nkv * hd, 3))
+            vs := halves(q35_noise(n * nkv * hd, 5))
+            q := q35_noise(2 * nh * hd, 7)
+            out := hyb_zeros(dev, nh * hd)?
+            st := DevState(gdn: false, s0: hyb_test_halves(dev, ks)?, s1: hyb_test_halves(dev, vs)?)
+            for j in w.jobs(fbuf(dev, q)?, 4 * nh * hd, st, out, pos, [nh, nkv, hd], 0.5)
+                hyb_test_run(dev, [j])?
+            mut want := List[float]()
+            for h in 0..nh
+                row := |p int| (p * nkv + h / 4) * hd
+                ws := [
+                    ([q[h * hd + j] * ks[row(p) + j] for j in 0..hd].sum() * 0.5).exp()
+                    for p in 0..n
+                ]
+                all := ws.sum()
+                for j in 0..hd
+                    gate := 1.0 + (-q[(nh + h) * hd + j]).exp()
+                    want.push([ws[p] * vs[row(p) + j] for p in 0..n].sum() / all / gate)
+            far := q35_far(want, out.read_f32(nh * hd))
+            assert(far < 2e-3, "{c[0]} heads, {c[1]} parts, position {pos}: {far}")
