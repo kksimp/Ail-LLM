@@ -88,9 +88,9 @@ A prompt on the command line and `serve` start each model with the fastest setti
 
 | Machine | Model | Runs as |
 |---|---|---|
-| Mac | Qwen 3.5 | `--gpu-token q35` |
+| Mac | Qwen 3.5, an MLX directory | `--gpu-token q35` |
 | Mac | Dory 2.0 | `--gpu-token dory` |
-| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H, MiniCPM3, LFM3, Spark-X 2.5, Nanbeige 4, K2-Horizon without gates | the CPU until the GPU's times are in; `--gpu-token hyb` or `AIL_LLM_AUTO_HYB=1` runs them on the GPU |
+| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H, MiniCPM3, LFM3, Spark-X 2.5, Nanbeige 4, K2-Horizon without gates, GGUF files of Qwen 3.5, its experts and Qwen3-Next | the CPU until the GPU's times are in; `--gpu-token hyb` or `AIL_LLM_AUTO_HYB=1` runs them on the GPU |
 | Mac | Gemma 4 without experts (E2B, E4B), Gemma 3n | the same, with `--gpu-token gem` |
 | Mac | other models | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | weights over 60% of the machine's memory | the CPU, which also runs files larger than memory; the GPU forms were never tried there |
@@ -2615,7 +2615,7 @@ Where a pass costs more than it brings, the self-check turns the blocks off.
 
 `--gpu-token hyb` (`stdf` and `stdh` mean the same for these models) runs whole tokens and prompts of up to 256 tokens a pass
 on the GPU (`src/llm/ghyb.ail`, `src/llm/ghyb_rwkv.ail`, `src/llm/ghyb_rwkv6.ail`): Mamba, Falcon Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2,
-Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, and the latent attention of DeepSeek 2 and 3, GigaChat 3 and MiniCPM3 (`src/llm/ghyb_mla.ail`), LFM3, Spark-X 2.5, Nanbeige's repeated layers and K2-Horizon's dense files, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2, DeepSeek), and ZAYA1 (`src/llm/ghyb_zaya.ail`). What a layer has follows from the file. The recurrent states are in single precision and read and
+Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, and the latent attention of DeepSeek 2 and 3, GigaChat 3 and MiniCPM3 (`src/llm/ghyb_mla.ail`), LFM3, Spark-X 2.5, Nanbeige's repeated layers and K2-Horizon's dense files, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2, DeepSeek), ZAYA1 (`src/llm/ghyb_zaya.ail`), and GGUF files of Qwen 3.5, Qwen 3.5 MoE and Qwen3-Next (`src/llm/ghyb_gdn.ail`: gated delta nets, gated attention, the shared expert's gate). What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, biased
@@ -2624,6 +2624,7 @@ of 32, 64, 128 or 256 numbers.
 
 `AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
 a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the matrices that read the same input into one.
+On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`); `AIL_LLM_HYB_AHEAD=0` turns that off.
 
 ## Gemma 4 on the GPU
 
@@ -2634,7 +2635,7 @@ CPU. Gemma 3n (`src/llm/ggem3n.ail`) runs on the same plan, with its four stream
 per-layer embeddings stays in the file and is read a row a token by the CPU. Cache, `--prefix-file` and kept
 starts are `--gpu-token hyb`'s. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-gemma-4)). The mixture of experts (26B A4B) stays on the CPU, which says why. It
-needs SIMD groups of 32 lanes. `AIL_LLM_GEM_PROF`, `_PASS`, `_TILES` and `_STACK` are the `AIL_LLM_HYB_` switches above.
+needs SIMD groups of 32 lanes. `AIL_LLM_GEM_PROF`, `_PASS`, `_TILES`, `_STACK` and `_AHEAD` are the `AIL_LLM_HYB_` switches above.
 
 ## Loop counts (Dory 2.0)
 
@@ -4218,9 +4219,10 @@ src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed att
 src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/gdory.ail      Dory 2.0's whole-token GPU plan (`--gpu-token dory`)
-src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (`--gpu-token hyb`); RWKV in ghyb_rwkv.ail and ghyb_rwkv6.ail, latent attention in ghyb_mla.ail, experts in ghyb_moe.ail
+src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (`--gpu-token hyb`); RWKV in ghyb_rwkv.ail and ghyb_rwkv6.ail, latent attention in ghyb_mla.ail, experts in ghyb_moe.ail, delta nets in ghyb_gdn.ail
 src/llm/ggem.ail       the whole-token GPU plan of Gemma 4 (`--gpu-token gem`)
 src/llm/gkprod.ail     the matrix products of gdory.ail's, ghyb.ail's and ggem.ail's plans, in the file's GGUF blocks
+src/llm/gahead.ail     the next token's step of ghyb.ail's and ggem.ail's plans encoded while one runs (Metal)
 src/llm/gown.ail       what gq35.ail's, gdory.ail's, ghyb.ail's and ggem.ail's plans have in common: states, caches, prompts' starts
 src/llm/dory2.ail      Dory 2.0: Gated DeltaProducts, attention and MLPs, the middle layers looped under a condition (`dory2`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)

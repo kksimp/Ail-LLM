@@ -1,0 +1,170 @@
+use std.env
+use std.gpu
+
+# A token's step of ail-llm's own whole-token GPU plans (ghyb.ail, ggem.ail) encoded while the one before it runs, on Metal: the
+# device then waits for the token's embedding row alone, not for the encoding of some hundreds of jobs. An encoded step has to fit
+# whatever position comes next, so the constants of the jobs that read the position are bound from buffers: the position's is
+# written before the step is committed.
+
+## The next step of a plan. `AIL_LLM_<plan>_AHEAD=0`: none.
+struct OwnAhead
+    on bool
+    ## The positions of the caches `js` were made for (0: none yet); a longer cache has other buffers.
+    maxn int
+    js List[gpu.Job]
+    posb gpu.Buffer
+    ready gpu.Prepared?
+
+fn own_ahead(dev gpu.Device, plan str) ref OwnAhead ! Fail
+    posb := dev.buffer(4) else err
+        return hyb_fail(err)
+    ref OwnAhead(
+        on: not dev.spirv() and (env.get("AIL_LLM_{plan}_AHEAD") else "") != "0",
+        maxn: 0,
+        js: [],
+        posb: posb,
+        ready: none,
+    )
+
+## Bytes between two constants of a job in a buffer (std.gpu's offsets are multiples of it).
+OWN_SLOT := 256
+
+## Two positions no other constant of a job is.
+OWN_AT := 1900000001
+
+## The jobs `a`, made for position `OWN_AT`, for any position, which they read from `posb`; `b` are the same made for the next
+## position. None when a job differs in more than that position.
+fn own_anywhere(
+    dev gpu.Device,
+    a List[gpu.Job],
+    b List[gpu.Job],
+    posb gpu.Buffer,
+) List[gpu.Job]? ! Fail
+    if a.len() != b.len()
+        return none
+    mut slots := Map[int, int]()
+    mut vals := List[int]()
+    for i, j in a.enumerate()
+        k := b[i]
+        if j.n != k.n
+            or j.tg != k.tg
+            or j.offs != k.offs
+            or j.consts.len() != k.consts.len()
+            or j.bufs.len() != k.bufs.len()
+            return none
+        for c, v in j.consts.enumerate()
+            if v != k.consts[c] and (v != OWN_AT or k.consts[c] != OWN_AT + 1)
+                return none
+        if j.consts.contains(OWN_AT)
+            for v in j.consts
+                if v != OWN_AT and not slots.contains(v)
+                    slots[v] = OWN_SLOT * vals.len()
+                    vals.push(v)
+    cb := dev.buffer(OWN_SLOT * vals.len().max(1)) else err
+        return hyb_fail(err)
+    mut cells := List[int]()
+    for v in vals
+        cells.push(v)
+        cells.extend([0 for _i in 1..OWN_SLOT / 4])
+    if not cells.is_empty()
+        cb.write_i32(cells)
+    mut out := List[gpu.Job]()
+    for j in a
+        if not j.consts.contains(OWN_AT)
+            out.push(j)
+            continue
+        none_yet := [0 for _i in j.offs.len()..j.bufs.len()]
+        out.push(gpu.Job(
+            p: j.p,
+            bufs: j.bufs.concat([if v == OWN_AT then posb else cb for v in j.consts]),
+            consts: [],
+            n: j.n,
+            tg: j.tg,
+            offs: j.offs
+                .concat(none_yet)
+                .concat([if v == OWN_AT then 0 else slots[v] for v in j.consts]),
+        ))
+    out
+
+## `js` encoded, not started.
+fn own_encode(dev gpu.Device, js List[gpu.Job]) gpu.Prepared ! Fail
+    dev.prepare([js], gpu.ENC_SPIN) else err
+        return hyb_fail(err)
+
+## The step at `pos` of the jobs `make` makes for a position, its inputs written, and the next one encoded while it runs. False when
+## the plan has to run it itself.
+fn own_step(
+    dev gpu.Device,
+    a ref OwnAhead,
+    maxn int,
+    pos int,
+    make fn(int) List[gpu.Job],
+) bool ! Fail
+    if not a.on
+        return false
+    if a.maxn != maxn
+        js := own_anywhere(dev, make(OWN_AT), make(OWN_AT + 1), a.posb)? else
+            a.on = false
+            return false
+        a.js = js
+        a.maxn = maxn
+        a.ready = none
+    a.posb.write_i32([pos])
+    p := a.ready else own_encode(dev, a.js)?
+    dev.commit_prepared(p)
+    a.ready = own_encode(dev, a.js)?
+    dev.wait_prepared(p, gpu.ENC_SPIN) else err
+        return hyb_fail(err)
+    true
+
+OWN_TEST_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    kernel void own_test(device float *x [[buffer(0)]], constant int &by [[buffer(1)]], constant int &pos [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] = x[i] * float(by) + float(pos);
+    }
+"""
+
+## Jobs for any position: the one that reads the position binds its constants from buffers, in their order, and a job whose threads
+## depend on it has no such form. Where steps are encoded ahead (Metal), three of them at positions of their own.
+@needs(fs) @test fn a_step_is_encoded_for_any_position()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    lib := dev.library(OWN_TEST_MSL) else err
+        unreachable("{err}")
+    p := lib.pipeline(dev, "own_test") else err
+        unreachable("{err}")
+    x := hyb_zeros(dev, 8)?
+    jobs := |pos int| [
+        gpu.Job(p: p, bufs: [x], consts: [3, pos, 4], n: 4),
+        gpu.Job(p: p, bufs: [x], consts: [1, 0, 4], n: 4, offs: [0]),
+    ]
+    a := own_ahead(dev, "TEST")?
+    js := own_anywhere(
+        dev,
+        jobs(OWN_AT),
+        jobs(OWN_AT + 1),
+        a.posb,
+    )? else unreachable("the jobs have a form for any position")
+    assert(
+        js[0].bufs.len() == 4 and js[0].consts.is_empty() and js[0].offs == [0, 0, 0, OWN_SLOT],
+        "{js[0].offs}",
+    )
+    assert(js[1].bufs.len() == 1 and js[1].consts == [1, 0, 4])
+    odd := |pos int| [gpu.Job(p: p, bufs: [x], consts: [3, pos, 4], n: pos)]
+    assert(
+        own_anywhere(dev, odd(OWN_AT), odd(OWN_AT + 1), a.posb)? == none,
+        "the threads depend on the position",
+    )
+    for pos in [5, 7, 2]
+        if not own_step(dev, a, 64, pos, jobs)?
+            return
+    assert(x.read_f32(4) == [for_three(5, 7, 2) for _i in 0..4], "{x.read_f32(4)}")
+
+fn for_three(a int, b int, c int) float
+    ((a * 3 + b) * 3 + c).to_float()

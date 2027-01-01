@@ -1,0 +1,207 @@
+use std.gpu
+
+# The gated delta nets of Qwen 3.5 and Qwen3-Next (gdn.ail) on the plan of ghyb.ail, from the matrices of a GGUF file, by the
+# kernels of the MLX plan (gq35.ail) with the state in single precision.
+
+## A gated delta net on the device.
+struct HybGdn
+    ## qkv, the gate z, and the rates and decays, a product each.
+    inp KMat
+    w gpu.Buffer
+    dt gpu.Buffer
+    a gpu.Buffer
+    norm gpu.Buffer
+    nk int
+    nv int
+    hk int
+    hv int
+    ## The channels of the convolution.
+    conv int
+
+## Rows of a state a SIMD group moves on.
+HYB_GDN_ROWS := 4
+
+## Why the plan cannot run the delta net of layer `l`, or "".
+fn hyb_gdn_why(m Model, l Layer) str
+    g := l.gdn else return ""
+    if g.kda != none or g.fused or g.gdp or g.hh != 1
+        return "this delta net's form is not in the plan"
+    if g.dc != 4
+        return "a delta net's convolution of {g.dc} taps"
+    if g.hk != g.hv or g.hk % 32 != 0 or g.hk > 256 or g.nv * g.hv % (4 * HYB_GDN_ROWS) != 0
+        return "a delta net of {g.nv} heads of {g.hv}"
+    if (if g.l2 > 0.0 then g.l2 else m.cfg.eps) != 1e-6.to_f32().to_float()
+        and (if g.l2 > 0.0 then g.l2 else m.cfg.eps) != 1e-6
+        return "a delta net's norms with {m.cfg.eps}"
+    if g.norm.len() != g.hv
+        return "a delta net's norm of {g.norm.len()}"
+    ""
+
+## Whether the delta nets `a` and `b` can share their kernels.
+fn hyb_gdn_same(a Gdn, b Gdn) bool
+    a.hk == b.hk
+        and a.nk == b.nk
+        and a.nv == b.nv
+        and hyb_gdn_tiled(a) == hyb_gdn_tiled(b)
+        and a.tiled == b.tiled
+        and a.sig == b.sig
+
+## Whether value head `h` reads key head `h % nk`.
+fn hyb_gdn_tiled(g Gdn) bool
+    g.tiled and not g.kdiv
+
+## The matrices of a layer with the delta net `g`.
+fn hyb_gdn_mats(l Layer, g Gdn) List[QLin]
+    mut qs := [l.q, l.k, l.v]
+    if a := g.alpha
+        qs.push(a)
+    qs
+
+fn hyb_gdn(dev gpu.Device, m Model, l Layer, g Gdn, apart bool) HybGdn ! Fail
+    HybGdn(
+        inp: kmat(dev, m, hyb_gdn_mats(l, g), apart)?,
+        w: fbuf(dev, g.w)?,
+        dt: fbuf(dev, g.dt)?,
+        a: fbuf(dev, g.a)?,
+        norm: fbuf(dev, g.norm)?,
+        nk: g.nk,
+        nv: g.nv,
+        hk: g.hk,
+        hv: g.hv,
+        conv: gdn_conv(g),
+    )
+
+## The kernels of the delta nets like `g`, for passes of `tm` tokens, into `ps`.
+fn hyb_gdn_kernels(dev gpu.Device, g Gdn, tm int, mut ps Map[str, gpu.Pipeline]) ! Fail
+    kh := if hyb_gdn_tiled(g) then "(h % nk)" else "(h / (nv / nk))"
+    r := g.nv / g.nk
+    # Where head h's rate and decay are among a token's `2 * nv`.
+    bi := if g.tiled then "(h)" else "((h) / {r} * {2 * r} + (h) % {r})"
+    ai := if g.tiled then "({g.nv} + (h))" else "((h) / {r} * {2 * r} + {r} + (h) % {r})"
+    z := if g.sig then "(1.0f / (1.0f + exp(-(v))))" else "((v) / (1.0f + exp(-(v))))"
+    defs := "#define Q35_XT float\n#define Q35_XT4 float4\n#define Q35_NQ 1\n#define Q35_KH {kh}\n#define Q35_BI(h) {bi}\n#define Q35_AI(h) {ai}\n#define Q35_ZF(v) {z}\n#define Q35_PER {g.hk / 32}\n#define Q35_GR {HYB_GDN_ROWS}\n#define Q35_T8 {tm}\n"
+    for e in [
+        ["", "q35_gdn_simd", Q35_SIMD_MSL],
+        ["", "q35_gnorm_simd", Q35_SIMD_MSL],
+        ["#define Q35_PRE 1\n", "q35_gdn_simd", Q35_SIMD_MSL],
+        ["", "q35_conv_pre", Q35_PRE_MSL],
+        ["", "q35_conv", Q35_MSL],
+    ]
+        lib := dev.library("{defs}{e[0]}{e[2]}") else err
+            return hyb_fail(err)
+        name := if e[0] == "" then e[1] else "q35_gdn_pre"
+        ps[name] = lib.pipeline(dev, e[1]) else err
+            return Fail(msg: "{e[1]}: {err}")
+
+## The delta net of `nt` tokens whose normed inputs `h` holds: the heads' normed and gated outputs in `o2`.
+fn HybDev.gdn_jobs(self, g HybGdn, st DevState, nt int, mut js HybJobs)
+    rs := g.inp.rows
+    js.add("gdn in", self.kp.prod(g.inp, self.h, 0, self.raw, rs, nt, false, false))
+    steps := hyb_gdn_steps(self.ps, g, st, [self.raw, self.cv, self.o, self.o2], rs, nt, self.eps)
+    for i, n in ["gdn conv", "gdn", "gdn norm"].enumerate()
+        js.add(n, [steps[i]])
+
+## The convolution, the heads' steps and their norm for `nt` tokens: of `b` the products (rows of `rs`), the convolution's sums, the
+## heads' outputs and what comes out.
+fn hyb_gdn_steps(
+    ps Map[str, gpu.Pipeline],
+    g HybGdn,
+    st DevState,
+    b List[gpu.Buffer],
+    rs int,
+    nt int,
+    eps float,
+) List[gpu.Job]
+    wide := g.nv * g.hv
+    # A pass's norms and factors once a token and head, not in each group of rows.
+    pre := nt > 1 and g.conv % g.hk == 0
+    bo := g.conv + wide
+    [
+        if pre then gpu.Job(
+            p: ps["q35_conv_pre"],
+            bufs: [b[0], st.s0, g.w, b[1], g.dt, g.a],
+            consts: [g.conv, nt, rs, g.nk, g.nv, g.hk, bo],
+            n: g.conv + (nt * g.nv + g.hk - 1) / g.hk * g.hk,
+            tg: g.hk,
+        ) else gpu.Job(
+            p: ps["q35_conv"],
+            bufs: [b[0], st.s0, g.w, b[1]],
+            consts: [g.conv, nt, rs],
+            n: g.conv,
+        ),
+        gpu.Job(
+            p: ps[(if pre then "q35_gdn_pre" else "q35_gdn_simd")],
+            bufs: [b[1], b[0], g.dt, g.a, st.s1, b[2]],
+            consts: [g.nk, g.nv, g.hk, g.hv, nt, g.conv, rs, bo],
+            n: wide / HYB_GDN_ROWS * 32,
+            tg: 128,
+        ),
+        gpu.Job(
+            p: ps["q35_gnorm_simd"],
+            bufs: [b[2], b[0], g.norm, b[3]],
+            consts: [g.hv, fbits(eps), g.nv, rs, g.conv],
+            n: nt * wide,
+            tg: g.hv,
+        ),
+    ]
+
+## Skipped where there is no GPU. Delta nets in passes of 3, 1, 4 and 1 tokens that go on from each other's states, against
+## `gdn_token`: value heads that read their key heads in turn, in runs, and with the sigmoid of the gate.
+@needs(fs) @test fn a_delta_net_is_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    for form in [[1, 0], [0, 0], [1, 1]]
+        g := Gdn(
+            w: q35_noise(256 * 4, 3),
+            dc: 4,
+            wt: gdn_taps(q35_noise(256 * 4, 3), 4),
+            dt: [0.2, -0.1, 0.3, 0.05],
+            a: [-0.5, -1.5, -0.7, -0.2],
+            norm: q35_noise(32, 5),
+            nk: 2,
+            nv: 4,
+            hk: 32,
+            hv: 32,
+            tiled: form[0] == 1,
+            sig: form[1] == 1,
+        )
+        mut ps := Map[str, gpu.Pipeline]()
+        hyb_gdn_kernels(dev, g, 8, mut ps)?
+        st := DevState(
+            gdn: true,
+            s0: fbuf(dev, [0.0 for _i in 0..3 * 256])?,
+            s1: fbuf(dev, [0.0 for _i in 0..4 * 32 * 32])?,
+        )
+        rs := 256 + 128 + 8
+        mut bufs := List[gpu.Buffer]()
+        for n in [rs, 256 + 8 * 4, 128, 128]
+            bufs.push(hyb_zeros(dev, 8 * n)?)
+        h := HybGdn(
+            inp: KMat(parts: [], rows: rs, cols: 32),
+            w: fbuf(dev, g.w)?,
+            dt: fbuf(dev, g.dt)?,
+            a: fbuf(dev, g.a)?,
+            norm: fbuf(dev, g.norm)?,
+            nk: 2,
+            nv: 4,
+            hk: 32,
+            hv: 32,
+            conv: 256,
+        )
+        cpu := ref new_gdn_state(gdn_test_layer(g))
+        mut seed := 20
+        for nt in [3, 1, 4, 1]
+            xs := q35_noise(nt * rs, seed)
+            seed += 1
+            bufs[0].write_f32(xs)
+            hyb_test_run(dev, hyb_gdn_steps(ps, h, st, bufs, rs, nt, 1e-6))?
+            out := bufs[3].read_f32(nt * 128)
+            for t in 0..nt
+                r := t * rs
+                want := gdn_token(g, [xs[r..r + 256], xs[r + 256..r + 384], xs[r + 384..r + rs]], cpu, 1e-6)
+                for i in 0..128
+                    assert(
+                        (out[t * 128 + i] - want[i]).abs() < 1e-4,
+                        "form {form}, pass of {nt}, token {t}, number {i}: {out[t * 128 + i]} for {want[i]}",
+                    )
