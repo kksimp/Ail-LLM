@@ -276,8 +276,9 @@ AIL's std.gpu.61) the batched products of more than 16 tokens run on the tensor 
 weights and activations of each tile rounded to half precision; `AIL_GPU_VK_COOP=0` keeps the old
 products, `AIL_GPU_VK_COOP=1` tries any device with the extension. The `std` forms give the device the
 model file's own pages where they can (AIL's std.gpu.54: on Metal every matrix of one part and
-every K-quant block, no copy; a stacked MLX matrix, q, k and v or gate and up, is copied once
-into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory mode: a
+every K-quant block, no copy; a stacked MLX matrix, q, k and v or gate and up, too in a directory
+that `align` laid out, else it is copied once into one buffer, so it runs as one product).
+`AIL_LLM_GPU_PARTS=1` is the memory mode for a directory that is not laid out: a
 stacked MLX matrix stays in its mapped parts and runs a product a part. On an M2 with the 7B
 (aligned) that owns 0.64 GB instead of 3.05 GB and loads in 16 s instead of 25 to 30 s, for
 2 to 4% slower decoding. `AIL_LLM_GPU_MAP=0` copies every matrix as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
@@ -306,7 +307,7 @@ before it goes to the device.
 its greedy tokens against the CPU's exact path check the mapping on any machine.
 In these two forms the load check stops once its CPU side has taken 5 seconds (one position
 at least; the load line says how many it compared), so a file larger than free memory does
-not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form. A GGUF file is
+not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form. In these forms the model is
 checked for two positions through one layer of each kind (matrix formats, rotation, norms) and the
 head, which are all the kernels a token runs, so the CPU reads a few layers and not the whole file;
 `AIL_LLM_GPU_CHECK=all` checks every layer, for six positions. A file already in the system's page cache
@@ -400,9 +401,12 @@ line says.
 **`align`.** The GPU forms map a range of the model file with no copy only when it starts on
 a multiple of 16 bytes (std.gpu.54). A GGUF file is laid out that way. A safetensors file
 written by MLX usually is not: its data starts wherever the JSON header ends, and then every
-matrix is copied to the device (the load line says so). `./run.sh align MODEL_DIR` rewrites
-`model.safetensors` once with the header padded by up to 15 spaces, which the format allows
-and other readers accept. It writes the new file beside the old one (so it needs the file's
+matrix is copied to the device. Its order also puts other tensors between the matrices that the
+device multiplies as one (q, k and v; gate and up). `./run.sh align MODEL_DIR` rewrites
+`model.safetensors` once with the data on a multiple of 64 bytes and those matrices side by
+side: the same tensors, which other readers find by the header, and the GPU then maps all of
+them with no copy. A directory that an earlier version aligned gains from a second `align`.
+It writes the new file beside the old one (so it needs the file's
 size in free disk space for a moment) and renames it over the old one. Saved prompt caches
 of the model stop matching, because they are keyed by the file's hash. `./run.sh align MODEL_DIR OUT_DIR` writes the
 aligned model to a new directory instead (the small files copied beside it) and leaves
@@ -1568,7 +1572,7 @@ A model can be one GGUF file in place of a model directory, in every command:
 ./run.sh join FIRST.gguf OUT.gguf  # one file from a model split into parts (NAME-00001-of-00005.gguf)
 ./run.sh join MLX_MODEL_DIR         # an MLX directory's model-0000N-of-0000M.safetensors as one model.safetensors in it
 ./run.sh gguf FILE.gguf            # print the metadata and the tensors by type
-./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: pad the weight file's header so the GPU can map it (below)
+./run.sh align MODEL_DIR [OUT_DIR] # MLX directory: lay the weight file out so the GPU maps it with no copy (below)
 tools/check.sh FILE.gguf           # greedy tokens against the NumPy reference (tools/ref/gguf_ref.py)
 CHECK_EXTRA="--gpu-moe exact" python3 tools/check.py FILE.gguf   # the same with flags added to every generation
 ```

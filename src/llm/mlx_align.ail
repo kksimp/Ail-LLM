@@ -1,0 +1,142 @@
+use std.fs
+use std.proc
+
+# An MLX directory's weight file laid out for a GPU run: the data on a multiple
+# of 16 bytes, and the matrices that the device multiplies as one (q, k and v;
+# gate and up) side by side in the file, so that `std_mat` maps each stack as
+# one range of the file's own pages. In MLX's own order a stack is copied into a
+# buffer: 11 to 16 s and 2.8 GB of a 7B's start on an 8 GB M2.
+
+## The matrices the device stacks, in the order it stacks them.
+STACKS := [
+    [".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj"],
+    [".mlp.gate_proj", ".mlp.up_proj"],
+]
+
+## The names of `p` in the order of the laid-out file: a stack's weights, then its
+## scales, then its biases, where the file first has one of them; the others in
+## the file's order; and last the tensors that are no multiple of 16 bytes,
+## which would move what follows them off one.
+fn align_order(p MlxPart) List[str]
+    mut has := Set[str]()
+    for n in p.names
+        has.add(n)
+    mut done := Set[str]()
+    mut out := List[str]()
+    mut odd := List[str]()
+    for i in 0..p.names.len()
+        for n in stack_of(p.names[i], has)
+            if done.contains(n)
+                continue
+            done.add(n)
+            out.push(n)
+    mut size := Map[str, int]()
+    for i in 0..p.names.len()
+        size[p.names[i]] = p.infos[i].nbytes
+    mut even := List[str]()
+    for n in out
+        if size[n] % 16 == 0
+            even.push(n)
+        else
+            odd.push(n)
+    even.concat(odd)
+
+## The tensors that go to the file with `name`, in their order: those of its
+## stack where every matrix of it is there, else `name` alone.
+fn stack_of(name str, has Set[str]) List[str]
+    kinds := [".weight", ".scales", ".biases"]
+    for kind in kinds
+        stem := name.strip_suffix(kind) else continue
+        for st in STACKS
+            for m in st
+                root := stem.strip_suffix(m) else continue
+                all := ["{root}{s}{k}" for k in kinds for s in st]
+                if all.all(|n| has.contains(n))
+                    return all
+    [name]
+
+## Lays out `DIR/model.safetensors` (`path`) as `out`, which may be the same file;
+## returns what was done, for a person.
+pub fn mlx_align(path str, out str) str ! Fail
+    d := map_file(path) else return Fail(msg: "cannot map {path}")
+    p := mlx_part(d)?
+    order := align_order(p)
+    if out == path and order == p.names and p.infos.len() > 0 and p.infos[0].off % 16 == 0
+        return "{path}: laid out for the GPU already; nothing to do"
+    mut at := Map[str, int]()
+    for i in 0..p.names.len()
+        at[p.names[i]] = i
+    q := MlxPart(names: order, infos: [p.infos[at[n]] for n in order])
+    head := mlx_join_head([q])?
+    tmp := "{out}.{proc.pid()}.tmp"
+    mlx_join_write(tmp, head, [d], [q]) else err
+        fs.remove(tmp) else return Fail(msg: "cannot write {tmp}: {err}")
+        return Fail(msg: "cannot write {tmp}: {err}")
+    fs.rename(tmp, out) else err
+        fs.remove(tmp) else return Fail(msg: "cannot write {out}: {err}")
+        return Fail(msg: "cannot write {out}: {err}")
+    "{out}: {order.len()} tensors written, the matrices the GPU stacks side by side and the data on a multiple of 16 bytes. Saved prompt caches of this model no longer match (the file's hash changed)."
+
+## A stack's tensors go together, an odd-sized tensor goes last, and an
+## incomplete stack stays where it is.
+@test fn a_stack_lies_together()
+    names := [
+        "model.norm.weight",
+        "a.mlp.up_proj.biases",
+        "a.mlp.gate_proj.weight",
+        "odd.weight",
+        "a.mlp.up_proj.weight",
+        "a.mlp.gate_proj.scales",
+        "a.mlp.up_proj.scales",
+        "a.mlp.gate_proj.biases",
+        "a.self_attn.q_proj.weight",
+        "b.weight",
+    ]
+    infos := [TensorInfo(dtype: "U32", shape: [4], off: 0, nbytes: if n == "odd.weight" then 10 else 32) for n in names]
+    assert_eq(align_order(MlxPart(names: names, infos: infos)), [
+        "model.norm.weight",
+        "a.mlp.gate_proj.weight",
+        "a.mlp.up_proj.weight",
+        "a.mlp.gate_proj.scales",
+        "a.mlp.up_proj.scales",
+        "a.mlp.gate_proj.biases",
+        "a.mlp.up_proj.biases",
+        "a.self_attn.q_proj.weight",
+        "b.weight",
+        "odd.weight",
+    ])
+
+## The laid-out file holds every tensor's bytes, each on a multiple of 16, and is
+## left alone the second time.
+@needs(fs) @test fn a_laid_out_file_keeps_its_tensors() !
+    dir := "{fs.temp_dir()}/ail-llm-align-test-{proc.pid()}"
+    fs.make_dir(dir)?
+    names := ["m.mlp.up_proj", "x", "m.mlp.gate_proj"]
+    mut ts := List[str]()
+    for n in names
+        for k in [".weight", ".scales", ".biases"]
+            ts.push("{n}{k}")
+    mut data := List[u8]()
+    mut infos := List[TensorInfo]()
+    for i in 0..ts.len()
+        infos.push(TensorInfo(dtype: "BF16", shape: [8], off: 16 * i, nbytes: 16))
+        for j in 0..16
+            data.push((16 * i + j).to_u8())
+    src := "{dir}/a.safetensors"
+    mlx_join_write(src, mlx_join_head([MlxPart(names: ts, infos: infos)])?, [bytes.from_list(data)], [
+        MlxPart(names: ts, infos: infos),
+    ])?
+    out := "{dir}/b.safetensors"
+    _ := mlx_align(src, out)?
+    d := fs.read_bytes(out)?
+    h := read_header(d)?
+    for i in 0..ts.len()
+        t := h[ts[i]]
+        assert_eq(t.off % 16, 0)
+        assert_eq(d[t.off], (16 * i).to_u8())
+        assert_eq(d[t.off + 15], (16 * i + 15).to_u8())
+    assert_eq(h["m.mlp.up_proj.weight"].off, h["m.mlp.gate_proj.weight"].off + 16)
+    assert(mlx_align(out, out)?.contains("nothing to do"))
+    fs.remove(src)?
+    fs.remove(out)?
+    fs.remove(dir)?

@@ -8,7 +8,7 @@
 #   ./run.sh templatecheck [MODEL]...      the chat template engine against jinja2 (and llama-server's
 #                                          render with LLAMA_SERVER set); tools/chat/check.py
 #   ./run.sh tokcheck MODEL...             token ids against llama.cpp (GGUF) or Hugging Face (tools/tokcheck.py)
-#   ./run.sh align MODEL_DIR               pad model.safetensors so the GPU forms map its weights with no copy
+#   ./run.sh align MODEL_DIR               lay model.safetensors out so the GPU forms map its weights with no copy
 #   ./run.sh check MODEL_DIR               compare with the NumPy reference
 #   ./run.sh embedcheck MODEL.gguf [TEXT]...  `embed` against llama-embedding (LLAMA_EMBEDDING, LLAMA_TOKENIZE; tools/embedcheck.py)
 #   ./run.sh serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64|i8] [--act 8] [--ahead N]  resident engine: JSON lines on stdin/stdout
