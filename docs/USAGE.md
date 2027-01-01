@@ -98,7 +98,8 @@ A prompt on the command line and `serve` start each model with the fastest setti
 On the CPU a GGUF file runs with `--act 8`, which loses what llama.cpp loses ([QUALITY.md](QUALITY.md)); an MLX directory
 runs in the exact mode. On Windows and Linux the GPU forms are experimental and have to be asked for.
 
-- A request longer than the GPU's cache (4,096 positions with `stdh`; `--gpu-ctx`) runs on the CPU as in the last row.
+- The GPU's cache grows with the text, up to the trained context and an eighth of the machine's memory (at least 4,096 positions); a longer
+  request, or one past a size set with `--gpu-ctx`, runs on the CPU as in the last row.
 - `--act exact` and `--gpu-token off` give the exact CPU mode, whose numbers are the reference's. The rest of this page and
   the measurements call that one the default mode, which it was until 2026-12-31. `AIL_LLM_AUTO=0` turns the picking off;
   the checks under `tools/` set it.
@@ -280,8 +281,8 @@ into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory
 stacked MLX matrix stays in its mapped parts and runs a product a part. On an M2 with the 7B
 (aligned) that owns 0.64 GB instead of 3.05 GB and loads in 16 s instead of 25 to 30 s, for
 2 to 4% slower decoding. `AIL_LLM_GPU_MAP=0` copies every matrix as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
-blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) runs too:
-its q and k rows are copied in Hugging Face's order at upload (the rest maps as it is).
+blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) maps whole too:
+the device turns its q and k rows in the file's order.
 A GGUF file in the K-quants, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, F16, BF16 or F32 runs in these
 two forms as well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's. Running is not always faster: with Pythia 1.4B Q8_0 on an
@@ -292,8 +293,8 @@ The dense families run there through std.gpu.token's model options (AIL's std.gp
 `src/llm/gstd_dense.ail`, the list in [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu)): q and k
 norms, post norms, GeGLU, soft caps, windows with their own frequencies, query widths unlike
 the hidden size, scaled frequencies (`rope_freqs`, YaRN, LongRoPE, M-RoPE's text positions), a
-partial rotation (the q and k rows put so the rotated pairs are the device's, the still features
-at frequency 0), layers without positions (a table of zeros) and a rotation magnitude on every
+partial rotation (the still features at frequency 0; a file in Hugging Face's row order has its q
+and k rows copied so the rotated pairs are the device's, one in llama.cpp's is used as it is), layers without positions (a table of zeros) and a rotation magnitude on every
 feature (joined to the attention's scale). A file whose graph needs more says why and stays on
 the CPU. A residual scale and layers without a norm before the attention or the MLP run through
 AIL's std.gpu.63, LayerNorm (with biases), parallel blocks and plain MLPs (both forms of GELU,
@@ -305,7 +306,14 @@ before it goes to the device.
 its greedy tokens against the CPU's exact path check the mapping on any machine.
 In these two forms the load check stops once its CPU side has taken 5 seconds (one position
 at least; the load line says how many it compared), so a file larger than free memory does
-not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form.
+not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form. A GGUF file is
+checked for two positions through one layer of each kind (matrix formats, rotation, norms) and the
+head, which are all the kernels a token runs, so the CPU reads a few layers and not the whole file;
+`AIL_LLM_GPU_CHECK=all` checks every layer, for six positions. A file already in the system's page cache
+is not read through before a GPU run (`AIL_LLM_PREFAULT=1` reads it).
+
+`AIL_LLM_LOAD_LOG=1` prints how long each part of a model's start took: the file, the matrices, the
+kernels and caches, the load check, the tokenizer.
 
 `AIL_LLM_GPU_FLOAT_DRAFT=1` lets the float forms draft too (MLX files, greedy decoding): a
 draft is checked by one batched pass, as in the exact forms. A pass's numbers are a step's
@@ -353,8 +361,10 @@ small random models (about 280 tree passes, a branch chosen in about 100), and t
 `tree_walk_is_stepping_the_branch` and `branch_sizes` (gstd.ail).
 
 **`--gpu-ctx N`** (with any `--gpu-token` form, also for `serve`; `AIL_LLM_GPU_CTX=N` when the
-flag is not given, which `kernels` reads too) sets the positions the device cache holds: 4096
-by default. A prompt plus its output (`-n`) longer than the cache runs on the CPU,
+flag is not given, which `kernels` reads too) sets the positions the device cache holds. Without
+either the `f32` forms take 4096, and the `std` forms start with 1024 and make the cache longer when
+a text passes it, by 1024 positions or half its size, up to the trained context and an eighth of the
+machine's memory (4096 at least). A prompt plus its output (`-n`) longer than the cache runs on the CPU,
 and a line says so. N is rounded up to a multiple of 64 (std.gpu.token's 128-bit attention sum
 takes only such a cache) and refused, before anything goes to the device, below 1 or past the
 context the model was trained for when its file gives one (config.json
@@ -367,18 +377,19 @@ line names the new size. A 4B model's takes 32 KiB a position.
 The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
 values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
 64 x 4 x n_heads x (N + hd x N / 16) bytes, whatever its batch (its attention runs in sub-batches of
-64); a step's own scratch is a 64th of that. Its activations (q = n_heads x hd, kv = n_kv x hd) take B x 4 x (6 dim + 2 q + 2 kv +
+64); a step's own scratch is a 64th of that. `stdh` without model options needs only
+64 x 4 x n_heads x (hd + 4) x max(16, N / 256) bytes: 6 MiB on the 1.5B model up to 4096 positions. Its activations (q = n_heads x hd, kv = n_kv x hd) take B x 4 x (6 dim + 2 q + 2 kv +
 3 ffn + 2 hd) bytes more for a batch of B tokens (`AIL_LLM_PREFILL_BATCH`, default 512): on the 1.5B model
 156 KiB a token, 39 MiB at 256, 78 MiB at 512, 10 MiB at 64. The integer forms (`std`, `std1`) also
 keep the sums of their products for 64 tokens (105 MiB on the 1.5B with one digit, 315 MiB with three);
 the float forms make none.
 `AIL_LLM_GPU_PREFILL=0` in the float forms has no batched pass, and the `f32` forms cap their
 prompt block's scratch at 64 MiB, so there only the cache grows. On the 1.5B model (28 layers,
-n_kv 2, hd 128, 12 query heads) the cache takes 28 KiB a position and the scratch 27 KiB:
+n_kv 2, hd 128, 12 query heads) the cache takes 28 KiB a position and the scratch of `stdf` and the integer forms 27 KiB:
 
 | `--gpu-ctx` | KV cache | batched pass scratch | together |
 |---|---|---|---|
-| 4096 (default) | 112 MiB | 108 MiB | 220 MiB |
+| 4096 | 112 MiB | 108 MiB | 220 MiB |
 | 8192 | 224 MiB | 216 MiB | 440 MiB |
 | 16384 | 448 MiB | 432 MiB | 880 MiB |
 | 32768 | 896 MiB | 864 MiB | 1.7 GiB |
