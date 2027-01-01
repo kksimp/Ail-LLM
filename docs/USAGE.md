@@ -2854,7 +2854,8 @@ the memo; the others get a sealed copy of the saved or live cache that shares th
 their prompt; while others are live, prompts are fed between their passes, 64 ids for each
 live request in all: 64 of the prompt that came first and the rest of the shortest, so that
 short prompts are answered before the last long one is read; a beginning that several waiting
-prompts share is read once), then runs one pass over the weights for all live requests (`steps_streams`:
+prompts share is read once; each prompt's first token is sent as soon as its last id is read, before
+the next prompt or pass), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
