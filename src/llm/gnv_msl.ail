@@ -213,11 +213,45 @@ GNV_MV_MSL := """
     #else
     #define NV_NORM(i)
     #endif
-    #define NV_X(u) \\
+    #if NV_PP
+    // x is the attention's NV_PP parts of each head of NV_PU units: sums by exp(score - m), then each part's m and weights' sum
+    #define NV_READ(u) \\
+            device const float2 *mt = (device const float2 *)(x4 + uint(NV_PP) * nh * 4u) + u / uint(NV_PU); \\
+            uint hs = nh / uint(NV_PU); \\
+            float2 pm[NV_PP]; \\
+            float top = -1e30f; \\
+            for (int z = 0; z < NV_PP; z++) \{ \\
+                pm[z] = mt[uint(z) * hs]; \\
+                top = max(top, pm[z].x); \\
+            } \\
+            float all = 0.0f; \\
+            float4 x0 = float4(0.0f); \\
+            float4 x1 = float4(0.0f); \\
+            float4 x2 = float4(0.0f); \\
+            float4 x3 = float4(0.0f); \\
+            for (int z = 0; z < NV_PP; z++) \{ \\
+                float f = exp(pm[z].x - top); \\
+                uint at = uint(z) * nh * 4u + u * 4u; \\
+                all += pm[z].y * f; \\
+                x0 += x4[at] * f; \\
+                x1 += x4[at + 1u] * f; \\
+                x2 += x4[at + 2u] * f; \\
+                x3 += x4[at + 3u] * f; \\
+            } \\
+            all = 1.0f / all; \\
+            x0 = x0 * all; \\
+            x1 = x1 * all; \\
+            x2 = x2 * all; \\
+            x3 = x3 * all;
+    #else
+    #define NV_READ(u) \\
             float4 x0 = x4[u * 4u]; \\
             float4 x1 = x4[u * 4u + 1u]; \\
             float4 x2 = x4[u * 4u + 2u]; \\
-            float4 x3 = x4[u * 4u + 3u]; \\
+            float4 x3 = x4[u * 4u + 3u];
+    #endif
+    #define NV_X(u) \\
+            NV_READ(u) \\
             NV_NORM(u * 4u) \\
             float4 c4 = (x0 + x1) + (x2 + x3); \\
             float c = (c4.x + c4.y) + (c4.z + c4.w);
@@ -418,9 +452,9 @@ GNV_MV_MSL := """
     }
 """
 
-# A step's rotation, cache writes and attention in one dispatch and one walk of the caches: a threadgroup of NV_SG SIMD
-# groups a query head. NV_HD numbers a head, NV_VN vectors NV_HV / NV_FV of NV_VS numbers a lane. A SIMD group takes four
-# positions in every 4 NV_SG, with the largest score so far and sums that are rescaled as it grows, so no score is stored.
+# A step's rotation, cache writes and attention in one dispatch and one walk of the caches: NV_PP threadgroups of NV_SG SIMD
+# groups a query head, whose parts the next product joins (NV_READ). NV_HD numbers a head, NV_VN vectors NV_HV / NV_FV of NV_VS numbers a lane. A SIMD group takes four
+# positions in every 4 NV_SG NV_PP, with the largest score so far and sums that are rescaled as it grows, so no score is stored.
 GNV_ATTN_MSL := """
     #define NV_HF (NV_HD / 2)
     #if NV_VS == 4
@@ -448,7 +482,8 @@ GNV_ATTN_MSL := """
         threadgroup float to[NV_SG * NV_HD];
         threadgroup float tm[NV_SG];
         threadgroup float ts[NV_SG];
-        int h = int(gid);
+        int h = int(gid) % nh;
+        int part = int(gid) / nh;
         int per = nh / nkv;
         int kh = h / per;
         int pos = st[0];
@@ -495,7 +530,7 @@ GNV_ATTN_MSL := """
             nk[ti + NV_HF] = float(k1);
             nv[ti] = float(v0);
             nv[ti + NV_HF] = float(v1);
-            if (h == kh * per) \{
+            if (h == kh * per && part == 0) \{
                 long at = long(pos) * long(w) + long(ti);
                 kb[at] = k0;
                 kb[at + NV_HF] = k1;
@@ -515,20 +550,21 @@ GNV_ATTN_MSL := """
             o[i] = NV_GET(nv, j);
             d0 += NV_DOT(q[i], NV_GET(nk, j));
         }
-        // the position itself starts SIMD group 0's sums
+        // the position itself starts the sums of part 0's SIMD group 0
         float m = simd_sum(d0) * scale;
         float sum = 1.0f;
-        if (sg != 0u) \{
+        if (sg != 0u || part != 0) \{
             m = -1e30f;
             sum = 0.0f;
             for (int i = 0; i < NV_VN; i++) o[i] = NV_FV(0.0f);
         }
         // the next step's keys and this step's values are on their way while this step's scores are made
         NV_HV k[4 * NV_VN];
-        for (int p0 = int(sg) * 4 - NV_SG * 4; p0 < pos; p0 += NV_SG * 4) \{
+        int go = NV_SG * NV_PP * 4;
+        for (int p0 = (part * NV_SG + int(sg)) * 4 - go; p0 < pos; p0 += go) \{
             float d[4];
             NV_HV v[4 * NV_VN];
-            int p1 = p0 + NV_SG * 4;
+            int p1 = p0 + go;
             for (int j = 0; j < 4; j++) \{
                 long at = long(min(max(p0 + j, 0), pos - 1)) * long(w) + long(l0);
                 float a = 0.0f;
@@ -592,8 +628,12 @@ GNV_ATTN_MSL := """
                 int z = int(lane) * NV_HD + j;
                 a = float4(to[z], to[z + 1], to[z + 2], to[z + 3]);
             }
-            a = simd_sum(a) / all;
-            if (lane < 4u) out[h * NV_HD + j + int(lane)] = a[lane];
+            a = simd_sum(a);
+            if (lane < 4u) out[int(gid) * NV_HD + j + int(lane)] = a[lane];
+        }
+        if (ti == 0) \{
+            out[NV_PP * nh * NV_HD + 2 * int(gid)] = top;
+            out[NV_PP * nh * NV_HD + 2 * int(gid) + 1] = all;
         }
     }
 """

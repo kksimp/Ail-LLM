@@ -87,7 +87,7 @@ struct NvPass
     mid gpu.Buffer
 
 ## SIMD groups of an attention threadgroup.
-NV_ATT := 32
+NV_ATT := 16
 
 ## The most greedy steps in one run.
 NV_STEPS := 8
@@ -174,7 +174,7 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
     vt := if vs == 1 then "" else "{vs}"
     qk := not m.layers[0].qn.is_empty()
     ps.m["attn"] = dev.pipeline(
-        "#define NV_SG {NV_ATT}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}",
+        "#define NV_SG {NV_ATT}\n#define NV_PP {nv_parts(c.n_heads)}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}",
         "nv_attn",
     ) else err
         return Fail(msg: "nv_attn: {err}")
@@ -226,7 +226,7 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
         st: nv_buf(dev, 4 * (128 + NV_STEPS))?,
         x: nv_own(dev, 4 * c.dim)?,
         raw: nv_own(dev, 4 * (c.n_heads + 2 * c.n_kv) * c.hd)?,
-        att: nv_own(dev, 4 * c.n_heads * c.hd)?,
+        att: nv_own(dev, 4 * nv_parts(c.n_heads) * c.n_heads * (c.hd + 2))?,
         mid: nv_own(dev, 4 * ffn)?,
         logits: nv_own(dev, 4 * (m.head.rows + 3))?,
         part: nv_own(dev, 8 * 64)?,
@@ -412,6 +412,10 @@ fn nv_mv_name(a NvMat, norm bool, out int) str
             fs += f.max(1)
     "mv {if norm then 1 else 0} {out} {fs}"
 
+## The threadgroups that share a query head's positions in a step: few heads alone would leave most of a card without work.
+fn nv_parts(nh int) int
+    ((47 + nh) / nh).min(4)
+
 ## Compiles the kernels `a` takes, in each of its uses.
 fn NvDev.need(self, a NvMat) ! Fail
     gu := a.parts.len() == 2
@@ -425,8 +429,17 @@ fn NvDev.need(self, a NvMat) ! Fail
             mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n"
             for f in [4, 6, 8]
                 src = "{src}#define NV_F{f} {if a.parts.any(|p| p.fmt == f) then 1 else 0}\n"
-            self.ps.m[k] = self.dev.pipeline("{src}{GNV_HEAD_MSL}\n{GNV_MV_MSL}", "nv_mv") else err
+            self.ps.m[k] = self.dev.pipeline(
+                "{src}#define NV_PP 0\n{GNV_HEAD_MSL}\n{GNV_MV_MSL}",
+                "nv_mv",
+            ) else err
                 return Fail(msg: "nv_mv: {err}")
+            if out == 1
+                self.ps.m["{k} parts"] = self.dev.pipeline(
+                    "{src}#define NV_PP {nv_parts(self.nh)}\n#define NV_PU {self.hd / 16}\n{GNV_HEAD_MSL}\n{GNV_MV_MSL}",
+                    "nv_mv",
+                ) else err
+                    return Fail(msg: "nv_mv: {err}")
 
 ## 1.0's bits, given to the kernels as a constant.
 NV_ONE := 1065353216
@@ -443,8 +456,10 @@ fn NvDev.mv(self, a NvMat, x gpu.Buffer, norm gpu.Buffer?, out gpu.Buffer, mode 
         else
             consts.extend([0, 0, 0])
     normed := norm != none
+    # mode 3: added to out, of an x in the attention's parts
+    name := if mode == 3 then "{nv_mv_name(a, false, 1)} parts" else nv_mv_name(a, normed, mode)
     gpu.Job(
-        p: self.ps.m[nv_mv_name(a, normed, mode)],
+        p: self.ps.m[name],
         bufs: [a.w, x, norm else self.none, a.bias, out],
         consts: consts,
         n: (groups + 3) / 4 * 128,
@@ -469,10 +484,10 @@ fn NvDev.step_jobs(self, embed bool, head bool) List[gpu.Job]
             p: self.ps.m["attn"],
             bufs: [self.raw, l.kc, l.vc, self.rope, self.st, l.qkn, self.att],
             consts: [self.nh, self.nkv, fbits(self.scale), fbits(self.eps)],
-            n: self.nh * 32 * NV_ATT,
+            n: nv_parts(self.nh) * self.nh * 32 * NV_ATT,
             tg: 32 * NV_ATT,
         ))
-        js.push(self.mv(l.o, self.att, none, self.x, 1))
+        js.push(self.mv(l.o, self.att, none, self.x, 3))
         js.push(self.mv(l.gu, self.x, l.ln2, self.mid, 2))
         js.push(self.mv(l.down, self.mid, none, self.x, 1))
     if head
