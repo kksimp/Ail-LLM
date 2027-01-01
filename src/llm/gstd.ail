@@ -43,11 +43,16 @@ fn twin_planes(planes int) int
 
 ## The std.gpu.token decoder (`dec`), or `none` where the CPU twin stands in
 ## for it (`AIL_LLM_TOKEN_CPU=1`): the same calls, the twin's numbers.
-pub struct SDev
+struct SParts
     dec gtk.Decoder?
     ## The batched prompt pass over `dec` (std.gpu.51), batches of up to
     ## `std_batch()` tokens.
     pf gtk.Prefiller?
+
+pub struct SDev
+    ## The decoder now: one with longer caches takes its place when a text
+    ## passes them (`sdev_room`).
+    on ref SParts
     ## The decoder's `planes` (`std_planes`).
     planes int
     dev_name str
@@ -97,7 +102,7 @@ fn std_cfg_plan(m Model, p StdPlan, planes int, maxn int) gtk.TokenCfg
         nh: c.n_heads,
         nkv: c.n_kv,
         hd: c.hd,
-        ffn: std_ffn(m),
+        ffn: (std_ffn(m) + 63) / 64 * 64,
         layers: c.n_layers,
         vocab: m.head.rows,
         group: 64,
@@ -118,6 +123,7 @@ fn std_cfg_plan(m Model, p StdPlan, planes int, maxn int) gtk.TokenCfg
         lnf_b: m.norm_b,
         parallel: c.parallel,
         alibi: std_slopes(m),
+        pairs: p.pairs,
     )
 
 ## Matrix `q` of the weights file as a `QPart` (std.gpu.45): `rows * cols / 2`
@@ -210,55 +216,22 @@ fn std_kpart(m Model, q QLin) gtk.KPart
         bias: q.bias,
     )
 
-## The file row that row `r` of a query or key matrix comes from in
-## Hugging Face's order, the file in llama.cpp's (`Config.rope_perm`): in each
-## head of `hd` rows, row `i` of the first half is the file's row `2 i` and row
-## `half + i` its row `2 i + 1` (`unperm` on the rows).
-fn hf_row(r int, hd int) int
-    j := r % hd
-    half := hd / 2
-    r - j + (if j < half then 2 * j else 2 * (j - half) + 1)
-
-## `std_kpart` of a query or key matrix of a file in llama.cpp's rotation
-## order, its rows (and bias) put in Hugging Face's (`hf_row`): the device's
-## rotation then turns the pairs the CPU's turns after `unperm`. A K-quant row
-## is whole super-blocks, so the rows move as they are, value for value.
-fn std_kpart_hf(m Model, q QLin) gtk.KPart
-    rb := std_rb(q)
-    src := [hf_row(r, m.cfg.hd) for r in 0..q.rows]
-    gtk.KPart(
-        fmt: std_fmt(q.fmt),
-        rows: q.rows,
-        w: join_pairs([m.d[q.woff + s * rb..q.woff + (s + 1) * rb] for s in src]),
-        bias: if q.bias.is_empty() then q.bias else [q.bias[s] for s in src],
-    )
-
-## A layer's q, k and v stacked on the device (`std_mat`); with the file in
-## llama.cpp's rotation order the q and k rows are copied in Hugging Face's
-## (`std_kpart_hf`), and v stays as the file holds it.
+## A layer's q, k and v stacked on the device (`std_mat`), from the file's own
+## pages: llama.cpp's rotation order is the device's too (`StdPlan.pairs`).
+## Only a partial rotation in Hugging Face's order copies the q and k rows, its
+## still features moved (`StdPlan.perm`).
 fn std_qkv(dev gpu.Device, m Model, l Layer, parts bool) gtk.QMat ! Fail
     if std_kq(m)
         if p := std_plan_opt(m)
-            if std_plan_same(p)
-                return std_mat(dev, m, m.cfg.dim, [l.q, l.k, l.v], parts)
-            # The plan's order (gstd_dense.ail): llama.cpp's rotation order
-            # and a partial rotation's still features moved.
-            k := gtk.upload_kmat(dev, m.cfg.dim, [
-                std_kpart_rows(m, l.q, std_rows(p, m.cfg.n_heads)),
-                std_kpart_rows(m, l.k, std_rows(p, m.cfg.n_kv)),
-                std_kpart(m, l.v),
-            ]) else err
-                return gerr(err)
-            return k
-    if not m.cfg.rope_perm
-        return std_mat(dev, m, m.cfg.dim, [l.q, l.k, l.v], parts)
-    k := gtk.upload_kmat(dev, m.cfg.dim, [
-        std_kpart_hf(m, l.q),
-        std_kpart_hf(m, l.k),
-        std_kpart(m, l.v),
-    ]) else err
-        return gerr(err)
-    k
+            if not std_plan_same(p)
+                k := gtk.upload_kmat(dev, m.cfg.dim, [
+                    std_kpart_rows(m, l.q, std_rows(p, m.cfg.n_heads)),
+                    std_kpart_rows(m, l.k, std_rows(p, m.cfg.n_kv)),
+                    std_kpart(m, l.v),
+                ]) else err
+                    return gerr(err)
+                return k
+    std_mat(dev, m, m.cfg.dim, [l.q, l.k, l.v], parts)
 
 ## The matrices `qs` stacked on the device as one product of `cols` columns:
 ## MLX parts (std.gpu.45) or K-quant ones (std.gpu.53).
@@ -340,7 +313,7 @@ fn std_layer_parts(m Model, li int) List[List[gtk.QPart]]
 ## module asserts).
 fn std_fits(m Model, v TokVar) str
     if std_kq(m)
-        return std_fits_kq(m)
+        return std_fits_kq(m, v.planes)
     why := tok_fits(m, v)
     if why != ""
         return why
@@ -356,7 +329,9 @@ fn std_fits(m Model, v TokVar) str
     ""
 
 ## `std_fits` for a GGUF file (std.gpu.53): the heads as std.gpu.46 takes them.
-fn std_fits_kq(m Model) str
+## Half-precision activations (`planes` -1) take widths in 64s, as do a
+## plan's models, whose MLP's width is the widest and is rounded up.
+fn std_fits_kq(m Model, planes int) str
     c := m.cfg
     if c.hd % 4 != 0
         return "a head must be a multiple of 4 wide"
@@ -364,6 +339,10 @@ fn std_fits_kq(m Model) str
         return "the query heads must share the KV heads evenly"
     if c.dim % 32 != 0 or std_ffn(m) % 32 != 0
         return "the model's and the MLP's width must be multiples of 32"
+    plan := std_plan_opt(m) != none
+    if (plan or planes < 0)
+        and (c.dim % 64 != 0 or c.n_heads * c.hd % 64 != 0 or not plan and std_ffn(m) % 64 != 0)
+        return "the model's, the heads' and the MLP's width must be multiples of 64 here"
     std_dense_why(m)
 
 ## Whether `m`'s rotation frequencies are `theta`'s alone, as std.gpu.token
@@ -396,11 +375,79 @@ fn f32buf(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
         return gerr(err)
     b
 
+## Positions a std form's device cache starts with; it grows by as many at
+## least when a text passes it (`sdev_room`), up to `std_limit`.
+## `AIL_LLM_GPU_START=N` starts it with another number (for testing).
+STD_START := 1024
+
+fn std_start() int
+    n := (env.get("AIL_LLM_GPU_START") else "").to_int() else 0
+    if n > 0 then (n + CTX_ROUND - 1) / CTX_ROUND * CTX_ROUND else STD_START
+
+## The bytes of keys and values a position takes in every layer of `m`.
+fn std_pos_bytes(m Model) int
+    4 * m.cfg.n_kv * m.cfg.hd * m.cfg.n_layers
+
+## Whether `--gpu-ctx` or `AIL_LLM_GPU_CTX` set the cache's size: it is then
+## made whole at the start and does not grow.
+fn std_ctx_set(m Model) bool
+    m.gpu_ctx != 0 or (env.get("AIL_LLM_GPU_CTX") else "") != ""
+
+## The most positions a std form's cache of `m` grows to, where nobody set a size
+## (`ctx`, `tok_ctx`'s default, at least): what `room` bytes of keys and
+## values hold, but no more than the model was trained for (when its file
+## says) or than the device rotates and scales as the CPU does (`temp_ctx`).
+fn std_limit(m Model, ctx int, room int) int
+    mut n := room / std_pos_bytes(m).max(1)
+    if m.cfg.ctx > 0
+        n = n.min(m.cfg.ctx)
+    if r := m.long
+        n = n.min(r.orig)
+    if m.cfg.temp_scale != 0.0
+        n = n.min(m.cfg.temp_floor)
+    (n / CTX_ROUND * CTX_ROUND).max(ctx)
+
+## The size of a cache of `have` positions once a text needs `need`, at most
+## `limit`: whole steps of `STD_START`, half as much again at least, so a long
+## text copies each position about twice in all.
+fn std_grown_to(have int, need int, limit int) int
+    if need <= have
+        return have
+    n := need.max(have + (have / 2).max(STD_START))
+    ((n + STD_START - 1) / STD_START * STD_START).min(limit)
+
+## Makes the device's caches hold the `n` positions from `pos0` on, which
+## are at most `limit`, keeping what the ones below `pos0` hold. An error where the
+## device has no memory for it: the caches are then good for the size they had.
+fn sdev_room(m Model, sd SDev, pos0 int, n int, limit int) ! Fail
+    dec0 := sd.on.dec else return
+    have := dec0.cfg.maxn
+    if pos0 + n <= have
+        return
+    to := std_grown_to(have, pos0 + n, limit)
+    if pf0 := sd.on.pf
+        mut pf := pf0
+        pf.grow(to, pos0) else err
+            sd.on.pf = pf
+            sd.on.dec = pf.dec
+            return Fail(msg: "no room for a cache of {to} positions: {err}")
+        sd.on.pf = pf
+        sd.on.dec = pf.dec
+    else
+        mut dec := dec0
+        dec.grow(to, pos0) else err
+            sd.on.dec = dec
+            return Fail(msg: "no room for a cache of {to} positions: {err}")
+        sd.on.dec = dec
+    if (env.get("AIL_LLM_LOAD_LOG") else "") != ""
+        io.eprint("--gpu-token: the cache now holds {to} positions")
+
 ## Opens the device and the decoder of model `m`: the matrices uploaded as the
 ## file holds them, then `open_decoder` (the kernels and the caches).
 fn std_open(m Model, planes int, maxn int) SDev ! Fail
     dev := gpu.open() else err
         return gerr(err)
+    load_mark("opening the device")
     t0 := time.mono_ns()
     c := m.cfg
     parts := planes <= 0 and c.group % 32 == 0
@@ -442,26 +489,28 @@ fn std_open(m Model, planes int, maxn int) SDev ! Fail
             post2: l.post2,
             swa: l.swa and c.swa > 0,
         ))
+    load_mark("the matrices on the device")
     lnf := f32buf(dev, if plan != none then std_norm_ws(m, m.norm) else m.norm)?
     head := std_mat(dev, m, c.dim, [m.head], parts)?
     dec := gtk.open_decoder(dev, std_cfg(m, planes, maxn), ls, lnf, head) else err
         return gerr(err)
+    load_mark("the decoder's kernels and caches")
     # `AIL_LLM_GPU_PREFILL=0` keeps a float mode's prompt a step a token (its
     # batches are the float batched product, std.gpu.55, K-quant matrices
     # included: the steps' tokens within the float mode's error).
     if planes <= 0 and std_prefill_off()
         return SDev(
-            dec: dec,
-            pf: none,
+            on: ref SParts(dec: dec, pf: none),
             planes: planes,
             dev_name: "{dev.name()} ({gpu_host(dev)})",
             upload_ms: (time.mono_ns() - t0) / 1000000,
         )
-    pf := gtk.open_prefiller(dec, std_batch()) else err
+    moe := ls.any(|l| not l.moe.is_empty())
+    pf := gtk.open_prefiller(dec, if moe then std_batch() else STD_NARROW.min(std_batch())) else err
         return gerr(err)
+    load_mark("the prompt pass's kernels and buffers")
     SDev(
-        dec: dec,
-        pf: pf,
+        on: ref SParts(dec: dec, pf: pf),
         planes: planes,
         dev_name: "{dev.name()} ({gpu_host(dev)})",
         upload_ms: (time.mono_ns() - t0) / 1000000,
@@ -486,6 +535,7 @@ fn std_float_draft() bool
 fn sdev_token(m Model, dt DTok, sd SDev, tok int, pos int, want int) TokOut ! Fail
     if pos < 0 or pos >= dt.maxn
         return Fail(msg: "the device cache holds {dt.maxn} positions")
+    sdev_room(m, sd, pos, 1, dt.maxn)?
     vocab := m.head.rows
     t0 := time.mono_ns()
     x := std_embed(m, tok, pos)
@@ -493,7 +543,7 @@ fn sdev_token(m Model, dt DTok, sd SDev, tok int, pos int, want int) TokOut ! Fa
     mut r := -1
     mut ys := List[float]()
     mut t2 := t1
-    if dec := sd.dec
+    if dec := sd.on.dec
         r = sd_step(sd, dec, x, pos)?
         t2 = time.mono_ns()
         if want == 2
@@ -554,6 +604,22 @@ fn std_batch() int
     n := (env.get("AIL_LLM_PREFILL_BATCH") else "").to_int() else 0
     if n >= 1 and n <= 1024 then n else STD_BATCH
 
+## Tokens the prompt pass's buffers hold at the start: they are made longer for
+## the first prompt that fills a larger batch (`std_widen`), so short prompts
+## never pay for `std_batch()` tokens' (170 MB on an 8B shape).
+STD_NARROW := 64
+
+## Makes the prompt pass `pf` of `sd` take batches as large as `n` tokens fill, at
+## most `std_batch()`. Where the device has no memory for that the batches stay
+## as they are.
+fn std_widen(sd SDev, mut pf gtk.Prefiller, n int)
+    to := ((n + STD_NARROW - 1) / STD_NARROW * STD_NARROW).min(std_batch())
+    if to <= pf.nmax or pf.nmax < STD_NARROW
+        return
+    pf.widen(to) else err
+        io.eprint("--gpu-token: prompts stay in batches of {pf.nmax} tokens: {err}")
+    sd.on.pf = pf
+
 ## Tokens a draft pass holds at most (the chosen token and its drafts): small,
 ## so a draft never takes the big batches' path.
 STD_DRAFT_BATCH := 64
@@ -578,14 +644,17 @@ fn sdev_prefill(m Model, dt DTok, sd SDev, toks List[int], pos0 int, want int) T
     requires toks.len() >= 1
     if pos0 + toks.len() > dt.maxn
         return Fail(msg: "the device cache holds {dt.maxn} positions")
+    sdev_room(m, sd, pos0, toks.len(), dt.maxn)?
     mut t := no_times()
     mut out := TokOut(logits: [], tok: -1, t: no_times())
     mut done := 0
-    if pf0 := sd.pf
+    if pf0 := sd.on.pf
         mut pf := pf0
         # With every logit wanted from an integer mode the last token is a step;
         # else the pass ends on it. In a float mode it is a step where a pass
-        # gains nothing (`joins_last`).
+        # gains nothing (`joins_last`). Batches that hold all but the last token
+        # hold that one too wherever it joins.
+        std_widen(sd, mut pf, toks.len() - 1)
         batch := pf.nmax
         join := if sd.planes <= 0 then joins_last(toks.len(), batch) else want != 2
         upto := if join then toks.len() else toks.len() - 1
@@ -648,9 +717,10 @@ fn sdev_draft(m Model, dt DTok, sd SDev, toks List[int], pos0 int) List[int] ! F
     requires toks.len() >= 1 and toks.len() <= STD_DRAFT_BATCH
     if pos0 + toks.len() > dt.maxn
         return Fail(msg: "the device cache holds {dt.maxn} positions")
+    sdev_room(m, sd, pos0, toks.len(), dt.maxn)?
     vocab := m.head.rows
     mut picks := List[int]()
-    if pf0 := sd.pf
+    if pf0 := sd.on.pf
         mut pf := pf0
         # `embed_at` as is: the pass rounds to `f32` as `std_embed` does
         xs := [embed_at(m, toks[i], pos0 + i) for i in 0..toks.len()]
@@ -693,8 +763,9 @@ fn std_float_drafts() bool
 fn sdev_tree_ok(sd SDev, pos0 int, ntok int) bool
     if ntok > STD_BATCH
         return false
-    if pf := sd.pf
-        return pf.tree_ok(pos0, ntok)
+    if pf := sd.on.pf
+        # Past the caches' end they grow (`sdev_room`), so the end is no reason.
+        return pf.tree_ok(pos0.min((pf.dec.cfg.maxn - ntok).max(0)), ntok)
     sd.planes < 0 and sd.sim == none
 
 ## A tree pass: the tokens `toks` (node 0 the chosen token, at `pos0`; each
@@ -708,11 +779,14 @@ fn sdev_tree_ok(sd SDev, pos0 int, ntok int) bool
 ## are those of steps.
 fn sdev_tree(m Model, dt DTok, sd SDev, toks List[int], up List[int], pos0 int) List[int] ! Fail
     requires toks.len() >= 1 and toks.len() == up.len()
+    if pos0 + toks.len() > dt.maxn
+        return Fail(msg: "the device cache holds {dt.maxn} positions")
+    sdev_room(m, sd, pos0, toks.len(), dt.maxn)?
     if not sdev_tree_ok(sd, pos0, toks.len())
         return Fail(msg: "a tree of {toks.len()} tokens at {pos0} does not fit the batched pass")
     vocab := m.head.rows
     mut picks := List[int]()
-    if pf0 := sd.pf
+    if pf0 := sd.on.pf
         mut pf := pf0
         depth := tree_depths(up)
         xs := [std_embed(m, toks[i], pos0 + depth[i]) for i in 0..toks.len()]
@@ -748,7 +822,7 @@ fn sdev_tree(m Model, dt DTok, sd SDev, toks List[int], up List[int], pos0 int) 
 ## when it is nodes `0, 1, ..` already). The twin standing in steps the branch
 ## again.
 fn sdev_keep(m Model, dt DTok, sd SDev, toks List[int], path List[int], pos0 int) ! Fail
-    if pf0 := sd.pf
+    if pf0 := sd.on.pf
         mut pf := pf0
         pf.keep(pos0, path) else err
             return gerr(err)
@@ -1123,16 +1197,52 @@ STD_CHECK_NS := 5000000000
 struct Chk
     bad str
     n int
+    ## The layers the checked model was cut to, 0 for all of them.
+    cut int = 0
 
 ## `AIL_LLM_GPU_CHECK=0`: no load check at all (the load line says so).
 fn std_check_off() bool
     (env.get("AIL_LLM_GPU_CHECK") else "") == "0"
 
-## "6 positions", or "the first 2 of 6 positions (the CPU side passed 5 s)".
-fn std_check_span(n int) str
-    if n >= STD_CHECK_IDS.len()
-        return "{n} positions"
-    "the first {n} of {STD_CHECK_IDS.len()} positions (the CPU side passed {STD_CHECK_NS / 1000000000} s)"
+## "6 positions", or "the first 2 of 6 positions (the CPU side passed 5 s)",
+## and the layers they went through where those were not all.
+fn std_check_span(c Chk) str
+    l := if c.cut > 0 then " through {c.cut} of the layers, one of each kind, and the head" else ""
+    if c.n >= STD_CHECK_IDS.len() or c.cut > 0 and c.n >= STD_CUT_POS
+        return "{c.n} positions{l}"
+    "the first {c.n} of {STD_CHECK_IDS.len()} positions{l} (the CPU side passed {STD_CHECK_NS / 1000000000} s)"
+
+## The positions of a load check that runs a GGUF model of a layer of each kind
+## (`std_kinds`) and the head, which are all the kernels a token runs: the second
+## reads the keys and values the first wrote. Running every layer for six
+## positions was 260 of 380 ms of a 1.5B file's start on the M2, and read all of
+## a file near the machine's memory up to six times.
+## `AIL_LLM_GPU_CHECK=all` runs every layer, for six.
+STD_CUT_POS := 2
+
+## The first layer of every kind in `m` by the plan `p`: its matrices' formats, its
+## rotation table and window, its norms and its experts.
+fn std_kinds(m Model, p StdPlan) List[int]
+    mut seen := Set[str]()
+    mut out := List[int]()
+    for li in 0..m.layers.len()
+        l := m.layers[li]
+        fs := std_mats(l).map(|q| "{q.fmt}/{q.rows}/{q.cols}/{q.bias.len()}").join(" ")
+        ns := [l.qn.len(), l.kn.len(), l.post1.len(), l.post2.len(), l.ln1b.len(), l.ln2b.len()].join(" ")
+        k := "{fs} {ns} {p.alt[li]} {l.gated} {has_moe(l)} {std_pre1(m.cfg, l)} {std_pre2(m.cfg, l)} {l.rope}"
+        if not seen.contains(k)
+            seen.add(k)
+            out.push(li)
+    out
+
+## `m` with the layers `ls` alone, and what it learns of its passes kept apart.
+fn std_cut(m Model, ls List[int]) Model
+    mut c := m
+    c.cfg.n_layers = ls.len()
+    c.layers = [m.layers[i] for i in ls]
+    c.costs = ref new_pass_costs()
+    c.tight = ref Tight()
+    c
 
 ## The load check: `STD_CHECK_IDS` (modulo the vocabulary) through the decoder
 ## from position 0 and through the CPU twin (`tok32_cpu`, the fused form with
@@ -1146,7 +1256,7 @@ fn sdev_check(m Model, sd SDev, v TokVar) str
 ## `sdev_check` with a limit on the CPU side's time for the float modes
 ## (`budget` nanoseconds, 0: none), and the positions it compared.
 fn sdev_check_n(m Model, sd SDev, v TokVar, budget int) Chk
-    dec := sd.dec else
+    dec := sd.on.dec else
         return Chk(bad: "", n: 0)
     if std_kq(m)
         return sdev_check_kq(m, sd, dec, budget)
@@ -1197,7 +1307,7 @@ fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n
     # The same ids as one batch of the prompt pass from position 0 (it rewrites
     # the caches): the token after each must be the step's. A float mode's
     # batches run the one-digit integer product (std.gpu.52), other numbers.
-    if pf0 := sd.pf
+    if pf0 := sd.on.pf
         mut pf := pf0
         xs := [std_embed(m, STD_CHECK_IDS[i] % m.head.rows, i) for i in 0..STD_CHECK_IDS.len()]
         got := pf.run(xs, 0, true) else err
@@ -1213,24 +1323,39 @@ fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n
 ## chose the argmax of its own logits.
 fn sdev_check_kq(m Model, sd SDev, dec gtk.Decoder, budget int) Chk
     mut n := 0
-    bad := sdev_check_kq_run(m, sd, dec, budget, mut n)
+    if ls := std_check_cut(m, budget)
+        cm := std_cut(m, ls)
+        bad := sdev_check_kq_run(cm, sd, dec.only(ls), budget, STD_CUT_POS, mut n)
+        return Chk(bad: bad, n: n, cut: ls.len())
+    bad := sdev_check_kq_run(m, sd, dec, budget, STD_CHECK_IDS.len(), mut n)
     Chk(bad: bad, n: n)
 
-fn sdev_check_kq_run(m Model, sd SDev, dec gtk.Decoder, budget int, mut n int) str
+## The layers a load check within `budget` is cut to, or `none` for all.
+fn std_check_cut(m Model, budget int) List[int]?
+    way := env.get("AIL_LLM_GPU_CHECK") else ""
+    if budget <= 0 or way == "all"
+        return none
+    p := std_plan_opt(m) else return none
+    ls := std_kinds(m, p)
+    if ls.len() == m.layers.len() then none else ls
+
+fn sdev_check_kq_run(m Model, sd SDev, dec gtk.Decoder, budget int, most int, mut n int) str
     mut c := new_cache(m)
     mut spent := 0
-    for pos in 0..STD_CHECK_IDS.len()
+    for pos in 0..most
         if budget > 0 and spent > budget
             break
         id := STD_CHECK_IDS[pos] % m.head.rows
         t0 := time.mono_ns()
         want := step(m, mut c, id)
         spent += time.mono_ns() - t0
+        load_mark("the load check's CPU token {pos}")
         n = pos + 1
         got := sd_step(sd, dec, std_embed(m, id, pos), pos) else err
             return err.msg
         lg := sd_logits(m, sd, dec) else err
             return err.msg
+        load_mark("the same on the device")
         if lg.len() != want.len()
             return "the device gave {lg.len()} logits, not {want.len()}"
         mut worst := 0.0
@@ -1252,8 +1377,12 @@ fn sdev_check_kq_run(m Model, sd SDev, dec gtk.Decoder, budget int, mut n int) s
 FLOAT_TOL := 0.1
 
 ## Turns `--gpu-token std` or `std1` on for `m` (`use_gpu_token`), its device
-## cache `ctx` positions (`tok_ctx`).
-fn use_std_token(mut m Model, name str, planes int, ctx int) str
+## cache `ctx0` positions (`tok_ctx`) where that was asked for, else one that
+## grows with the text (`std_limit`).
+fn use_std_token(mut m Model, name str, planes int, ctx0 int) str
+    set := std_ctx_set(m)
+    ctx := if set then ctx0 else std_limit(m, ctx0, q35_grow_room())
+    start := if set then ctx else std_start().min(ctx)
     v := TokVar(name: name, fused: true, planes: twin_planes(planes))
     digits := if planes == 3
         "three digits"
@@ -1274,21 +1403,23 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
     if kq and (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
         sim := new_ssim(m) else err
             return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU"
-        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0, sim: sim)
+        sd := SDev(on: ref SParts(dec: none, pf: none), planes: planes, dev_name: "", upload_ms: 0, sim: sim)
         m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
         return "--gpu-token {name}: the device's plan for this file (gstd_dense.ail) on the CPU in double precision, no device (AIL_LLM_TOKEN_CPU=1); not the exact path's numbers"
     if (env.get("AIL_LLM_TOKEN_CPU") else "") == "1"
-        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0)
+        sd := SDev(on: ref SParts(dec: none, pf: none), planes: planes, dev_name: "", upload_ms: 0)
         m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
         stand := if planes > 0 then "" else " (the three-digit twin stands in for the float mode)"
         return "--gpu-token {name}: std.gpu.token's numbers (std.gpu.49, {digits}) on the CPU reference in the device's place, no device (AIL_LLM_TOKEN_CPU=1){stand}; not the exact path's numbers"
-    sd := std_open(m, planes, ctx) else err
+    sd := std_open(m, planes, start) else err
         return "--gpu-token {name}: not run: {err.msg}; decoding stays on the CPU"
     off := std_check_off()
     chk := if off then Chk(bad: "", n: 0) else sdev_check_n(m, sd, v, STD_CHECK_NS)
+    load_mark("the load check")
     if chk.bad != ""
         return "--gpu-token {name}: {chk.bad}; decoding stays on the CPU"
-    span := std_check_span(chk.n)
+    span := std_check_span(chk)
+    held := if start < ctx then "{start} positions, up to {ctx} as a text needs them" else "{ctx} positions"
     m.dtok = DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: ctx)
     fd := if std_tree_mode() > 0 and not std_prefill_off()
         "drafts checked by a batched pass, a second candidate beside them as a tree where `tree_ok` holds (AIL_LLM_GPU_TREE)"
@@ -1305,7 +1436,7 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
             "none (AIL_LLM_GPU_CHECK=0)"
         else
             "the logits of {span} within {FLOAT_TOL} of the largest logit of the CPU exact path, each token the argmax of the device's own logits"
-        return "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, the file's blocks as they are (std.gpu.53), a device cache of {ctx} positions, uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, {fd}; {kpr}; not the exact path's numbers"
+        return "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, the file's blocks as they are (std.gpu.53), a device cache of {held}, uploaded and compiled in {sd.upload_ms} ms; load check: {kcheck}; not bit exact, {fd}; {kpr}; not the exact path's numbers"
     _ := set_bf16_fold(mut m, false, false)
     sf := if m.bf[0x3f80] == 1.0 then "bfloat16" else "half-precision"
     check := if off and planes > 0
@@ -1327,7 +1458,7 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
         "; the file's data starts {off16} past a multiple of 16, so its weights are copied to the device: `ail-llm align MODEL_DIR` once lets them map"
     else
         ""
-    "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, a device cache of {ctx} positions, uploaded and compiled in {sd.upload_ms} ms; load check: {check}; {pr}; not the exact path's numbers{al}"
+    "--gpu-token {name} on {sd.dev_name}: AIL's std.gpu.token, {digits}, {sf} scales read as the file holds them, a device cache of {held}, uploaded and compiled in {sd.upload_ms} ms; load check: {check}; {pr}; not the exact path's numbers{al}"
 
 ## `ail-llm kernels MODEL --gpu-token std|std1` on the device: the time of a
 ## greedy token (embedding, `step`) and of one with every logit read back at
@@ -1335,7 +1466,7 @@ fn use_std_token(mut m Model, name str, planes int, ctx int) str
 ## there), beside the CPU's exact token; then prompts of 16, 64 and 128 tokens
 ## one step a token from position 0.
 fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
-    dec := sd.dec else
+    dec := sd.on.dec else
         return ["std token on the device: not run (the CPU reference runs in its place)"]
     c := m.cfg
     kind := if sd.planes > 0 then "{sd.planes} digit planes" elif sd.planes
@@ -1527,6 +1658,19 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     wide.cfg.ffn = 513 * 32
     assert(std_fits(wide, TokVar(name: "std", fused: true, planes: 3)).contains("512 groups"))
 
+## An MLP 32 wider than a multiple of 64 runs by a plan, its buffers rounded
+## up; a model of such a width does not (std.gpu.46 and std.gpu.52 assert it).
+@test fn std_kq_widths()
+    m := test_model32s(64, 1, 4, 2, 96, 96, false)
+    for planes in [0, -1]
+        assert_eq(std_fits_kq(m, planes), "")
+    p := std_plan_opt(m) else unreachable("a dense model has a plan")
+    c := std_cfg_plan(m, p, -1, 64)
+    assert_eq((c.ffn, c.group), (128, 64))
+    narrow := test_model32s(96, 1, 4, 2, 128, 96, false)
+    for planes in [0, -1]
+        assert(std_fits_kq(narrow, planes).contains("multiples of 64"))
+
 ## Through the std forms' calls with the CPU twin standing in for the decoder:
 ## a greedy token is the argmax of the logits read back; a request that
 ## extends an earlier one and its output reuses every position and gets the
@@ -1537,7 +1681,7 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     for name in ["std", "std1"]
         planes := std_planes(name) else 3
         v := TokVar(name: name, fused: true, planes: planes)
-        sd := SDev(dec: none, pf: none, planes: planes, dev_name: "", upload_ms: 0)
+        sd := SDev(on: ref SParts(dec: none, pf: none), planes: planes, dev_name: "", upload_ms: 0)
         dt := DTok(var: v, g: none, sd: sd, st: ref TokState(ids: [], kv: new_k32(m)), maxn: 32)
         r0 := tok_feed(m, dt, first, 2) else err
             assert_eq(err.msg, "")
@@ -1637,13 +1781,32 @@ fn bench_std(m Model, dt DTok, sd SDev, reps int) List[str]
     fix.fixed = 4
     assert_eq(fix.size(8), 4)
 
-## A query or key row in Hugging Face's order is the file's row `hf_row`:
-## the rows `unperm` gives.
-@test fn hf_row_is_unperm()
-    v := [i.to_float() for i in 0..24]
-    u := unperm(v, 3, 8, 0)
-    for r in 0..24
-        assert_eq(u[r], v[hf_row(r, 8)])
+@test fn std_caches_grow_in_steps()
+    # have, need, limit, the size
+    for c in [
+        [1024, 1000, 8192, 1024],
+        [1024, 1025, 8192, 2048],
+        [1024, 3000, 8192, 3072],
+        [4096, 4097, 8192, 6144],
+        [6144, 6145, 8192, 8192],
+        [64, 65, 8192, 2048],
+        [1024, 1500, 1984, 1984],
+    ]
+        assert_eq(std_grown_to(c[0], c[1], c[2]), c[3])
+
+## The most positions: what the room holds, the trained context, never under the
+## default.
+@test fn std_limit_keeps_to_the_model()
+    mut m := test_model32(64, 2, 4, 2, 128, 96)
+    per := std_pos_bytes(m)
+    m.cfg.ctx = 0
+    assert_eq(std_limit(m, 4096, per * 10000), 9984)
+    assert_eq(std_limit(m, 4096, per * 100), 4096)
+    m.cfg.ctx = 8192
+    assert_eq(std_limit(m, 4096, per * 10000), 8192)
+    m.cfg.temp_scale = 0.1
+    m.cfg.temp_floor = 5000
+    assert_eq(std_limit(m, 4096, per * 10000), 4992)
 
 @test fn tree_of_shares_prefixes()
     toks, up := tree_of(9, [[1, 2, 3], [1, 4], [5, 6]])
