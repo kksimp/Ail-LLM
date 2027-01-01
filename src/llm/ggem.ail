@@ -1,0 +1,849 @@
+use std.env
+use std.gpu
+
+# `--gpu-token gem`, and `stdf` and `stdh` for these models: a whole decode token, or a pass of a prompt, of Gemma 4's decoders
+# (gemma4.ail: E2B and E4B, and models of the same graph) on the GPU. Window and global layers have heads of their own width and
+# rotation, the last layers attend over the caches of earlier ones, and each layer's output takes a per-layer input. The file
+# decides what a layer has (ggem3n.ail has the streams of Gemma 3n); `gem_why` names what the plan does not run. Sums are single
+# precision in the GPU's order.
+#
+# The layers from `G4.kv_from` on keep no keys and values, so a prompt's pass stops before them: only its last token goes on.
+
+## A layer on the device.
+struct GemLayer
+    ln gpu.Buffer
+    ## The queries' matrix, then the keys' and values' where the layer keeps its own.
+    qkv KMat
+    ## The q norm's weights, then the k norm's.
+    qk gpu.Buffer
+    o KMat
+    post1 gpu.Buffer?
+    ln2 gpu.Buffer
+    gate KMat
+    up KMat
+    down KMat
+    post2 gpu.Buffer?
+    ## The per-layer input's gate, its projection back and that one's norm.
+    ig KMat?
+    proj KMat?
+    post3 gpu.Buffer?
+    scale float
+    ## The layer whose cache it reads, its heads' width, its key heads, its window (0: every position), whether it rotates.
+    src int
+    hd int
+    nkv int
+    win int
+    rope bool
+
+## The kernels of one shape of attention (`gem_shape`).
+struct GemAtt
+    ## A token's: query heads a threadgroup takes together.
+    one gpu.Pipeline
+    nq int
+    pass gpu.Pipeline
+    ## Whether `pass` is `q35_attn_fl`.
+    fl bool
+
+pub struct GemDev
+    dev gpu.Device
+    ps Map[str, gpu.Pipeline]
+    atts Map[str, GemAtt]
+    kp KProd
+    layers List[GemLayer]
+    kv ref HybKv
+    ## Gemma 3n's streams.
+    n3 G3nDev?
+    pl_embd QLin
+    head KMat
+    lnf gpu.Buffer
+    ## The per-layer inputs: the projection of the embedding whole and up to the layers a pass runs, its norm.
+    pl_proj KMat?
+    pl_some KMat?
+    pl_norm gpu.Buffer
+    pl int
+    ## The layers a pass of a prompt runs for every token.
+    full int
+    inv gpu.Buffer
+    inv_swa gpu.Buffer
+    ## The tokens the model never writes.
+    bans gpu.Buffer?
+    x gpu.Buffer
+    h gpu.Buffer
+    y gpu.Buffer
+    raw gpu.Buffer
+    qb gpu.Buffer
+    sc gpu.Buffer
+    o gpu.Buffer
+    ga gpu.Buffer
+    up gpu.Buffer
+    ## The rows of `per_layer_token_embd` of a pass, the projections, and the inputs made of both.
+    rows gpu.Buffer
+    pj gpu.Buffer
+    pli gpu.Buffer
+    logits gpu.Buffer
+    tok gpu.Buffer
+    dim int
+    nh int
+    silu bool
+    v_norm bool
+    att_scale float
+    eps float
+    tmax int
+    upload_ms int
+
+## SIMD groups that share a query head's positions.
+GEM_ATT := 16
+
+## The tokens of a pass at most (`AIL_LLM_GEM_PASS`).
+GEM_PASS := 256
+
+fn gem_shape(hd int, nq int, win int) str
+    "{hd} {nq} {win}"
+
+## Why the plan cannot run `m`, or "".
+fn gem_why(m Model) str
+    c := m.cfg
+    g := gem_graph(m) else return "it runs the Gemma 4 and Gemma 3n graphs only, not {c.arch}"
+    if why := nonempty(g3n_gpu_why(m))
+        return why
+    if c.act != ACT_SILU and c.act != ACT_GELU_TANH
+        return "the activation is not in the plan"
+    if c.norm_ln
+        or c.parallel
+        or not m.norm_b.is_empty()
+        or c.att_softcap != 0.0
+        or c.swa_chunked
+        or c.alibi != 0.0
+        return "its norms or attention's options are not the plan's"
+    if gem_bans(m).len() > GEM_BANS
+        return "the model bans too many tokens"
+    for i, l in m.layers.enumerate()
+        gl := g.layers[i]
+        nkv := g4_nkv(m, l)
+        if gl.mix != none or has_moe(l)
+            return "Gemma 4's experts are not in the plan yet"
+        if not [32, 64, 128, 256, 512].contains(gl.hd) or c.n_heads % nkv != 0
+            return "{c.n_heads} heads of {gl.hd} with {nkv} of keys"
+        if not [0, gl.hd].contains(l.qn.len()) or not [0, gl.hd].contains(l.kn.len())
+            return "each head has a norm of its own"
+        if g.pl % 32 != 0 or g.pl > 1024
+            return "per-layer inputs of {g.pl}"
+        if l.ln1.len() != c.dim or l.ln2.len() != c.dim or not [
+            0,
+            c.dim,
+        ].contains(l.post1.len()) or not [0, c.dim].contains(l.post2.len())
+            return "a layer's norms have another shape"
+        for q in gem_mats(m, g, i)
+            if not q.bias.is_empty()
+                return "a matrix has a bias"
+    ""
+
+## The most banned tokens the plan takes.
+GEM_BANS := 65536
+
+## The ids the model never writes (`Config.ban_from`, `ban_ids`).
+fn gem_bans(m Model) List[int]
+    c := m.cfg
+    [
+        t
+        for t in c.ban_from..c.ban_to.min(m.head.rows)
+    ].concat([t for t in c.ban_ids if t >= 0 and t < m.head.rows])
+
+## Layer `i`'s matrices.
+fn gem_mats(m Model, g G4, i int) List[QLin]
+    l := m.layers[i]
+    mut qs := if g4_kv_layer(m, g, i) == i then [l.q, l.k, l.v] else [l.q]
+    qs.extend([l.o, l.gate, l.up, l.down])
+    if g.pl > 0
+        qs.extend([g.layers[i].inp_gate, g.layers[i].proj])
+    qs
+
+## The small matrix `q` on the device, from bf16 where the file's f32 numbers are all that (`g4_bf16`).
+fn gem_small(dev gpu.Device, m Model, q QLin, kp KProd) KMat ! Fail
+    b := g4_bf16(m.d, q)
+    if b.len() == 0
+        return kmat(dev, m, [q], true)
+    w := dev.buffer(b.len()) else err
+        return kp_fail(err)
+    w.put_range(0, b, 0, b.len())
+    KMat(parts: [KPart(w: w, fmt: std_fmt(FMT_BF16), rows: q.rows)], rows: q.rows, cols: q.cols)
+
+## The attention's kernels for heads of `hd`, `nq` queries a key head and a window of `win`.
+fn gem_att(dev gpu.Device, hd int, nq int, win int, tm int) GemAtt ! Fail
+    metal := not dev.spirv()
+    # 32 numbers of queries and as many of sums a lane.
+    most := nq.min((1024 / hd).max(1))
+    n := if nq % 4 == 0 and most >= 4 then 4 elif nq % 2 == 0 and most >= 2 then 2 else 1
+    vec := if n == 1 then "float" else "float{n}"
+    lib := dev.library("#define GA_V {vec}\n#define GA_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define GA_NQ {n}\n#define GA_HP {hd / 32}\n#define GA_N {GEM_ATT}\n#define GA_WIN {win}\n{GEM_ATT_MSL}") else err
+        return hyb_fail(err)
+    one := lib.pipeline(dev, "gem_attn") else err
+        return hyb_fail(err)
+    # The fragments of the flash walk stay in registers, which hold heads of 256 at most.
+    fl := metal and hd <= 256
+    open := "#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ {nq}\n#define Q35_GATE(g) 1.0f\n#define Q35_OT float\n#define Q35_OT4 float4\n#define Q35_WIN {win}\n"
+    plib := dev.library("{open}#define Q35_T8 {tm}\n#define FL_D {hd}\n{if fl then Q35_FL_MSL else Q35_PASS_ATT_MSL}") else err
+        return hyb_fail(err)
+    pass := plib.pipeline(dev, if fl then "q35_attn_fl" else "q35_attn_pass") else err
+        return hyb_fail(err)
+    GemAtt(one: one, nq: n, pass: pass, fl: fl)
+
+## The attention of `nt` tokens from the queries `qb` over the keys and values `st` of `maxn` positions into `out`; `shape`: the
+## first position, query heads, key heads and a head's numbers. `sc` is a pass's scratch.
+fn GemAtt.job(
+    self,
+    qb gpu.Buffer,
+    st DevState,
+    sc gpu.Buffer,
+    out gpu.Buffer,
+    shape List[int],
+    maxn int,
+    scale float,
+    nt int,
+) gpu.Job
+    nh := shape[1]
+    nkv := shape[2]
+    if nt == 1
+        return gpu.Job(
+            p: self.one,
+            bufs: [qb, st.s0, st.s1, out],
+            consts: shape.concat([fbits(scale)]),
+            n: nh / self.nq * 32 * GEM_ATT,
+            tg: 32 * GEM_ATT,
+        )
+    gpu.Job(
+        p: self.pass,
+        bufs: [qb, st.s0, st.s1, qb, sc, out],
+        consts: shape.concat([maxn, fbits(scale), nt]),
+        n: if self.fl then (nt * (nh / nkv) + 31) / 32 * nkv * 128 else (nt * nh + 31) / 32 * 32,
+        tg: if self.fl then 128 else 32,
+    )
+
+GEM_KERNELS := ["norm", "res", "glu", "gate", "pli", "prep", "last", "ban"]
+
+fn gem_open(m Model, maxn int) GemDev ! Fail
+    if why := nonempty(gem_why(m))
+        return Fail(msg: why)
+    g := gem_graph(m) else return Fail(msg: "no Gemma 4 graph")
+    t0 := time.mono_ns()
+    c := m.cfg
+    dev := gpu.open() else err
+        return hyb_fail(err)
+    if not dev.msl_simd()
+        return Fail(msg: "{dev.name()} has no SIMD groups of 32 lanes for its kernels")
+    tm := hyb_int("AIL_LLM_GEM_PASS", GEM_PASS).max(1).min(512)
+    mut mats := [m.head]
+    if g.pl > 0
+        mats.push(g.pl_proj)
+    for i in 0..c.n_layers
+        mats.extend(gem_mats(m, g, i))
+    if e := m.g3n
+        mats.extend(g3n_mats(e))
+    kp := kprod_open(
+        dev,
+        mats,
+        "GEM",
+        more: [std_fmt(FMT_BF16)].concat(if g.pl > 0 then [std_fmt(g.pl_proj.fmt)] else []),
+    )?
+    mut ps := Map[str, gpu.Pipeline]()
+    lib := dev.library(GEM_MSL) else err
+        return hyb_fail(err)
+    for e in GEM_KERNELS
+        ps[e] = lib.pipeline(dev, "gem_{e}") else err
+            return Fail(msg: "gem_{e}: {err}")
+    qlib := dev.library("#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ 1\n{Q35_MSL}") else err
+        return hyb_fail(err)
+    ps["argmax"] = qlib.pipeline(dev, "q35_argmax") else err
+        return hyb_fail(err)
+    apart := (env.get("AIL_LLM_GEM_STACK") else (if dev.spirv() then "1" else "0")) == "0"
+    ones := |n int| [1.0 for _i in 0..n]
+    mut atts := Map[str, GemAtt]()
+    mut layers := List[GemLayer]()
+    kv := ref HybKv(at: Map[int, DevState](), maxn: maxn)
+    mut rs := 1
+    mut ffn := 1
+    mut wide := 1
+    for i, l in m.layers.enumerate()
+        gl := g.layers[i]
+        src := g4_kv_layer(m, g, i)
+        hd := gl.hd
+        nkv := g4_nkv(m, l)
+        win := if l.swa then c.swa else 0
+        name := gem_shape(hd, c.n_heads / nkv, win)
+        if not atts.contains(name)
+            atts[name] = gem_att(dev, hd, c.n_heads / nkv, win, tm)?
+        qkv := kmat(dev, m, if src == i then [l.q, l.k, l.v] else [l.q], apart)?
+        rs = rs.max(qkv.rows)
+        wide = wide.max(c.n_heads * hd)
+        ffn = ffn.max(l.up.rows)
+        layers.push(GemLayer(
+            ln: fbuf(dev, l.ln1)?,
+            qkv: qkv,
+            qk: fbuf(
+                dev,
+                (if l.qn.is_empty() then ones(hd) else l.qn).concat(if l.kn.is_empty() then ones(hd) else l.kn),
+            )?,
+            o: kmat(dev, m, [l.o], apart)?,
+            post1: if l.post1.is_empty() then none else fbuf(dev, l.post1)?,
+            ln2: fbuf(dev, l.ln2)?,
+            gate: kmat(dev, m, [l.gate], apart)?,
+            up: kmat(dev, m, [l.up], apart)?,
+            down: kmat(dev, m, [l.down], apart)?,
+            post2: if l.post2.is_empty() then none else fbuf(dev, l.post2)?,
+            ig: if g.pl > 0 then gem_small(dev, m, gl.inp_gate, kp)? else none,
+            proj: if g.pl > 0 then gem_small(dev, m, gl.proj, kp)? else none,
+            post3: if g.pl > 0 and not gl.post_norm.is_empty() then fbuf(
+                dev,
+                gl.post_norm,
+            )? else none,
+            scale: gl.out_scale,
+            src: src,
+            hd: hd,
+            nkv: nkv,
+            win: win,
+            rope: l.rope,
+        ))
+        if src == i
+            n := (2 * maxn * nkv * hd + 3) / 4
+            kv.at[i] = DevState(
+                gdn: false,
+                s0: hyb_zeros(dev, n)?,
+                s1: hyb_zeros(dev, n)?,
+                per: 2 * nkv * hd,
+            )
+    n3 := g3n_open(dev, m, kp, tm)?
+    if n3 != none
+        rs = rs.max((ALTUP - 1) * c.dim)
+    full := g.kv_from.min(c.n_layers)
+    bans := gem_bans(m)
+    pln := tm * c.n_layers * g.pl
+    plp := if g.pl > 0 then kmat(dev, m, [g.pl_proj], true)? else none
+    some := if p := plp then KMat(
+        parts: [KPart(w: p.parts[0].w, fmt: p.parts[0].fmt, rows: full * g.pl)],
+        rows: full * g.pl,
+        cols: p.cols,
+    ) else none
+    mut out := GemDev(
+        dev: dev,
+        ps: ps,
+        atts: atts,
+        kp: kp,
+        layers: layers,
+        kv: kv,
+        n3: n3,
+        pl_embd: g.pl_embd,
+        head: kmat(dev, m, [m.head], apart)?,
+        lnf: fbuf(dev, m.norm)?,
+        pl_proj: plp,
+        pl_some: some,
+        pl_norm: fbuf(dev, if g.pl_norm.is_empty() then ones(g.pl.max(1)) else g.pl_norm)?,
+        pl: g.pl,
+        full: full,
+        inv: fbuf(dev, m.inv_freq)?,
+        inv_swa: fbuf(dev, if g.inv_swa.is_empty() then m.inv_freq else g.inv_swa)?,
+        bans: if bans.is_empty() then none else gem_ints(dev, bans)?,
+        x: hyb_zeros(dev, tm * c.dim)?,
+        h: hyb_zeros(dev, tm * c.dim)?,
+        y: hyb_zeros(dev, tm * c.dim)?,
+        raw: hyb_zeros(dev, tm * rs)?,
+        qb: hyb_zeros(dev, tm * wide)?,
+        sc: hyb_zeros(dev, tm * wide)?,
+        o: hyb_zeros(dev, tm * wide)?,
+        ga: hyb_zeros(dev, tm * ffn.max(g.pl))?,
+        up: hyb_zeros(dev, tm * ffn)?,
+        rows: hyb_zeros(dev, pln)?,
+        pj: hyb_zeros(dev, pln)?,
+        pli: hyb_zeros(dev, pln)?,
+        logits: hyb_zeros(dev, m.head.rows)?,
+        tok: hyb_zeros(dev, 2)?,
+        dim: c.dim,
+        nh: c.n_heads,
+        silu: c.act == ACT_SILU,
+        v_norm: g.v_norm,
+        att_scale: c.att_scale,
+        eps: c.eps,
+        tmax: tm,
+        upload_ms: 0,
+    )
+    out.upload_ms = (time.mono_ns() - t0) / 1000000
+    out
+
+fn gem_ints(dev gpu.Device, xs List[int]) gpu.Buffer ! Fail
+    b := hyb_zeros(dev, xs.len())?
+    b.write_i32(xs)
+    b
+
+# ---- States ----
+
+fn GemDev.states(self) List[DevState]
+    [self.kv.at[li] for li in 0..self.layers.len() if self.kv.at.contains(li)]
+
+## Bytes of the widest layer's keys of `n` positions.
+fn GemDev.keys_size(self, n int) int
+    self.states().map(|s| s.per * n).max() else 0
+
+## Room for `n` positions, the first `held` kept; what went wrong, or "".
+fn GemDev.grow(self, n int, held int) str
+    for li in 0..self.layers.len()
+        s := self.kv.at.get(li) else continue
+        per := s.per
+        # Grown by an earlier try that failed further on.
+        if s.s1.size() >= per * n
+            continue
+        k := q35_longer(self.dev, s.s0, per * n, per * held) else err
+            return err.msg
+        self.kv.at[li] = DevState(gdn: false, s0: k, s1: s.s1, per: per)
+        v := q35_longer(self.dev, s.s1, per * n, per * held) else err
+            return err.msg
+        self.kv.at[li] = DevState(gdn: false, s0: k, s1: v, per: per)
+    self.kv.maxn = n
+    ""
+
+# ---- Jobs ----
+
+## `out` = the norm by `w` of `nt` tokens of `x`.
+fn GemDev.norm(self, x gpu.Buffer, w gpu.Buffer, out gpu.Buffer, nt int) gpu.Job
+    gpu.Job(
+        p: self.ps["norm"],
+        bufs: [x, w, out],
+        consts: [self.dim, fbits(self.eps)],
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## The residual takes `y` through the norm by `w`, and the sum `scale`.
+fn GemDev.join(self, w gpu.Buffer?, scale float, nt int) gpu.Job
+    gpu.Job(
+        p: self.ps["res"],
+        bufs: [self.x, self.y, w else self.pl_norm],
+        consts: [self.dim, fbits(self.eps), if w == none then 0 else 1, fbits(scale)],
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## Layer `li` of `nt` tokens at positions `pos0` on; its per-layer inputs in `pli` from number `at` on, `stride` a token.
+fn GemDev.layer_jobs(self, li int, pos0 int, nt int, at int, stride int, mut js HybJobs)
+    l := self.layers[li]
+    kp := self.kp
+    st := self.kv.at[l.src]
+    js.add("norm", [self.norm(self.x, l.ln, self.h, nt)])
+    js.add("att in", kp.prod(l.qkv, self.h, 0, self.raw, l.qkv.rows, nt, false, false))
+    js.add("prep", [self.prep_job(l, li, st, pos0, nt)])
+    js.add("attn", [self.att_job(l, st, pos0, nt)])
+    js.add("att out", kp.prod(l.o, self.o, 0, self.y, self.dim, nt, false, false))
+    js.add("res", [self.join(l.post1, 1.0, nt)])
+    js.add("norm", [self.norm(self.x, l.ln2, self.h, nt)])
+    self.mlp_jobs(l, none, nt, mut js)
+    ig := l.ig else
+        js.add("res", [self.join(l.post2, l.scale, nt)])
+        return
+    back := l.proj else return
+    js.add("res", [self.join(l.post2, 1.0, nt)])
+    js.add("pl gate", kp.prod(ig, self.x, 0, self.ga, self.pl, nt, false, false))
+    js.add("glu", [self.gate_job(nt, at, stride)])
+    js.add("pl proj", kp.prod(back, self.ga, 0, self.y, self.dim, nt, false, true))
+    js.add("res", [self.join(l.post3, l.scale, nt)])
+
+## The queries, and the keys and values of a layer that keeps its own, from the rows `raw`.
+fn GemDev.prep_job(self, l GemLayer, li int, st DevState, pos0 int, nt int) gpu.Job
+    own := l.src == li
+    gpu.Job(
+        p: self.ps["prep"],
+        bufs: [self.raw, l.qk, if l.win > 0 then self.inv_swa else self.inv, self.qb, st.s0, st.s1],
+        consts: [
+            l.qkv.rows,
+            self.nh,
+            if own then l.nkv else 0,
+            l.hd,
+            pos0,
+            if l.rope then 1 else 0,
+            if self.v_norm then 1 else 0,
+            fbits(self.eps),
+        ],
+        n: nt * (self.nh + (if own then 2 * l.nkv else 0)) * l.hd,
+        tg: l.hd,
+    )
+
+## The per-layer input's gate `ga` of `nt` tokens, their inputs in `pli` from number `at` on, `stride` a token.
+fn GemDev.gate_job(self, nt int, at int, stride int) gpu.Job
+    gpu.Job(
+        p: self.ps["gate"],
+        bufs: [self.ga, self.pli],
+        consts: [self.pl, stride, nt],
+        n: nt * self.pl,
+        offs: [0, 4 * at],
+    )
+
+## The MLP of `h` into `y`; `cut`: the kernel of its activation where that is not the plan's own.
+fn GemDev.mlp_jobs(self, l GemLayer, cut gpu.Pipeline?, nt int, mut js HybJobs)
+    kp := self.kp
+    ff := l.up.rows
+    js.add("mlp gate", kp.prod(l.gate, self.h, 0, self.ga, ff, nt, false, false))
+    js.add("mlp up", kp.prod(l.up, self.h, 0, self.up, ff, nt, false, false))
+    js.add("glu", [
+        if p := cut then gpu.Job(p: p, bufs: [self.ga, self.up], consts: [ff], n: 256 * nt, tg: 256) else gpu.Job(
+            p: self.ps["glu"],
+            bufs: [self.ga, self.up],
+            consts: [if self.silu then 1 else 0, nt * ff],
+            n: nt * ff,
+        ),
+    ])
+    js.add("mlp down", kp.prod(l.down, self.ga, 0, self.y, self.dim, nt, false, true))
+
+fn GemDev.att_job(self, l GemLayer, st DevState, pos0 int, nt int) gpu.Job
+    nq := self.nh / l.nkv
+    a := self.atts[gem_shape(l.hd, nq, l.win)]
+    scale := if self.att_scale > 0.0 then self.att_scale else 1.0 / l.hd.to_float().sqrt()
+    a.job(self.qb, st, self.sc, self.o, [pos0, self.nh, l.nkv, l.hd], self.kv.maxn, scale, nt)
+
+## The jobs of `nt` tokens at positions `pos0` on, their embedding rows in `x` and per-layer rows in `rows`; with `head` the last
+## one's logits and argmax. Without it no layer from `full` on runs.
+fn GemDev.jobs(self, pos0 int, nt int, head bool) HybJobs
+    mut js := HybJobs(js: [], ns: [])
+    stride := self.pl_layers(head) * self.pl
+    if p := (if head then self.pl_proj else self.pl_some)
+        js.add("pl in", self.kp.prod(p, self.x, 0, self.pj, stride, nt, false, false))
+        js.add("pl in", [gpu.Job(
+            p: self.ps["pli"],
+            bufs: [self.pj, self.rows, self.pl_norm, self.pli],
+            consts: [
+                self.pl,
+                fbits(self.eps),
+                fbits(1.0 / self.dim.to_float().sqrt()),
+                fbits(self.pl.to_float().sqrt()),
+            ],
+            n: nt * stride,
+            tg: self.pl,
+        )])
+    if e := self.n3
+        self.g3n_start(e, nt, mut js)
+    for li in 0..self.full
+        self.one_layer(li, pos0, nt, li * self.pl, stride, mut js)
+    if not head
+        return js
+    last := nt - 1
+    if last > 0
+        js.add("last", [if e := self.n3 then self.g3n_last(e, last) else gpu.Job(
+            p: self.ps["last"],
+            bufs: [self.x],
+            consts: [self.dim, last * self.dim],
+            n: self.dim,
+        )])
+    for li in self.full..self.layers.len()
+        self.one_layer(li, pos0 + last, 1, last * stride + li * self.pl, stride, mut js)
+    if e := self.n3
+        self.g3n_end(e, mut js)
+    js.add("norm", [self.norm(self.x, self.lnf, self.h, 1)])
+    js.add("head", self.kp.prod(self.head, self.h, 0, self.logits, self.head.rows, 1, false, false))
+    if b := self.bans
+        n := b.size() / 4
+        js.add("argmax", [gpu.Job(p: self.ps["ban"], bufs: [self.logits, b], consts: [n], n: n)])
+    js.add("argmax", [gpu.Job(
+        p: self.ps["argmax"],
+        bufs: [self.logits, self.tok],
+        consts: [self.head.rows, 0],
+        n: 1024,
+        tg: 1024,
+    )])
+    js
+
+fn GemDev.one_layer(self, li int, pos0 int, nt int, at int, stride int, mut js HybJobs)
+    if e := self.n3
+        self.g3n_layer(e, li, pos0, nt, at, stride, mut js)
+        return
+    self.layer_jobs(li, pos0, nt, at, stride, mut js)
+
+## The layers whose per-layer inputs a pass needs.
+fn GemDev.pl_layers(self, head bool) int
+    if head then self.layers.len() else self.full
+
+## Reads the tokens `toks`, `xs` their embedding rows, from position `pos` on; with `head` the greedy token after them, else -1.
+fn GemDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, head bool) int ! Fail
+    nt := toks.len()
+    if pos + nt > self.kv.maxn
+        return Fail(msg: "past the {self.kv.maxn} positions of the cache (--gpu-ctx)")
+    self.x.write_f32(xs)
+    if self.pl > 0
+        nl := self.pl_layers(head)
+        n := nl * self.pl
+        # A K-quant table's row ends early where a super-block does (`g4_row_start`).
+        part := n < self.pl_embd.cols and is_kfmt(self.pl_embd.fmt) and n % 256 == 0
+        rows := [
+            if part then g4_row_start(m, self.pl_embd, t, n) else dequant_row(
+                m.d,
+                self.pl_embd,
+                m.bf,
+                t,
+            )[..n] par
+            for t in toks
+        ]
+        self.rows.write_f32(rows.flatten())
+    all := self.jobs(pos, nt, head)
+    if (env.get("AIL_LLM_GEM_PROF") else "") == "1"
+        own_profile(self.dev, "gem", all.js, all.ns, pos, nt)?
+    else
+        # As `HybDev.run_tokens`.
+        n := 4 + nt / 32
+        k := all.js.len()
+        self.dev.run_chunks_with(
+            [all.js[i * k / n..(i + 1) * k / n] for i in 0..n],
+            if nt == 1 then gpu.ENC_SPIN else 0,
+        ) else err
+            return hyb_fail(err)
+    if head then self.tok.read_i32(1)[0] else -1
+
+GEM_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // tanh of a large number is NaN in fast arithmetic.
+    static inline float gem_gelu(float x) \{
+        if (x > 10.0f) return x;
+        if (x < -10.0f) return 0.0f;
+        return 0.5f * x * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)));
+    }
+
+    // 1 over the root mean square of the n numbers from o on, a threadgroup of 256.
+    #define GEM_RMS(src, o, n, t, sg, r) \\
+        threadgroup float sh[8]; \\
+        float s = 0.0f; \\
+        for (int i = int(t); i < n; i += 256) \{ float v = src[o + i]; s += v * v; } \\
+        sh[sg] = simd_sum(s); \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        s = 0.0f; \\
+        for (int k = 0; k < 8; k++) s += sh[k]; \\
+        float r = rsqrt(s / float(n) + as_type<float>(epsb));
+
+    kernel void gem_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        long o = long(g) * long(n);
+        GEM_RMS(x, o, n, t, sg, r)
+        for (int i = int(t); i < n; i += 256) out[o + i] = x[o + i] * r * w[i];
+    }
+
+    // x = (x + y) * scale, y first through the RMS norm by w (normed 1).
+    kernel void gem_res(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *w [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &normed [[buffer(5)]],
+        constant int &scaleb [[buffer(6)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        long o = long(g) * long(n);
+        float c = as_type<float>(scaleb);
+        if (normed == 0) \{
+            for (int i = int(t); i < n; i += 256) x[o + i] = (x[o + i] + y[o + i]) * c;
+            return;
+        }
+        GEM_RMS(y, o, n, t, sg, r)
+        for (int i = int(t); i < n; i += 256) x[o + i] = (x[o + i] + y[o + i] * r * w[i]) * c;
+    }
+
+    // a = the gate a's GELU (silu 1: SiLU) times u.
+    kernel void gem_glu(device float *a [[buffer(0)]], device const float *u [[buffer(1)]], constant int &silu [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        float g = a[i];
+        a[i] = (silu != 0 ? g / (1.0f + exp(-g)) : gem_gelu(g)) * u[i];
+    }
+
+    // a = the GELU of a times the per-layer inputs, pl of them a token, stride apart.
+    kernel void gem_gate(device float *a [[buffer(0)]], device const float *p [[buffer(1)]], constant int &pl [[buffer(2)]],
+        constant int &stride [[buffer(3)]], constant int &nt [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        int e = int(i);
+        if (e >= nt * pl) return;
+        a[e] = gem_gelu(a[e]) * p[long(e / pl) * long(stride) + long(e % pl)];
+    }
+
+    // The per-layer inputs: the embedding's projection times ps, RMS-normed by w in stretches of pl, plus the token's own row
+    // times rs, over the square root of two. A threadgroup a stretch.
+    kernel void gem_pli(device const float *q [[buffer(0)]], device const float *row [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &pl [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &psb [[buffer(6)]],
+        constant int &rsb [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[32];
+        long i = long(g) * long(pl) + long(t);
+        float v = q[i] * as_type<float>(psb);
+        sh[sg] = simd_sum(v * v);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s = 0.0f;
+        for (int k = 0; k < pl / 32; k++) s += sh[k];
+        float r = rsqrt(s / float(pl) + as_type<float>(epsb));
+        out[i] = (v * r * w[t] + row[i] * as_type<float>(rsb)) * 0.70710678f;
+    }
+
+    // The attention's inputs of the tokens' q, k and v rows (rs numbers a token), a threadgroup of hd a head and token: nh query
+    // heads to qo, nkv of keys and as many of values to the caches (nkv 0: none). Queries and keys are RMS-normed by qk (the keys'
+    // weights after the queries') and rotated by inv (rot 1), values normed without weights (vn 1).
+    kernel void gem_prep(device const float *raw [[buffer(0)]], device const float *qk [[buffer(1)]], device const float *inv [[buffer(2)]],
+        device float *qo [[buffer(3)]], device half *kc [[buffer(4)]], device half *vc [[buffer(5)]], constant int &rs [[buffer(6)]],
+        constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &hd [[buffer(9)]], constant int &pos0 [[buffer(10)]],
+        constant int &rot [[buffer(11)]], constant int &vn [[buffer(12)]], constant int &epsb [[buffer(13)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[16];
+        int all = nh + 2 * nkv;
+        int tt = int(gid) / all;
+        int g = int(gid) % all;
+        bool isv = g >= nh + nkv;
+        device const float *row = raw + long(tt) * long(rs) + long(g * hd);
+        int i = int(t);
+        float y = row[i];
+        sh[sg] = simd_sum(y * y);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s = 0.0f;
+        for (int k = 0; k < hd / 32; k++) s += sh[k];
+        float r = rsqrt(s / float(hd) + as_type<float>(epsb));
+        if (isv) \{
+            vc[(long(pos0 + tt) * long(nkv) + long(g - nh - nkv)) * long(hd) + long(i)] = half(vn != 0 ? y * r : y);
+            return;
+        }
+        device const float *w = qk + (g < nh ? 0 : hd);
+        y *= r * w[i];
+        if (rot != 0) \{
+            int h2 = hd / 2;
+            bool low = i < h2;
+            int j = low ? i + h2 : i - h2;
+            float z = row[j] * r * w[j];
+            float an = float(pos0 + tt) * inv[low ? i : j];
+            y = low ? y * cos(an) - z * sin(an) : y * cos(an) + z * sin(an);
+        }
+        if (g < nh) qo[(long(tt) * long(nh) + long(g)) * long(hd) + long(i)] = y;
+        else kc[(long(pos0 + tt) * long(nkv) + long(g - nh)) * long(hd) + long(i)] = half(y);
+    }
+
+    // The first row takes the one from `from` on.
+    kernel void gem_last(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], constant int &from [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] = x[long(from) + long(i)];
+    }
+
+    kernel void gem_ban(device float *x [[buffer(0)]], device const int *ids [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[ids[i]] = -3.0e38f;
+    }
+"""
+
+## The attention of one token over the positions of its window (GA_WIN; 0: all), GA_NQ query heads of one key head together: a
+## threadgroup of GA_N SIMD groups, each every GA_N-th position, a lane GA_HP numbers of each head. Each SIMD group keeps its
+## largest score so far and scales its sums down when that grows; the groups' sums meet in threadgroup memory. (`q35_attn_simd`
+## is the same walk for every query head of a key head at once.)
+GEM_ATT_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    kernel void gem_attn(device const float *q [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &pos [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]],
+        constant int &hd [[buffer(7)]], constant int &scaleb [[buffer(8)]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup GA_V to[GA_N * 32];
+        threadgroup GA_V tm[GA_N];
+        threadgroup GA_V ts[GA_N];
+        int h0 = int(gid) * GA_NQ;
+        int kh = h0 / (nh / nkv);
+        float scale = as_type<float>(scaleb);
+        GA_V qv[GA_HP];
+        GA_V o[GA_HP];
+        for (int r = 0; r < GA_HP; r++) \{
+            for (int e = 0; e < GA_NQ; e++) GA_AT(qv[r], e) = q[(h0 + e) * hd + int(lane) + 32 * r] * scale;
+            o[r] = GA_V(0.0f);
+        }
+        GA_V m = GA_V(-1e30f);
+        GA_V sum = GA_V(0.0f);
+        int from = GA_WIN > 0 ? max(0, pos + 1 - GA_WIN) : 0;
+        long w = long(nkv * hd);
+        // Every SIMD group walks as far as the first: where lanes of 32 are emulated, their sums wait for the whole threadgroup.
+        for (int p0 = from; p0 <= pos; p0 += GA_N) \{
+            bool in = p0 + int(sg) <= pos;
+            int p = in ? p0 + int(sg) : pos;
+            long at = long(p) * w + long(kh * hd + int(lane));
+            device const half *k = kc + at;
+            device const half *v = vc + at;
+            GA_V d = GA_V(0.0f);
+            for (int r = 0; r < GA_HP; r++) d += qv[r] * float(k[32 * r]);
+            d = simd_sum(d);
+            if (!in) d = GA_V(-1e30f);
+            GA_V nm = max(m, d);
+            GA_V f = exp(m - nm);
+            GA_V x = exp(d - nm);
+            m = nm;
+            sum = sum * f + x;
+            for (int r = 0; r < GA_HP; r++) o[r] = o[r] * f + x * float(v[32 * r]);
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GA_V top = tm[0];
+        for (int i = 1; i < GA_N; i++) top = max(top, tm[i]);
+        GA_V all = GA_V(0.0f);
+        for (int i = 0; i < GA_N; i++) all += ts[i] * exp(tm[i] - top);
+        GA_V fac = GA_V(0.0f);
+        if (lane < GA_N) fac = exp(tm[lane] - top) / all;
+        for (int r = 0; r < GA_HP; r++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[sg * 32 + lane] = o[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += GA_N) \{
+                GA_V a = GA_V(0.0f);
+                if (lane < GA_N) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0)
+                    for (int e = 0; e < GA_NQ; e++) out[(h0 + e) * hd + j + 32 * r] = GA_AT(a, e);
+            }
+        }
+    }
+"""
+
+## Skipped where there is no GPU. One token's attention and a pass's against the softmax as written: eight query heads of one and
+## two key heads, windows that cut and ones that do not.
+@needs(fs) @test fn a_windows_attention_is_the_softmax_as_written()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    for c in [[32, 1, 0], [64, 2, 20], [256, 1, 40]]
+        for run in [[3, 1], [45, 1], [200, 1], [45, 5], [45, 70]]
+            far := gem_att_far(dev, c[0], c[1], c[2], run[0], run[1])?
+            assert(
+                far < 2e-3,
+                "heads of {c[0]}, {c[1]} of keys, a window of {c[2]}, {run[1]} tokens at {run[0]}: {far}",
+            )
+
+fn gem_att_far(dev gpu.Device, hd int, nkv int, win int, pos0 int, nt int) float ! Fail
+    nh := 8
+    maxn := pos0 + nt
+    halves := |xs List[float]| [(v * 1024.0).round() / 1024.0 for v in xs]
+    ks := halves(q35_noise(maxn * nkv * hd, 3))
+    vs := halves(q35_noise(maxn * nkv * hd, 5))
+    q := q35_noise(nt * nh * hd, 7)
+    scale := 0.5
+    a := gem_att(dev, hd, nh / nkv, win, 128)?
+    out := hyb_zeros(dev, nt * nh * hd)?
+    qb := fbuf(dev, q)?
+    kb := hyb_test_halves(dev, ks)?
+    vb := hyb_test_halves(dev, vs)?
+    nq := nh / nkv
+    job := if nt
+        == 1 then gpu.Job(p: a.one, bufs: [qb, kb, vb, out], consts: [pos0, nh, nkv, hd, fbits(scale)], n: nh / a.nq * 32 * GEM_ATT, tg: 32 * GEM_ATT) else gpu.Job(
+            p: a.pass,
+            bufs: [qb, kb, vb, qb, hyb_zeros(dev, nt * nh * hd)?, out],
+            consts: [pos0, nh, nkv, hd, maxn, fbits(scale), nt],
+            n: if a.fl then (nt * nq + 31) / 32 * nkv * 128 else (nt * nh + 31) / 32 * 32,
+            tg: if a.fl then 128 else 32,
+        )
+    hyb_test_run(dev, [job])?
+    mut want := List[float]()
+    for t in 0..nt
+        pos := pos0 + t
+        from := if win > 0 then (pos + 1 - win).max(0) else 0
+        for h in 0..nh
+            at := (t * nh + h) * hd
+            row := |p int| (p * nkv + h / nq) * hd
+            ws := [
+                ([q[at + j] * ks[row(p) + j] for j in 0..hd].sum() * scale).exp()
+                for p in from..pos + 1
+            ]
+            all := ws.sum()
+            for j in 0..hd
+                want.push([ws[p - from] * vs[row(p) + j] for p in from..pos + 1].sum() / all)
+    q35_far(want, out.read_f32(nt * nh * hd))
