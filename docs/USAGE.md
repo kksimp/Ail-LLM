@@ -90,7 +90,7 @@ A prompt on the command line and `serve` start each model with the fastest setti
 |---|---|---|
 | Mac | Qwen 3.5 | `--gpu-token q35` |
 | Mac | Dory 2.0 | `--gpu-token dory` |
-| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H | `--gpu-token hyb` |
+| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H | the CPU until the GPU's times are in; `--gpu-token hyb` or `AIL_LLM_AUTO_HYB=1` runs them on the GPU |
 | Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | mixtures of experts | the CPU, which generates more than twice as fast as the GPU forms ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
 | Mac | weights over 60% of the machine's memory | the CPU, which also runs files larger than memory; the GPU forms were never tried there |
