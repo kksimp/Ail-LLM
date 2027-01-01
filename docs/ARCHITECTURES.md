@@ -1009,6 +1009,7 @@ against the CPU's exact mode:
 | model | weights | tokens equal the CPU's |
 |---|---|---|
 | Gemma 4 E2B it | Q4_K_M | short prompt, one longer than a pass, four requests to `serve` |
+| Gemma 3n E2B it | Q4_K_M | short prompt (16 tokens), one of 900 characters (16 tokens) |
 | made by `tools/tiny_gguf.py gemma4`, random weights, a window of 24 | F32 | short prompt, one longer than a pass, one past the first 4,096 positions, four requests to `serve` |
 
 The small model's logits after 20 to 300 tokens are within 0.00002 of the CPU's, as a share of the largest.
