@@ -200,6 +200,15 @@ SPECS = {
     "clover_moe": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, norm=True,
                        rope=8, extra={"full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.state_size": 16,
                                       "ssm.group_count": 2, "ssm.time_step_rank": 4, "ssm.inner_size": 64}),
+    # Qwen 3.5 and 3.6 with experts, and Qwen3-Next: gated delta nets on three of four layers, gated queries on the
+    # fourth, a gated shared expert; Qwen3-Next's value heads read their key heads in another order.
+    "qwen35moe": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, rope=8,
+                      extra={"full_attention_interval": 4, "ssm.conv_kernel": 4, "ssm.state_size": 16,
+                             "ssm.group_count": 2, "ssm.time_step_rank": 4, "ssm.inner_size": 64,
+                             "rope.dimension_sections": [2, 1, 1, 0]}),
+    "qwen3next": dict(lead=0, gdn=4, qgate=True, qk_norm=True, sh_gate=True, post_attn_norm=True, rope=8,
+                      extra={"ssm.conv_kernel": 4, "ssm.state_size": 16, "ssm.group_count": 2,
+                             "ssm.time_step_rank": 4, "ssm.inner_size": 64}),
     "phimoe": dict(lead=0, shared=0, ffn=32, norm_bias=True, head_bias=True, qkv_bias=True, o_bias=True),
 }
 
@@ -245,6 +254,10 @@ def main():
         for kv in sys.argv[sys.argv.index("--size") + 1].split(","):
             key, v = kv.split("=")
             s[key] = int(v)
+    # --delta H: the delta nets' heads of H numbers in place of 16.
+    if "--delta" in sys.argv:
+        h = int(sys.argv[sys.argv.index("--delta") + 1])
+        s["extra"] = dict(s["extra"], **{"ssm.state_size": h, "ssm.inner_size": 4 * h})
     rng = np.random.default_rng(seed)
     src = gguf.GGUFReader(vocab_from)
     vocab = len(src.fields["tokenizer.ggml.tokens"].data)
@@ -359,15 +372,20 @@ def main():
             t(f"{p}.attn_norm.bias", dim, sd=0.1)
         if s["gdn"] and (i + 1) % s["gdn"] != 0:
             # A gated delta net (llama.cpp's Qwen3.5 tensors): 2 key heads, 4 value heads of 16.
-            gk, gv, gh, gc = 2, 4, 16, 4
+            gk, gv, gh, gc = 2, 4, s["extra"]["ssm.state_size"], 4
             cd = 2 * gk * gh + gv * gh
             t(f"{p}.attn_qkv.weight", cd, dim)
             t(f"{p}.attn_gate.weight", gv * gh, dim)
             t(f"{p}.ssm_conv1d.weight", cd, gc, sd=0.5)
             t(f"{p}.ssm_dt.bias", gv, sd=0.5)
             w.add_tensor(f"{p}.ssm_a", (-np.abs(1.0 + 0.5 * rng.standard_normal(gv))).astype(np.float32))
-            t(f"{p}.ssm_beta.weight", gv, dim)
-            t(f"{p}.ssm_alpha.weight", gv, dim)
+            if arch == "qwen3next":
+                t(f"{p}.ssm_ba.weight", 2 * gv, dim)
+            elif arch == "qwen35moe":
+                t(f"{p}.ssm_beta_alpha.weight", 2 * gv, dim)
+            else:
+                t(f"{p}.ssm_beta.weight", gv, dim)
+                t(f"{p}.ssm_alpha.weight", gv, dim)
             t(f"{p}.ssm_norm.weight", gh, one=True)
             t(f"{p}.ssm_out.weight", dim, gv * gh)
         elif s["dots3"]:
