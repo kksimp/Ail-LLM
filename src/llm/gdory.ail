@@ -14,26 +14,14 @@ use std.time
 # A layer's matrices that read the same input are one stacked matrix: a DeltaProduct's q, k, v, gate, beta and alpha, an
 # attention layer's q, k and v. The conditions of a count of loops are one buffer (`DoryAt`), written when it changes.
 
-## A stretch of rows of a matrix in one format, in the file's blocks (`kquant.row_bytes`).
-struct DoryPart
-    w gpu.Buffer
-    fmt int
-    rows int
-
-struct DoryMat
-    parts List[DoryPart]
-    rows int
-    cols int
-
-## A layer of the file on the device.
 struct DoryPhys
     kind int
     ln gpu.Buffer
-    down DoryMat?
-    up DoryMat?
+    down KMat?
+    up KMat?
     ## The stacked matrix of the inputs, or the MLP's up; then the output's, or the MLP's down.
-    a DoryMat
-    b DoryMat
+    a KMat
+    b KMat
     ## A DeltaProduct's convolution (`conv * 4`), `dt`, `ssm_a` and norm.
     v List[gpu.Buffer]
 
@@ -58,27 +46,20 @@ struct DoryRun
 pub struct DoryDev
     dev gpu.Device
     ps Map[str, gpu.Pipeline]
-    kq kquant.KQuant
-    ## Metal's tiled products (`quant.gemm_x_pipeline`).
-    tiled bool
-    ## The tile of passes of more than 32 tokens (`AIL_LLM_DORY_GX`, in the words of `quant.gemm_x_parse`).
-    big quant.GemmX
-    ## A pass's tiled products elsewhere (`quant.gemm_k_pipeline`) by format.
-    gks Map[int, gpu.Pipeline]
+    ## The products of its matrices (gkprod.ail).
+    kp KProd
     ## SIMD groups a threadgroup of `q35_attn_simd`; 0: every pass by `q35_attn_pass`.
     att int
     ## Rows of a state a SIMD group of `dory_gdn` moves on.
     grows int
-    ## Rows a SIMD group of a token's products makes (`AIL_LLM_DORY_ROWS`).
-    nr int
     layers List[DoryPhys]
     n_in int
     n_rec int
     n_out int
     runs int
     share bool
-    head DoryMat
-    update DoryMat
+    head KMat
+    update KMat
     ubias gpu.Buffer
     alpha gpu.Buffer
     entry gpu.Buffer
@@ -116,9 +97,6 @@ pub struct DoryDev
 
 ## The tokens of a pass at most (`AIL_LLM_DORY_PASS`).
 DORY_PASS := 256
-
-## The tiles of a prompt's products in tokens; the last pass takes the smallest that holds it.
-DORY_TILES := [8, 16, 32]
 
 fn dory_env(name str, other int) int
     (env.get(name) else "").to_int() else other
@@ -174,53 +152,12 @@ pub fn dory_open(m Model, maxn int) DoryDev ! Fail
         return dory_fail(err)
     ps["attn_pass"] = plib.pipeline(dev, if fl then "q35_attn_fl" else "q35_attn_pass") else err
         return dory_fail(err)
-    mut fmts := List[int]()
     mut mats := [m.head, dr.update]
     for li, l in m.layers.enumerate()
         if dr.layers[li].first < li
             continue
         mats.extend(dory_mats(l, dr.layers[li]))
-    for qm in mats
-        f := std_fmt(qm.fmt)
-        if f == 0
-            return Fail(msg: "a matrix in {fmt_name(qm.fmt)}, which has no product there")
-        if kquant.row_bytes(f, qm.cols) == 0
-            return Fail(msg: "a matrix of {qm.cols} columns in {fmt_name(qm.fmt)}")
-        if not fmts.contains(f)
-            fmts.push(f)
-    kq := kquant.open(dev) else err
-        return dory_fail(err)
-    kqs := kq.with_formats(dev, fmts) else err
-        return dory_fail(err)
-    nr := dory_env("AIL_LLM_DORY_ROWS", 2)
-    tiled := metal and (env.get("AIL_LLM_DORY_TILES") else "") != "0"
-    big := quant.gemm_x_parse(env.get("AIL_LLM_DORY_GX") else DORY_BIG)
-    mut gks := Map[int, gpu.Pipeline]()
-    for f in fmts
-        # Its pointers to pointers are Metal's; elsewhere std.gpu.kquant's products of one vector.
-        if metal and (f == 6 or f == 8)
-            for n in [nr, 4]
-                slib := dev.library("#define G3M_FMT {if f == 6 then 3 else 2}\n#define G3M_NT 1\n#define G3M_NR {n}\n#define G3M_XT float\n#define G3M_XT4 float4\n{G3_MV_MSL}") else err
-                    return dory_fail(err)
-                ps["mv {f} {n}"] = slib.pipeline(dev, "g3m_mv") else err
-                    return dory_fail(err)
-        if tiled and quant.gemm_x_block(f) > 0
-            for kind in ["", "res", "xf"]
-                ps["x {f} big {kind}"] = quant.gemm_x_pipeline(
-                    dev,
-                    dory_kind(big, f, kind),
-                ) else err
-                    return dory_fail(err)
-            for bm in DORY_TILES
-                for kind in ["", "res", "xf"]
-                    ps["x {f} {bm} {kind}"] = quant.gemm_x_pipeline(
-                        dev,
-                        dory_tile(f, bm, kind),
-                    ) else err
-                        return dory_fail(err)
-        elif not metal and [4, 6, 8].contains(f) and (env.get("AIL_LLM_DORY_TILES") else "") != "0"
-            # A device that cannot make them multiplies token by token.
-            gks[f] = quant.gemm_k_pipeline(dev, f, 32, false) else continue
+    kp := kprod_open(dev, mats, "DORY")?
     t1 := time.now_ms()
     # On Metal every matrix is the file's own pages, a product each: a stack is a copy beside them, a gigabyte that pushes the
     # file out of a small Mac's memory. A device that copies them anyway takes the fewer products (`AIL_LLM_DORY_STACK`: 1
@@ -245,10 +182,10 @@ pub fn dory_open(m Model, maxn int) DoryDev ! Fail
         layers.push(DoryPhys(
             kind: kind,
             ln: fbuf(dev, l.ln1)?,
-            down: if d := dl.down then dory_mat(dev, m, [d], apart)? else none,
-            up: if u := dl.up then dory_mat(dev, m, [u], apart)? else none,
-            a: dory_mat(dev, m, ins, apart)?,
-            b: dory_mat(dev, m, [if kind == DORY_MLP then l.down else l.o], apart)?,
+            down: if d := dl.down then kmat(dev, m, [d], apart)? else none,
+            up: if u := dl.up then kmat(dev, m, [u], apart)? else none,
+            a: kmat(dev, m, ins, apart)?,
+            b: kmat(dev, m, [if kind == DORY_MLP then l.down else l.o], apart)?,
             v: v,
         ))
     wide := conv + inner + (1 + g.hh) * g.nv
@@ -258,21 +195,17 @@ pub fn dory_open(m Model, maxn int) DoryDev ! Fail
     d := DoryDev(
         dev: dev,
         ps: ps,
-        kq: kqs,
-        tiled: tiled,
-        big: big,
-        gks: gks,
+        kp: kp,
         att: att,
         grows: grows,
-        nr: nr,
         layers: layers,
         n_in: dr.n_in,
         n_rec: dr.n_rec,
         n_out: layers.len() - dr.n_in - dr.n_rec,
         runs: dr.runs,
         share: dr.share,
-        head: dory_mat(dev, m, [m.head], apart)?,
-        update: dory_mat(dev, m, [dr.update], apart)?,
+        head: kmat(dev, m, [m.head], apart)?,
+        update: kmat(dev, m, [dr.update], apart)?,
         ubias: fbuf(
             dev,
             if dr.update.bias.is_empty() then [0.0 for _i in 0..c.dim] else dr.update.bias,
@@ -341,67 +274,6 @@ fn dory_mats(l Layer, dl DoryLayer) List[QLin]
 fn dory_zeros(dev gpu.Device, n int) gpu.Buffer ! Fail
     dev.buffer(4 * n.max(1)) else err
         return dory_fail(err)
-
-## The tile of `bm` tokens for format `f`: "res" adds the product to what is there, "xf" keeps the activations in single
-## precision (the MLP's squares can pass half's range).
-fn dory_tile(f int, bm int, kind str) quant.GemmX
-    quant.GemmX(
-        bm: bm,
-        bn: if bm == 8 then 32 else 64,
-        bk: if bm == 8 then 64 else 32,
-        wm: if bm <= 16 then 1 else 2,
-        pf: false,
-        res: kind == "res",
-        xf: kind == "xf",
-        fmt: f,
-    )
-
-## The tile of passes of more than 32 tokens. A prompt of 467 tokens of the Q6_K file on an M2: 247 tokens a second, against
-## 190 at 32 64 32, std.gpu.55's own; `nopf`, no loads ahead of the products, makes most of it.
-DORY_BIG := "64 64 32 hmma nopf"
-
-## The tile `g` for format `f` and a kind of `dory_tile`.
-fn dory_kind(g quant.GemmX, f int, kind str) quant.GemmX
-    mut o := g
-    o.res = kind == "res"
-    o.xf = kind == "xf"
-    o.hmma = g.hmma and not o.xf
-    o.sgl = g.sgl and o.hmma
-    o.fmt = f
-    o
-
-## The matrices `qs` stacked, neighbours of one format in one buffer. A lone matrix is the file's own pages where the device
-## can map them; a stacked one is a copy, whose pages of the file then leave memory;
-## with `apart` none are stacked.
-fn dory_mat(dev gpu.Device, m Model, qs List[QLin], apart bool) DoryMat ! Fail
-    mut parts := List[DoryPart]()
-    mut rows := 0
-    mut i := 0
-    while i < qs.len()
-        f := std_fmt(qs[i].fmt)
-        rb := kquant.row_bytes(f, qs[i].cols)
-        mut j := i
-        mut n := 0
-        while j < qs.len() and std_fmt(qs[j].fmt) == f and (j == i or not apart)
-            n += qs[j].rows
-            j += 1
-        if j == i + 1
-            w := dev.map_range(m.d, qs[i].woff, n * rb) else err
-                return dory_fail(err)
-            parts.push(DoryPart(w: w, fmt: f, rows: n))
-        else
-            w := dev.buffer(n * rb) else err
-                return dory_fail(err)
-            mut at := 0
-            for q in qs[i..j]
-                w.put_range(at, m.d, q.woff, q.rows * rb)
-                at += q.rows * rb
-                if m.d_map
-                    fs.drop(m.d, q.woff, q.rows * rb)
-            parts.push(DoryPart(w: w, fmt: f, rows: n))
-        rows += n
-        i = j
-    DoryMat(parts: parts, rows: rows, cols: qs[0].cols)
 
 # ---- Loops, states and conditions ----
 
@@ -533,114 +405,6 @@ fn DoryDev.grow(self, n int, held int) str
 
 # ---- Jobs ----
 
-## `out[t * ostride + r] = a[r] . x[t]` for `nt` tokens (`x` from byte `xo` on), added to what is there with `res`; `wide`: `x` can pass
-## half's range.
-fn DoryDev.prod(
-    self,
-    a DoryMat,
-    x gpu.Buffer,
-    xo int,
-    out gpu.Buffer,
-    ostride int,
-    nt int,
-    res bool,
-    wide bool,
-) List[gpu.Job]
-    mut js := List[gpu.Job]()
-    mut at := 0
-    for p in a.parts
-        blk := quant.gemm_x_block(p.fmt)
-        if self.tiled and nt > 1 and blk > 0
-            tile := DORY_TILES.find(|t| t >= nt) else 32
-            kind := if res then "res" elif wide then "xf" else ""
-            name := if nt > 32 then "big" else "{tile}"
-            js.push(quant.gemm_x_job_k(
-                self.ps["x {p.fmt} {name} {kind}"],
-                if nt > 32 then dory_kind(self.big, p.fmt, kind) else dory_tile(p.fmt, tile, kind),
-                p.w,
-                p.w,
-                x,
-                x,
-                out,
-                out,
-                p.rows,
-                a.cols,
-                nt,
-                false,
-                ostride,
-                at,
-                [0, 0, 0, xo],
-            ))
-        elif nt > 1 and not res and self.gks.contains(p.fmt)
-            js.push(quant.gemm_k_job(
-                self.gks[p.fmt],
-                p.w,
-                x,
-                x,
-                out,
-                p.rows,
-                a.cols,
-                nt,
-                false,
-                32,
-                ostride,
-                at,
-                [0, 0, 0, xo],
-            ))
-        elif nt == 1 and self.ps.contains("mv {p.fmt} {self.nr}")
-            # The head's many short sums: four rows a group read each number of `x` once.
-            n := if a.rows > 4 * a.cols then 4 else self.nr
-            js.push(gpu.Job(
-                p: self.ps["mv {p.fmt} {n}"],
-                bufs: [p.w, x, out],
-                consts: [
-                    a.cols,
-                    kquant.row_bytes(p.fmt, a.cols),
-                    0,
-                    p.rows,
-                    if res then 1 else 0,
-                    p.rows,
-                ],
-                n: g3_step_n(p.rows, n),
-                tg: 128,
-                offs: [0, xo, 4 * at],
-            ))
-        elif p.fmt == 4 or p.fmt == 6 or res
-            for t in 0..nt
-                mut j := self.kq.part_at(
-                    p.fmt,
-                    p.w,
-                    x,
-                    false,
-                    out,
-                    res,
-                    out,
-                    p.rows,
-                    a.cols,
-                    t * ostride + at,
-                )
-                j.offs = [0, xo + 4 * t * a.cols]
-                js.push(j)
-        else
-            mut j := self.kq.block_at(
-                p.fmt,
-                p.w,
-                x,
-                false,
-                out,
-                false,
-                out,
-                p.rows,
-                a.cols,
-                at,
-                nt,
-                ostride,
-            )
-            j.offs = [0, xo]
-            js.push(j)
-        at += p.rows
-    js
-
 ## `out` = the RMS norm of `nt` tokens of `x` (from byte `xo` on) by `w`; from `cond` at `at` on (-1: none) then times a scale plus a
 ## shift, and plus `base` times a weight with `mix`.
 fn DoryDev.film(
@@ -674,7 +438,7 @@ fn DoryDev.layer_jobs(self, li int, pos0 int, nt int, mut js List[gpu.Job], mut 
     tag(mut ns, js.len(), "film")
     if dn := l.down
         if up := l.up
-            js.extend(self.prod(dn, self.h, 0, self.ad, self.rank, nt, false, false))
+            js.extend(self.kp.prod(dn, self.h, 0, self.ad, self.rank, nt, false, false))
             tag(mut ns, js.len(), "adapter down")
             js.push(self.each(
                 "mul",
@@ -683,16 +447,16 @@ fn DoryDev.layer_jobs(self, li int, pos0 int, nt int, mut js List[gpu.Job], mut 
                 nt * self.rank,
             ))
             tag(mut ns, js.len(), "mul")
-            js.extend(self.prod(up, self.ad, 0, self.y, self.dim, nt, false, false))
+            js.extend(self.kp.prod(up, self.ad, 0, self.y, self.dim, nt, false, false))
             tag(mut ns, js.len(), "adapter up")
             js.push(self.each("add", [self.h, self.y, cond], [self.dim, -1], nt * self.dim))
             tag(mut ns, js.len(), "add")
     if l.kind == DORY_MLP
-        js.extend(self.prod(l.a, self.h, 0, self.mid, self.ffn, nt, false, false))
+        js.extend(self.kp.prod(l.a, self.h, 0, self.mid, self.ffn, nt, false, false))
         tag(mut ns, js.len(), "mlp up")
         js.push(self.each("relu2", [self.mid], [], nt * self.ffn))
         tag(mut ns, js.len(), "relu2")
-        js.extend(self.prod(l.b, self.mid, 0, self.y, self.dim, nt, false, true))
+        js.extend(self.kp.prod(l.b, self.mid, 0, self.y, self.dim, nt, false, true))
         tag(mut ns, js.len(), "mlp down")
     elif l.kind == DORY_REC
         self.rec_jobs(l, self.run.states[li], nt, mut js, mut ns)
@@ -748,14 +512,14 @@ fn dory_mixer(
 
 fn DoryDev.rec_jobs(self, l DoryPhys, st DevState, nt int, mut js List[gpu.Job], mut ns List[str])
     rs := l.a.rows
-    js.extend(self.prod(l.a, self.h, 0, self.raw, rs, nt, false, false))
+    js.extend(self.kp.prod(l.a, self.h, 0, self.raw, rs, nt, false, false))
     tag(mut ns, js.len(), "rec in")
     ps := [self.ps["conv"], self.ps["gdn"], self.ps["gnorm"]]
     bufs := [self.raw, st.s0, l.v[0], self.cv, l.v[1], l.v[2], st.s1, self.o, l.v[3], self.o2]
     for i, j in dory_mixer(ps, bufs, self.g, nt, rs, self.grows, self.eps).enumerate()
         js.push(j)
         tag(mut ns, js.len(), ["conv", "gdn", "gnorm"][i])
-    js.extend(self.prod(l.b, self.o2, 0, self.y, self.dim, nt, false, false))
+    js.extend(self.kp.prod(l.b, self.o2, 0, self.y, self.dim, nt, false, false))
     tag(mut ns, js.len(), "rec out")
 
 fn DoryDev.att_jobs(
@@ -768,7 +532,7 @@ fn DoryDev.att_jobs(
     mut ns List[str],
 )
     rs := l.a.rows
-    js.extend(self.prod(l.a, self.h, 0, self.raw, rs, nt, false, false))
+    js.extend(self.kp.prod(l.a, self.h, 0, self.raw, rs, nt, false, false))
     tag(mut ns, js.len(), "att in")
     js.push(self.each(
         "put",
@@ -807,7 +571,7 @@ fn DoryDev.att_jobs(
             tg: if self.att > 0 then 128 else 32,
         ))
     tag(mut ns, js.len(), "attn")
-    js.extend(self.prod(l.b, self.o2, 0, self.y, self.dim, nt, false, false))
+    js.extend(self.kp.prod(l.b, self.o2, 0, self.y, self.dim, nt, false, false))
     tag(mut ns, js.len(), "att out")
 
 ## The jobs of `nt` tokens at positions `pos0` on, their embedding rows in `x`, and what each is; with `head` the last one's logits
@@ -830,7 +594,7 @@ fn DoryDev.jobs(self, pos0 int, nt int, head bool)(List[gpu.Job], List[str])
             tag(mut ns, js.len(), "film")
         for i in 0..self.n_rec
             self.layer_jobs(self.n_in + k * self.n_rec + i, pos0, nt, mut js, mut ns)
-        js.extend(self.prod(self.update, self.r, 0, self.y, self.dim, nt, false, false))
+        js.extend(self.kp.prod(self.update, self.r, 0, self.y, self.dim, nt, false, false))
         tag(mut ns, js.len(), "state update")
         js.push(self.each(
             "move",
@@ -844,7 +608,7 @@ fn DoryDev.jobs(self, pos0 int, nt int, head bool)(List[gpu.Job], List[str])
     if head
         js.push(self.film(self.x, 4 * (nt - 1) * self.dim, self.lnf, -1, false, self.h, 1))
         tag(mut ns, js.len(), "film")
-        js.extend(self.prod(self.head, self.h, 0, self.logits, self.head.rows, 1, false, false))
+        js.extend(self.kp.prod(self.head, self.h, 0, self.logits, self.head.rows, 1, false, false))
         tag(mut ns, js.len(), "head")
         js.push(gpu.Job(
             p: self.ps["argmax"],
@@ -867,7 +631,7 @@ fn DoryDev.run_tokens(self, xs List[float], pos int, nt int, head bool) int ! Fa
         for i in 0..all.len() if not self.skip.contains(ns[i])
     ]
     if (env.get("AIL_LLM_DORY_PROF") else "") == "1"
-        self.profile(all, ns, pos, nt)?
+        own_profile(self.dev, "dory", all, ns, pos, nt)?
     else
         # A step in a few command buffers, so the device starts while the rest are encoded; a prompt's pass in short ones, which
         # leave the screen its turns.
@@ -882,24 +646,6 @@ fn DoryDev.run_tokens(self, xs List[float], pos int, nt int, head bool) int ! Fa
         if (env.get("AIL_LLM_DORY_TIME") else "") == "1"
             io.eprint("dory time: {nt} tok at {pos}, {k} jobs in {n}: {(time.mono_ns() - t0) / 1000} us")
     if head then self.tok.read_i32(1)[0] else -1
-
-## `AIL_LLM_DORY_PROF=1`: each job alone, and each kind's time on standard error.
-fn DoryDev.profile(self, js List[gpu.Job], ns List[str], pos int, nt int) ! Fail
-    mut us := Map[str, int]()
-    mut count := Map[str, int]()
-    mut order := List[str]()
-    for i, j in js.enumerate()
-        t0 := time.mono_ns()
-        self.dev.run_all([j]) else err
-            return Fail(msg: "{ns[i]}: {err}")
-        if not us.contains(ns[i])
-            order.push(ns[i])
-        us[ns[i]] = (us.get(ns[i]) else 0) + (time.mono_ns() - t0) / 1000
-        count[ns[i]] = (count.get(ns[i]) else 0) + 1
-    mut line := "dory prof: {nt} tok at {pos}, {js.len()} jobs:"
-    for k in order
-        line = "{line} {k} {us.get(k) else 0}us/{count.get(k) else 0}"
-    io.eprint(line)
 
 DORY_MSL := """
     #ifdef __METAL_VERSION__
