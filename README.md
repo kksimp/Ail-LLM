@@ -1,8 +1,7 @@
 # ail-llm
 
-A local language-model runner written in [AIL](https://github.com/kksimp/ail): it loads an
-MLX-quantized model, tokenizes, runs the transformer and generates text, with no Python
-and no ML framework. It is a proof of concept for AIL as a systems language and a race
+A local language-model runner written in [AIL](https://github.com/kksimp/ail): it runs GGUF
+files and MLX models on your own computer, with no Python and no ML framework. It is a proof of concept for AIL as a systems language and a race
 against the usual Python-fronted stacks on start-up time, first-token latency, memory and
 tokens per second.
 
