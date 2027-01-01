@@ -33,8 +33,8 @@
         for (int z = 0; z < 8; z++) { \
             int zr = (int(lane) + 32 * z) / 16; \
             int zc = (int(lane) + 32 * z) % 16; \
-            for (int k = 0; k < 16; k++) \
-                c[(i) * 8 + z] += float(pa[a + zr * sa + k]) * float(pb[b + (t ? zc * sb + k : k * sb + zc)]); \
+            for (int zk = 0; zk < 16; zk++) \
+                c[(i) * 8 + z] += float(pa[a + zr * sa + zk]) * float(pb[b + (t ? zc * sb + zk : zk * sb + zc)]); \
         }
     #define NV_PUT(c, i, p, o, s) \
         for (int z = 0; z < 8; z++) p[(o) + (int(lane) + 32 * z) / 16 * s + (int(lane) + 32 * z) % 16] = c[(i) * 8 + z];
