@@ -90,8 +90,7 @@ A prompt on the command line and `serve` start each model with the fastest setti
 |---|---|---|
 | Mac | Qwen 3.5 | `--gpu-token q35` |
 | Mac | Dory 2.0 | `--gpu-token dory` |
-| Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
-| Mac | mixtures of experts | the CPU; `AIL_LLM_AUTO_EXPERTS=1` takes `--gpu-token stdh` where it can ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
+| Mac | other models | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | weights over 60% of the machine's memory | the CPU, which also runs files larger than memory; the GPU forms were never tried there |
 | Windows, Linux | all | the CPU |
 
