@@ -2633,8 +2633,9 @@ to 1,536 tokens.
 
 - It takes models with RMSNorm and a gated feed-forward (Llama, Mistral, Qwen 2 and 3, SmolLM, Gemma 3 with its windows and
   later norms, Granite, MiniCPM), and matrices in Q2_K to Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4, F16 and BF16.
-  It does not take experts, LayerNorms, soft caps on the attention's scores (Gemma 2), q and k norms over all heads (OLMo 2),
-  IQ1 to IQ3 or MLX directories. `AIL_LLM_NV=1` says why a model is not taken, `AIL_LLM_NV=0` turns the plan off.
+  With experts too (`src/llm/gnv_moe.ail`): Granite 3.1's, OLMoE's, Qwen 3's, with a shared expert where the file has one. It
+  does not take a shared expert with a gate (Qwen 2 MoE), groups of experts, experts with a norm after them, LayerNorms, soft caps
+  on the attention's scores (Gemma 2), sublayers without a norm before them (OLMo 2), IQ1 to IQ3 or MLX directories. `AIL_LLM_NV=1` says why a model is not taken, `AIL_LLM_NV=0` turns the plan off.
 - The cache starts with room for 4,096 positions (`AIL_LLM_GPU_START`) and grows with the text, up to what `--gpu-ctx`'s
   default allows. Where the card has no memory left the generation goes on on the CPU.
 - The numbers are not the CPU's bits; the greedy tokens were the CPU's on the checked prompts.

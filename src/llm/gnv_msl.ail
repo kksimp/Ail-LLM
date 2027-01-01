@@ -843,6 +843,11 @@ GNV_MV_END_MSL := """
     #endif
     // NV_MG SIMD groups a threadgroup. Up to three matrices stacked in w, each at byte `off` with `ng` groups of rows, its
     // numbers from `at` of out on; a SIMD group a group of four rows, or two of them (NV_R8). `bias` is added where hasb is not 0. With NV_OUT 2 part 1 has as many groups as part 0.
+    // With NV_SLOT the matrices are experts' (gnv_moe.ail), n2 groups in all and n0 each, and `bias` a token's `hasb` picks: 1, the
+    // gates and ups of the picked ones, a slot of out each; 2, their downs, each by its slot of x and times its weight.
+    #ifndef NV_SLOT
+    #define NV_SLOT 0
+    #endif
     kernel void nv_mv(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *gw [[buffer(2)]],
         device const float *bias [[buffer(3)]], device float *out [[buffer(4)]], constant uint &cols [[buffer(5)]], constant uint &one [[buffer(6)]],
         constant int &epsb [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &act [[buffer(9)]],
@@ -856,7 +861,31 @@ GNV_MV_END_MSL := """
         uint nh = cols / 16u;
         float p[4 * NV_NP];
         float ss;
+    #if NV_SLOT
+        device const int *ids = (device const int *)bias;
+    #endif
+    #if NV_SLOT == 1
+        if (gi >= n0 * uint(hasb)) return;
+        uint ge = uint(ids[gi / n0]) * n0 + gi % n0;
     #if NV_PAIR
+        nv_lanes(f0, o1 - o0, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss);
+        thread float *q = p + 4;
+    #else
+        nv_lanes(f0, 0u, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss);
+        float q[4];
+        float s2;
+        nv_lanes(f1, 0u, w + long(o1), ge, n2, nh, x4, g4, one, lane, q, s2);
+    #endif
+    #elif NV_SLOT == 2
+        if (gi >= n0) return;
+        uint two = 0u;
+        for (int r = 0; r < 4; r++) p[r] = 0.0f;
+        for (int s = 0; s < hasb; s++) \{
+            float q[4];
+            nv_lanes(f0, 0u, w + long(o0), uint(ids[s]) * n0 + gi, n2, nh, x4 + long(s) * long(nh * 4u), g4, one, lane, q, ss);
+            for (int r = 0; r < 4; r++) p[r] = fma(q[r], bias[32 + s], p[r]);
+        }
+    #elif NV_PAIR
         if (gi >= n0) return;
         nv_lanes(f0, o1 - o0, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss);
         thread float *q = p + 4;
@@ -891,16 +920,20 @@ GNV_MV_END_MSL := """
     #if NV_OUT == 2
             float e = simd_sum(q[r]) * k;
             if (lane == 0u) \{
+    #if NV_SLOT == 0
                 if (hasb != 0) \{
                     v += bias[at];
                     e += bias[n0 * 4u + at];
                 }
+    #endif
                 float a = act == 0 ? v / (1.0f + exp(-v)) : 0.5f * v * (1.0f + tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
                 out[at] = a * e;
             }
     #else
             if (lane == 0u && (r < 4 || two != 0u)) \{
+    #if NV_SLOT == 0
                 if (hasb != 0) v += bias[at];
+    #endif
     #if NV_OUT == 1
                 out[at] = out[at] + v;
     #else
@@ -1458,13 +1491,21 @@ GNV_GEMM_MSL := """
     #endif
     // with NV_GLU a tile is 64 rows of the gate and the same 64 of the up matrix (w2 words on), and the result act(gate) up / 16 in
     // halves: `add` holds the activation, `mulb` w2
+    // with NV_EXP the matrices are `hasb` experts' (gnv_moe.ail), rows0 each, and a tile's tokens those of one of them: `bias` is the
+    // pass's plan, `ntok` its tiles; the tokens' x are where the plan says (gate and up) or in its order (down), the results in its order
+    #ifndef NV_EXP
+    #define NV_EXP 0
+    #endif
     #if NV_GLU
     #undef NV_GR
     #define NV_GR 128
     #define NV_RR 64
-    #define NV_OT half
     #else
     #define NV_RR NV_GR
+    #endif
+    #if NV_GLU || NV_EXP
+    #define NV_OT half
+    #else
     #define NV_OT float
     #endif
     // a step of a row pair is a thread's: 16 columns
@@ -1497,7 +1538,11 @@ GNV_GEMM_MSL := """
         int rt0 = (rows0 + NV_RR - 1) / NV_RR;
         int rt1 = (rows1 + NV_RR - 1) / NV_RR;
         uint nrt = uint(rt0 + rt1 + (rows2 + NV_RR - 1) / NV_RR);
+    #if NV_EXP
+        uint ntt = uint(ntok);
+    #else
         uint ntt = uint(ntok + NV_GT - 1) / uint(NV_GT);
+    #endif
         uint tg = tgi % (nrt * ntt);
         // a piece of `pc` of the columns (256s), its sums apart from the others' in `out`
         int piece = int(tgi / (nrt * ntt));
@@ -1523,7 +1568,17 @@ GNV_GEMM_MSL := """
         }
         uint ng = uint(rows + 3) / 4u;
         int r0 = ri * NV_RR;
+    #if NV_EXP
+        device const int *plan = (device const int *)bias;
+        int ex = plan[inp / pw * 4u];
+        int t0 = plan[inp / pw * 4u + 1u];
+        int tend = plan[inp / pw * 4u + 2u];
+        if (tend == 0) return;
+        tend += t0;
+    #else
         int t0 = int(inp / pw) * NV_GT;
+        int tend = ntok;
+    #endif
         int st = int(sg) / NV_RW * 16;
         int sr = int(sg) % NV_RW * 16;
         NV_ACCS(acc, NV_NI * NV_SH)
@@ -1539,10 +1594,22 @@ GNV_GEMM_MSL := """
         uint un = tid % uint(NV_XC) / 2u;
         uint gw = uint(r0) / 4u + tid / uint(NV_XC) % uint(NV_RR / 4);
         if (gw >= ng) gw = 0u;
+    #if NV_EXP
+        gw += uint(ex) * ng;
+        ng = ng * uint(hasb);
+    #endif
         uint all = ng * nh;
         // the thread's place: in x (rows past the last token are read too, and their results dropped), in the two tiles
         uint xo = (uint(t0) + tid / uint(NV_XC)) * uint(cols) + tid % uint(NV_XC) * 8u;
         uint xq = uint(NV_TH / NV_XC) * uint(cols);
+    #if NV_EXP && NV_GLU
+        uint xg[NV_Q];
+        for (int q = 0; q < NV_Q; q++)
+            xg[q] = uint(plan[4 * ntok + min(t0 + int(tid) / NV_XC + q * (NV_TH / NV_XC), tend - 1)]) * uint(cols) + tid % uint(NV_XC) * 8u;
+    #define NV_XO(q) xg[q]
+    #else
+    #define NV_XO(q) (xo + uint(q) * xq)
+    #endif
         int xt = int(tid / uint(NV_XC)) * NV_GL + int(tid % uint(NV_XC)) * 8;
         int wo = int(tid / uint(NV_XC) * 4u + rp) * NV_GL + 16 * int(un);
     #if NV_F == 4 || NV_F == 5
@@ -1652,7 +1719,7 @@ GNV_GEMM_MSL := """
             int k1 = k0 + 2 * NV_K;
             if (k1 < ce) \{
                 // what the loads bring is not looked at before the next step
-                for (int q = 0; q < NV_Q; q++) u[q] = *(device const uint4 *)(x + (xo + uint(q) * xq + uint(k1)));
+                for (int q = 0; q < NV_Q; q++) u[q] = *(device const uint4 *)(x + (NV_XO(q) + uint(k1)));
                 uint c = uint(k1) / 16u;
     #if NV_F == 4 || NV_F == 5
     #if NV_F == 5
@@ -1728,13 +1795,15 @@ GNV_GEMM_MSL := """
                     int z = int(lane) + 32 * q;
                     int t = t0 + st + 16 * NV_TW * i + z / 16;
                     int r = r0 + sr + 16 * NV_RW * j + z % 16;
-                    if (t < ntok && r < rows) \{
+                    if (t < tend && r < rows) \{
                         float g = v[q];
                         float e = cs[int(sg) * 256 + z];
+    #if NV_EXP == 0
                         if (hasb != 0) \{
                             g += bias[r];
                             e += bias[up + uint(r)];
                         }
+    #endif
                         float a = add == 0 ? g / (1.0f + exp(-g)) : 0.5f * g * (1.0f + tanh(0.79788456f * g * (1.0f + 0.044715f * g * g)));
                         out[uint(t) * uint(rows) + uint(r)] = half(a * e * 0.0625f);
                     }
@@ -1751,11 +1820,15 @@ GNV_GEMM_MSL := """
                     int z = int(lane) + 32 * q;
                     int t = t0 + st + 16 * NV_TW * i + z / 16;
                     int r = r0 + sr + 16 * NV_RW * j + z % 16;
-                    if (t < ntok && r < rows) \{
+                    if (t < tend && r < rows) \{
                         uint o = (uint(piece) * uint(ntok) + uint(t)) * uint(stride) + uint(at + r);
                         float y = cs[int(sg) * 256 + z] * mul;
+    #if NV_EXP
+                        out[o] = half(y);
+    #else
                         if (hasb != 0 && piece == 0) y += bias[at + r];
                         out[o] = add != 0 ? out[o] + y : y;
+    #endif
                     }
                 }
             }
