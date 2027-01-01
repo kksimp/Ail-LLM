@@ -1,4 +1,4 @@
-# Tries the Windows release zip as a user would, from an empty directory (the twin of smoke.sh):
+# Tries the command line and the server of the Windows download, from an empty directory (the twin of smoke.sh):
 #   powershell -ExecutionPolicy Bypass -File tools\release\smoke.ps1 ARCHIVE.zip MODEL.gguf [EXTRA FLAGS...]
 $ErrorActionPreference = 'Stop'
 if ($args.Count -lt 2) { Write-Error 'usage: smoke.ps1 ARCHIVE.zip MODEL.gguf [FLAGS...]'; exit 2 }
@@ -12,10 +12,10 @@ $server = $null
 try {
     Expand-Archive $archive $tmp
     $dir = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    foreach ($f in 'README.md', 'LICENSE', 'THIRD-PARTY.md', 'licenses\AIL-LICENSE.txt', 'licenses\AIL-NOTICE.txt') {
-        if (-not (Test-Path (Join-Path $dir.FullName $f))) { Fail "$f is missing" }
+    foreach ($f in 'LICENSE', 'THIRD-PARTY.md', 'AIL-LICENSE.txt', 'AIL-NOTICE.txt') {
+        if (-not (Test-Path (Join-Path $dir.FullName "app\files\licenses\$f"))) { Fail "$f is missing" }
     }
-    $exe = Join-Path $dir.FullName 'ail-llm.exe'
+    $exe = Join-Path $dir.FullName 'app\files\engine\ail-llm.exe'
     # Windows PowerShell takes a program's standard error for an error of the script.
     $ErrorActionPreference = 'Continue'
     $v = (& $exe --version)

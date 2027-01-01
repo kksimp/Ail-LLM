@@ -1643,8 +1643,9 @@ rows (cloud x86, 4 threads, 1.5B Q5_0: 16 against 7.4 tok/s), and the GPU option
 those formats. `AIL_LLM_WIDEN=0` keeps them in place in exact mode too (less memory). Widening copies the whole
 file into memory, so it is done only when the matrices to widen hold at least a sixteenth of
 the tensor bytes. The other
-I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
-tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
+I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 run as they are stored. A type this build
+doesn't know is refused at load with the tensor's name and type; `tokenize`, `template` and
+`gguf` still read such a file.
 
 On the 4-core x86 cloud box (2026-12-12, AIL 418e40c5, nothing else running), Qwen2.5 1.5B
 Instruct quantized from its F16 file by `llama-quantize` (no importance matrix; the head is
@@ -2879,6 +2880,8 @@ do.
 With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
+A request whose body is larger than 4 MiB is answered with status 413 before it is parsed;
+`--max-body MIB` (1 to 16) sets another limit, for embedding, decision and T5 models too.
 
 `POST /v1/chat/completions` takes OpenAI's chat request (`messages`, `tools`, `max_tokens` or
 `max_completion_tokens`, 4096 without either, and the members above) and answers with the message
@@ -2908,7 +2911,8 @@ binds the whole text. The model picks as always and picks again only when the fo
 token, so a bound answer decodes about as fast as a free one, with drafts, sampling and shared
 passes. An answer cut off by `max_tokens` is not whole JSON. What a schema says beyond the list
 above (the bounds of a `number`, `multipleOf`, `uniqueItems`, a `pattern` with a look-ahead) is not
-enforced, as in llama.cpp.
+enforced, as in llama.cpp. A grammar, a schema or the tools a call is asked of may have 256 KiB of
+text.
 
 These routes answer as llama.cpp's server does (`tools/apicheck.py BIN LLAMA_SERVER MODEL.gguf`
 compares the two), all but the last at once, also while a prompt is being read:
@@ -2941,7 +2945,7 @@ with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes 
 The server takes the command line's model flags, at startup, for every request:
 
 ```
-ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
+ail-llm serve MODEL_DIR [--http ADDR [--max-body MIB]] [--prefix FILE]... [--kv f64|i8] [--act 8|16|exact]
     [--q6 fast] [--bf16-fold kernel|ail] [--full-head] [--stepwise]
     [--loops N] [--loop-kv per_loop|last_loop] [--gate | --check-guided]
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
@@ -2965,6 +2969,11 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   decodes alone (over standard input, always; with `--http`, shared passes draft from
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
+- Over standard input, the line `{"listen": "127.0.0.1:8080"}` also opens the HTTP server, on the same loaded model, and
+  `{"listen": ""}` closes it. Each is answered by `{"listening": ADDR}`, with an empty ADDR and `"why"` when the address
+  can't be used. Lines and HTTP requests then decode together, as several HTTP requests do; what runs one at a time
+  (`--gpu-token`, a gated or guided line) waits for the others to end. On a loopback address, requests from web pages of other
+  sites (`Origin`, `Host`) get status 403. The chat window's *Let other apps use it* is this.
 
 ## The music renderer (`ace-synth`)
 
@@ -4066,10 +4075,16 @@ commands, copies and deletes no model, and stops with under 10 GB free or with D
 
 ## Making a release
 
-`ail-llm --version` prints `VERSION` of src/main.ail. `tools/release/package.sh` builds the downloads for Windows x64,
-Linux x64 and macOS arm64 from one commit into `build/release`, with [INSTALL.md](INSTALL.md) as their guide, the
-licences and `SHA256SUMS`; it publishes nothing. `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1` on Windows)
-unpacks one on its own system and tries it as a user would: a greedy answer twice and the HTTP server.
+`ail-llm --version` prints `VERSION` of src/main.ail. There is one download for each system.
+
+1. `tools/release/engines.sh` builds the program of Windows x64, Linux x64 and macOS arm64 from one commit, into
+   `build/engines`.
+2. On each system, `tools/release/app.sh ENGINE` (`app.ps1` on Windows, `sign-macos.sh` for a signed Mac app) makes the
+   download around it in `build/release`: the window, the program and the licences, and on Windows and Linux
+   [INSTALL.md](INSTALL.md) as the guide.
+3. There, `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1`) unpacks it and tries the program in it: a greedy answer
+   twice and the HTTP server.
+4. `sha256sum ail-llm-* > SHA256SUMS` over the three. Nothing here publishes.
 
 ## Layout
 
@@ -4079,6 +4094,7 @@ The main files. Every source file says in its first lines what it is for; the ch
 ```
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
+src/serve/serve_open.ail the HTTP server opened beside standard input (`{"listen": ADDR}`)
 src/serve/serve_chat.ail /v1/chat/completions
 src/serve/serve_shape.ail response_format, grammar and tool_choice of a request
 src/serve/serve_api.ail /health, /v1/models, /tokenize, /detokenize and /apply-template
