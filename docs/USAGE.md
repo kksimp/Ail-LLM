@@ -1642,8 +1642,9 @@ rows (cloud x86, 4 threads, 1.5B Q5_0: 16 against 7.4 tok/s), and the GPU option
 those formats. `AIL_LLM_WIDEN=0` keeps them in place in exact mode too (less memory). Widening copies the whole
 file into memory, so it is done only when the matrices to widen hold at least a sixteenth of
 the tensor bytes. The other
-I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
-tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
+I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 run as they are stored. A type this build
+doesn't know is refused at load with the tensor's name and type; `tokenize`, `template` and
+`gguf` still read such a file.
 
 On the 4-core x86 cloud box (2026-12-12, AIL 418e40c5, nothing else running), Qwen2.5 1.5B
 Instruct quantized from its F16 file by `llama-quantize` (no importance matrix; the head is
@@ -2864,6 +2865,8 @@ do.
 With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
+A request whose body is larger than 4 MiB is answered with status 413 before it is parsed;
+`--max-body MIB` (1 to 16) sets another limit, for embedding, decision and T5 models too.
 
 `POST /v1/chat/completions` takes OpenAI's chat request (`messages`, `tools`, `max_tokens` or
 `max_completion_tokens`, 4096 without either, and the members above) and answers with the message
@@ -2893,7 +2896,8 @@ binds the whole text. The model picks as always and picks again only when the fo
 token, so a bound answer decodes about as fast as a free one, with drafts, sampling and shared
 passes. An answer cut off by `max_tokens` is not whole JSON. What a schema says beyond the list
 above (the bounds of a `number`, `multipleOf`, `uniqueItems`, a `pattern` with a look-ahead) is not
-enforced, as in llama.cpp.
+enforced, as in llama.cpp. A grammar, a schema or the tools a call is asked of may have 256 KiB of
+text.
 
 These routes answer as llama.cpp's server does (`tools/apicheck.py BIN LLAMA_SERVER MODEL.gguf`
 compares the two), all but the last at once, also while a prompt is being read:
@@ -2926,7 +2930,7 @@ with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes 
 The server takes the command line's model flags, at startup, for every request:
 
 ```
-ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
+ail-llm serve MODEL_DIR [--http ADDR [--max-body MIB]] [--prefix FILE]... [--kv f64|i8] [--act 8|16|exact]
     [--q6 fast] [--bf16-fold kernel|ail] [--full-head] [--stepwise]
     [--loops N] [--loop-kv per_loop|last_loop] [--gate | --check-guided]
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
