@@ -33,6 +33,8 @@
 # `cancelled`) at the next piece of text once PATH exists; the engine removes
 # the file when it sees it.
 #
+# The line {"listen": ADDR} opens the HTTP server below beside standard input (serve_open.ail).
+#
 # The model is set up by the one-shot command line's flags: `--kv`, `--act
 # 8|16|exact`, `--bf16-fold`, `--full-head`, `--gpu-head`, `--gpu-layers`,
 # `--gpu-token`, `--stepwise` and the helper's (`--helper MODEL_DIR` with
@@ -403,7 +405,7 @@ fn accept_ids(e llm.Engine, j Json, ids List[int], c llm.Completion) List[int]
     ids.concat(llm.encode(e.tok, c.gen.text))
 
 ## One request line over standard input, answered on standard output.
-## `f.cancel` is the `--cancel-file` path ("" for none); `link` the link to a
+## `f.cancel` is the `--cancel-file` path ("" for none; `drop_stale` comes first); `link` the link to a
 ## helper on its own task (`helper_link`).
 fn serve_line(mut e llm.Engine, line str, f Flags, link List[llm.Shared])
     j := parse_json(line) else err
@@ -421,9 +423,6 @@ fn serve_line(mut e llm.Engine, line str, f Flags, link List[llm.Shared])
         return
     idt := id.to_text()
     cancel := f.cancel
-    # A cancel file left from a request that had already ended stops nothing.
-    if cancel != "" and fs.exists(cancel)
-        forget(cancel)
     if code := job.gate
         # A repair may change an earlier line, so the gated output is sent whole.
         gopts := llm.cli_gate_opts(f.gate, job.opts.max_tokens, job.opts.eos, job.opts.stops)
@@ -457,6 +456,11 @@ fn serve_line(mut e llm.Engine, line str, f Flags, link List[llm.Shared])
 fn forget(path str)
     fs.remove(path) else return
 
+## A cancel file left from a request that had already ended stops nothing.
+fn drop_stale(cancel str)
+    if cancel != "" and fs.exists(cancel)
+        forget(cancel)
+
 ## Sends one streamed piece of request `idt` (the id's JSON text); false (a
 ## cancel) once the cancel file `cancel` exists, which it then removes.
 fn stream(idt str, piece bytes, cancel str) bool
@@ -480,9 +484,15 @@ fn serve_stdio(mut e llm.Engine, f Flags)
     for sh in link
         g.add(spawn llm.helper_task(sh, h.task[0], h.k, h.min_p))
     while line := io.read_line()
-        if line.trim() != ""
-            serve_line(mut e, line, f, link)
-            keep_start(e)
+        if line.trim() == ""
+            continue
+        drop_stale(f.cancel)
+        if _addr := listen_of(line)
+            # From here on other programs may ask too, over HTTP (serve_open.ail).
+            serve_open(mut e, f, link, line)
+            break
+        serve_line(mut e, line, f, link)
+        keep_start(e)
     for sh in link
         sh.stop()
     spent := g.wait_all() else err
@@ -674,7 +684,7 @@ fn send_pieces(mut e llm.Engine, mut pend List[Pending])
     for i in left.reversed()
         p := pend.remove_at(i)
         p.ev[0].out.close()
-        e.cancel(p.id)
+        _ := e.cancel(p.id)
 
 ## The last events of a completion: `tail`, the text not sent yet, with why it
 ## ended, the ids and the usage, then `[DONE]`.
@@ -757,6 +767,30 @@ fn accept_all(srv net.Server, ch Channel[net.Exchange], api Api, out Senders)
 ## wait their turn.
 MAX_LIVE := 64
 
+## Answers the request that `d` ended, and gives it; none when it is not one of `pend`.
+fn give_done(mut e llm.Engine, mut pend List[Pending], d llm.Done, out Senders) Pending?
+    at := [i for i in 0..pend.len() if pend[i].id == d.id]
+    if at.is_empty()
+        return none
+    mut p := pend.remove_at(at[0])
+    if p.ev.is_empty()
+        whole := if p.chat.is_empty()
+            completion_json(e, d.c, p.probs)
+        else
+            json_response(200, chat_obj(e, p.chat[0], d.c))
+        out.answer(p.ex, whole)
+        return p
+    tail := text_after(d.c.gen.text, p.ev[0].shown)
+    last := if p.chat.is_empty() then last_event(
+        e,
+        d.c,
+        tail,
+        p.told,
+        p.probs,
+    ) else p.chat[0].close(e, d.c, tail, p.told)
+    p.ev[0].out.finish(last)
+    p
+
 ## Answers the requests to `srv`, several at once: a task accepts the
 ## connections, and between passes over the weights the engine takes every
 ## request waiting (feeding its prompt), then decodes all live requests in
@@ -794,28 +828,9 @@ fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
             take_exchange(mut e, mut pend, ex, f, link, lab, mut forms, out)
             continue
         for d in e.work_linked(drop_text, link)
-            k := [i for i in 0..pend.len() if pend[i].id == d.id]
-            if k.is_empty()
-                continue
-            mut p := pend.remove_at(k[0])
-            if ahead > 0 and e.live_count() == 0
-                e.plan_ahead(accept_ids(e, p.req, p.ids, d.c), ahead)
-            if p.ev.is_empty()
-                whole := if p.chat.is_empty()
-                    completion_json(e, d.c, p.probs)
-                else
-                    json_response(200, chat_obj(e, p.chat[0], d.c))
-                out.answer(p.ex, whole)
-            else
-                tail := text_after(d.c.gen.text, p.ev[0].shown)
-                last := if p.chat.is_empty() then last_event(
-                    e,
-                    d.c,
-                    tail,
-                    p.told,
-                    p.probs,
-                ) else p.chat[0].close(e, d.c, tail, p.told)
-                p.ev[0].out.finish(last)
+            if p := give_done(mut e, mut pend, d, out)
+                if ahead > 0 and e.live_count() == 0
+                    e.plan_ahead(accept_ids(e, p.req, p.ids, d.c), ahead)
         send_pieces(mut e, mut pend)
     for sh in link
         sh.stop()

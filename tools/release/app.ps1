@@ -1,4 +1,4 @@
-# Makes the chat window an app people can install on Windows (the twin of app.sh), into build\release:
+# Makes ail-llm's download for Windows (the twin of app.sh), into build\release:
 #   powershell -ExecutionPolicy Bypass -File tools\release\app.ps1 ENGINE.exe [SIGNING OPTIONS of `ail package`]
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -32,3 +32,40 @@ $pkg = (Get-Content tools\release\app.pkg -Raw).Replace('@VERSION@', $version).R
 $env:AIL_ROOT = $root
 & powershell -NoProfile -ExecutionPolicy Bypass -File $ail package build/app --out build/release @more
 if ($LASTEXITCODE -ne 0) { Fail 'ail package failed' }
+
+# What `ail package` has no option for (installer.py does it on Linux): the `ail-llm` command in a terminal, and taking out
+# the menu entry of AIL Chat, the app's name in 0.1.0.
+$top = "ail-llm-$version-windows-x64"
+$file = Join-Path $PWD "build\release\$top\app\install.ps1"
+$text = [IO.File]::ReadAllText($file).Replace("`r", '')
+function Put([string]$before, [string]$new) {
+    if (($script:text.Split([string[]]@($before), 'None').Count) -ne 2) { Fail "install.ps1 has changed: '$before'" }
+    $script:text = $script:text.Replace($before, $new + $before)
+}
+Put "# Whether Install.cmd or Remove.cmd was double-clicked" @'
+# Puts the folder of ail-llm.exe, the command line, on this user's PATH, or takes it off. The value is read as it is
+# written, so what it says with %NAMES% stays so; setting a variable tells the programs that are open.
+function Set-Command([bool]$on) {
+    $engine = Join-Path $to 'app\files\engine'
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    $was = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $kept = @($was.Split(';') | Where-Object { $_ -and $_ -ne $engine })
+    if ($on) { $kept += $engine }
+    $key.SetValue('Path', ($kept -join ';'), 'ExpandString')
+    $key.Close()
+    [Environment]::SetEnvironmentVariable('AIL_LLM_INSTALL', $null, 'User')
+}
+
+'@.Replace("`r", '')
+Put '    $s = (New-Object -ComObject WScript.Shell)' @'
+    Set-Command $true
+    $chat = Join-Path ([Environment]::GetFolderPath('Programs')) 'AIL Chat.lnk'
+    if (Test-Path -LiteralPath $chat) { Remove-Item -Force -LiteralPath $chat }
+
+'@.Replace("`r", '')
+Put "    Clear-Folder `$new`n    Clear-Folder `$old`n    `"`$name is removed`"" "    Set-Command `$false`n"
+[IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $true))
+Copy-Item docs\INSTALL.md "build\release\$top\README.md"
+Remove-Item "build\release\$top\README.txt", "build\release\$top.zip"
+& "$env:SystemRoot\System32\tar.exe" -a -c -f "build\release\$top.zip" -C build\release $top
+if ($LASTEXITCODE -ne 0) { Fail 'packing failed' }

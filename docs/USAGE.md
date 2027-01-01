@@ -2950,6 +2950,11 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   decodes alone (over standard input, always; with `--http`, shared passes draft from
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
+- Over standard input, the line `{"listen": "127.0.0.1:8080"}` also opens the HTTP server, on the same loaded model, and
+  `{"listen": ""}` closes it. Each is answered by `{"listening": ADDR}`, with an empty ADDR and `"why"` when the address
+  can't be used. Lines and HTTP requests then decode together, as several HTTP requests do; what runs one at a time
+  (`--gpu-token`, a gated or guided line) waits for the others to end. On a loopback address, requests from web pages of other
+  sites (`Origin`, `Host`) get status 403. The chat window's *Let other apps use it* is this.
 
 ## The music renderer (`ace-synth`)
 
@@ -4050,10 +4055,16 @@ commands, copies and deletes no model, and stops with under 10 GB free or with D
 
 ## Making a release
 
-`ail-llm --version` prints `VERSION` of src/main.ail. `tools/release/package.sh` builds the downloads for Windows x64,
-Linux x64 and macOS arm64 from one commit into `build/release`, with [INSTALL.md](INSTALL.md) as their guide, the
-licences and `SHA256SUMS`; it publishes nothing. `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1` on Windows)
-unpacks one on its own system and tries it as a user would: a greedy answer twice and the HTTP server.
+`ail-llm --version` prints `VERSION` of src/main.ail. There is one download for each system.
+
+1. `tools/release/engines.sh` builds the program of Windows x64, Linux x64 and macOS arm64 from one commit, into
+   `build/engines`.
+2. On each system, `tools/release/app.sh ENGINE` (`app.ps1` on Windows, `sign-macos.sh` for a signed Mac app) makes the
+   download around it in `build/release`: the window, the program and the licences, and on Windows and Linux
+   [INSTALL.md](INSTALL.md) as the guide.
+3. There, `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1`) unpacks it and tries the program in it: a greedy answer
+   twice and the HTTP server.
+4. `sha256sum ail-llm-* > SHA256SUMS` over the three. Nothing here publishes.
 
 ## Layout
 
@@ -4063,6 +4074,7 @@ The main files. Every source file says in its first lines what it is for; the ch
 ```
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
+src/serve/serve_open.ail the HTTP server opened beside standard input (`{"listen": ADDR}`)
 src/serve/serve_chat.ail /v1/chat/completions
 src/serve/serve_shape.ail response_format, grammar and tool_choice of a request
 src/serve/serve_api.ail /health, /v1/models, /tokenize, /detokenize and /apply-template
