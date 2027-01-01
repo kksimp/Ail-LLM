@@ -2026,10 +2026,14 @@ numbers are the CPU's bit for bit, so the tokens are too (`CHECK_EXTRA="--gpu-la
 ./run.sh check FILE.gguf`). A matrix without an exact kernel (Flan-T5's F16 head) stays on the
 CPU, and the load line counts it.
 
+`--gpu-token auto` (any word but `off`) puts the whole model on the GPU in half precision (`src/llm/t5_card.ail`): the encoder in
+one run, the cross-attention's keys and values once, then a run a token. It is compared with the CPU at load, as `embed
+--gpu` is, and the CPU goes on where the device fails.
+
 `serve` takes a `t5` file too (`src/serve/serve_t5.ail`): the same request lines and answers
 as for the other models over standard input, and `POST /v1/completions` with `--http`, one
 request at a time, each encoded and decoded greedily on its own (no cache between requests,
-no chat template; sampling and draft members are ignored). `--gpu-layers exact` applies.
+no chat template; sampling and draft members are ignored). `--gpu-token auto` and `--gpu-layers exact` apply.
 
 ## Embeddings
 
@@ -2050,6 +2054,7 @@ projections where it has them (`dense_2`, `dense_3`), then normalized.
 | `--raw` | each vector whole on one line, seven decimals (llama-embedding's `--embd-output-format raw`) |
 | `--ids "1 2 3"` | embed these token ids instead of a text |
 | `--exact` | exact products: no rounding of their inputs to the weights' formats (below) |
+| `--gpu` | the whole pass on the GPU, in half precision (below) |
 | `--gpu-layers exact` | the products on the GPU, the same bits as the CPU (below) |
 
 Each line of TEXT is embedded on its own (llama-embedding's default separator); with more
@@ -2086,6 +2091,12 @@ EMBED_FLAGS=--exact ./run.sh embedcheck IN` compares (cosine 0.9999999 to 1.0 on
 model checked; [ARCHITECTURES.md](ARCHITECTURES.md)). embedcheck runs llama-embedding
 with flash attention off (`LLAMA_FA=on` turns it on: it sums the values in half
 precision) and until two runs print the same vectors (its log thread can lose them).
+
+`--gpu` (also of `rerank`; `serve` takes `--gpu-token auto`) runs the whole pass on the GPU, CUDA, Vulkan or Metal
+(`src/llm/enc_card.ail`): the word table, every layer, the pooling and the projections, with one upload of token ids and one
+read of the vectors. The weights are in half precision whatever the file's format, so they take two bytes each. Texts go in
+runs of up to 4,096 tokens. At load two made-up texts are compared with the CPU's exact vectors, a token and a text at a
+time, and the line on standard error gives the lowest cosine; under 0.999, or without a fit device, the CPU embeds.
 
 `--gpu-layers exact` runs the encoder's products on the GPU (`src/llm/genc.ail`, AIL's own
 kernels, so Metal, Vulkan and CUDA alike; `AIL_GPU=vulkan` picks Vulkan where both are): each
@@ -2978,7 +2989,7 @@ One request may ask for 4,194,304 tokens and for vectors of 33,554,432 numbers t
 vectors of 1,024); a larger one gets status 400 and has to come in parts.
 Over standard input a line is the body of `/v1/embeddings` (or `/v1/rerank` for a reranker)
 with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes `--http`,
-`--hello` and `--act exact` (exact products, as `embed --exact`).
+`--hello`, `--act exact` (exact products, as `embed --exact`) and `--gpu-token auto` (as `embed --gpu`).
 
 The server takes the command line's model flags, at startup, for every request:
 
@@ -4249,6 +4260,8 @@ src/llm/enc.ail        encoders: BERT, Nomic, Jina v2, ModernBERT, T5's encoder,
 src/llm/decide.ail     `ail-llm decide`: decision models (Clef's joint head, vLLM Decision 2's, the `/v1/systemone` request and answer)
 src/llm/decide_lab.ail label decision models: a prompt a question, the logit of each option's label (OpenJev, Lev, Kev and others)
 src/llm/embed.ail      `ail-llm embed`: pooling, dense projections, normalization
+src/llm/enc_card.ail   the encoders' whole pass on the GPU (`embed --gpu`), in half precision
+src/llm/t5_card.ail    T5's decoder on the GPU (`--gpu-token`), a token a run
 src/llm/t5.ail         T5's decoder with cross-attention, greedy generation
 src/llm/enc_gpu.ail    the song encoders' stacks whole on the GPU (`ace-synth --device MTL0`)
 src/llm/genc.ail       the encoders' and T5's products on the GPU (`--gpu-layers exact`), the CPU's bits
