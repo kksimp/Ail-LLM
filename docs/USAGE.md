@@ -95,10 +95,11 @@ A prompt on the command line and `serve` start each model with the fastest setti
 | Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | mixtures of experts | the CPU, which generates more than twice as fast as the GPU forms ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
 | Mac | weights over 60% of the machine's memory | the CPU, which also runs files larger than memory; the GPU forms were never tried there |
-| Windows, Linux | all | the CPU |
+| Windows, Linux with an NVIDIA driver | GGUF files of the families the plan of `src/llm/gnv.ail` takes: Llama, Mistral, Qwen 2 and 3, Gemma 3, Granite, MiniCPM, SmolLM2 and others with RMSNorm and a gated feed-forward | `--gpu-token stdh`, on CUDA; the CPU where the card has no memory for the model |
+| Windows, Linux | all others | the CPU |
 
 On the CPU a GGUF file runs with `--act 8`, which loses what llama.cpp loses ([QUALITY.md](QUALITY.md)); an MLX directory
-runs in the exact mode. On Windows and Linux the GPU forms are experimental and have to be asked for.
+runs in the exact mode. On Windows and Linux the other GPU forms are experimental and have to be asked for.
 
 - The GPU's cache grows with the text, up to the trained context and an eighth of the machine's memory (at least 4,096 positions); a longer
   request, or one past a size set with `--gpu-ctx`, runs on the CPU as in the last row.

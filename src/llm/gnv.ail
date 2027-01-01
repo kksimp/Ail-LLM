@@ -40,8 +40,21 @@ struct NvLayer
     o NvMat
     gu NvMat
     down NvMat
-    kc gpu.Buffer
-    vc gpu.Buffer
+
+## The keys and values of every layer, made for `maxn` positions and longer as a text needs it (`NvDev.room`), with the
+## rotations of as many: the sizes of both go with the longest text, not with what the model was trained for.
+struct NvKv
+    kc List[gpu.Buffer]
+    vc List[gpu.Buffer]
+    rope gpu.Buffer
+    ## The second rotation, of the layers `NvLayer.alt`.
+    rope2 gpu.Buffer
+    maxn int
+    ## The ones before the last growth: freed at the next, so that no kept command buffer of Vulkan finds a new buffer
+    ## under an old one's handle.
+    old List[gpu.Buffer]
+    freqs List[float]
+    freqs2 List[float]
 
 pub struct NvDev
     dev gpu.Device
@@ -50,9 +63,8 @@ pub struct NvDev
     embed NvMat?
     head NvMat
     lnf gpu.Buffer
-    rope gpu.Buffer
-    ## The second rotation, of the layers `NvLayer.alt`, and their window (0: none).
-    rope2 gpu.Buffer
+    kv ref NvKv
+    ## The window of the layers `NvLayer.alt` (0: none).
     swa int
     ## The sublayers' outputs have norms of their own; they are made in `y` then.
     post bool
@@ -81,7 +93,8 @@ pub struct NvDev
     eps float
     scale float
     emb_scale float
-    maxn int
+    ## The most positions the cache grows to.
+    limit int
     ## Prompts in passes on tensor cores; none: a token at a time.
     pass NvPass?
     upload_ms int
@@ -264,7 +277,7 @@ fn nv_packer(fmt int)(str, str)
     ("", "")
 
 ## The plan on the device; without `passes` prompts are read a token at a time.
-fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
+fn nv_open(m Model, limit int, passes bool = true) NvDev ! Fail
     if why := nonempty(nv_why(m))
         return Fail(msg: why)
     c := m.cfg
@@ -320,7 +333,8 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
     perm.write_i32(plan.perm)
     up := NvUp(dev: dev, ps: ps, stage: stage, most: most, perm: perm, none: zero)
     ph := if std_plan_same(plan) then 0 else c.hd
-    wn := 2 * c.n_kv * c.hd * maxn
+    # a prompt of some thousand tokens without growing
+    maxn := if std_ctx_set(m) then limit else (if std_start() == STD_START then TOK_CTX else std_start()).min(limit)
     mut layers := List[NvLayer]()
     post := not m.layers[0].post1.is_empty()
     for li, l in m.layers.enumerate()
@@ -338,8 +352,6 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
             o: up.mat(m, [l.o], [0])?,
             gu: up.mat(m, [l.gate, l.up], [0, 0])?,
             down: up.mat(m, [l.down], [0])?,
-            kc: nv_own(dev, wn)?,
-            vc: nv_own(dev, wn)?,
         ))
     head := up.mat(m, [m.head], [0])?
     # The tied embedding is the head's own copy; a row the kernel cannot make (`embed_at`) comes from the host.
@@ -355,8 +367,7 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
         embed: embed,
         head: head,
         lnf: fbuf(dev, m.norm)?,
-        rope: nv_rope(dev, m, plan.freqs, maxn)?,
-        rope2: if plan.freqs_swa.is_empty() then zero else nv_rope(dev, m, plan.freqs_swa, maxn)?,
+        kv: nv_kv(dev, m, plan.freqs, plan.freqs_swa, maxn, zero)?,
         swa: plan.swa,
         post: post,
         res_scale: plan.res_scale,
@@ -382,7 +393,7 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
         eps: c.eps,
         scale: if plan.att_scale > 0.0 then plan.att_scale else 1.0 / c.hd.to_float().sqrt(),
         emb_scale: c.emb_scale,
-        maxn: maxn,
+        limit: limit,
         pass: none,
         upload_ms: 0,
     )
@@ -417,10 +428,10 @@ fn NvDev.warm(self, m Model) ! Fail
     if w < 1
         return
     for _ in 0..2
-        _ := self.steps(m, 0, 0, NV_STEPS.min(self.maxn))?
+        _ := self.steps(m, 0, 0, NV_STEPS.min(self.limit))?
     if p := self.pass
         for nt in (if w > 1 then [32, NV_PASS] else [32])
-            _ := self.read_passes(m, p, [0 for _ in 0..nt.min(self.maxn)], 0, true)?
+            _ := self.read_passes(m, p, [0 for _ in 0..nt.min(self.limit)], 0, true)?
 
 fn nv_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
     dev.buffer(n.max(16)) else err
@@ -434,7 +445,7 @@ fn nv_own(dev gpu.Device, n int) gpu.Buffer ! Fail
 ## A prompt pass's buffers and the kernels every pass takes; `coop` 0 sums without tensor cores.
 fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
     dev := d.dev
-    t := ((env.get("AIL_LLM_NV_PASS") else "").to_int() else NV_PASS).max(32).min(d.maxn.max(32))
+    t := ((env.get("AIL_LLM_NV_PASS") else "").to_int() else NV_PASS).max(32).min(d.limit.max(32))
     ah := if d.nh / d.nkv % 2
         == 0 then ((env.get("AIL_LLM_NV_AH") else "").to_int() else NV_AH) else 1
     asg := (env.get("AIL_LLM_NV_ASG") else "").to_int() else NV_ASG
@@ -481,6 +492,67 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
         mid: nv_own(dev, 2 * tt * d.ffn)?,
         part: nv_own(dev, 4 * 64 * 64 * NV_TILES)?,
     )
+
+## The caches of `maxn` positions.
+fn nv_kv(
+    dev gpu.Device,
+    m Model,
+    freqs List[float],
+    freqs2 List[float],
+    maxn int,
+    zero gpu.Buffer,
+) ref NvKv ! Fail
+    wn := nv_row(m) * maxn
+    mut kc := List[gpu.Buffer]()
+    mut vc := List[gpu.Buffer]()
+    for _ in m.layers
+        kc.push(nv_own(dev, wn)?)
+        vc.push(nv_own(dev, wn)?)
+    ref NvKv(
+        kc: kc,
+        vc: vc,
+        rope: nv_rope(dev, m, freqs, maxn)?,
+        rope2: if freqs2.is_empty() then zero else nv_rope(dev, m, freqs2, maxn)?,
+        maxn: maxn,
+        old: [],
+        freqs: freqs,
+        freqs2: freqs2,
+    )
+
+## The bytes of a position's keys in one layer.
+fn nv_row(m Model) int
+    2 * m.cfg.n_kv * m.cfg.hd
+
+## Makes the caches hold the `n` positions from `pos0` on, keeping those below `pos0`. An error where the card has no
+## memory for it: they are then good for the size they had.
+fn NvDev.room(self, m Model, pos0 int, n int) ! Fail
+    have := self.kv
+    if pos0 + n <= have.maxn
+        return
+    if pos0 + n > self.limit
+        return Fail(msg: "past the {self.limit} positions of the cache (--gpu-ctx)")
+    to := std_grown_to(have.maxn, pos0 + n, self.limit)
+    for b in have.old
+        b.release()
+    have.old = []
+    big := nv_kv(self.dev, m, have.freqs, have.freqs2, to, self.none) else err
+        return Fail(msg: "no room for a cache of {to} positions: {err.msg}")
+    keep := nv_row(m) * pos0
+    if keep > 0
+        for li in 0..have.kc.len()
+            big.kc[li].put_range(0, have.kc[li].take(keep), 0, keep)
+            big.vc[li].put_range(0, have.vc[li].take(keep), 0, keep)
+    have.old = have.kc.concat(have.vc).concat([have.rope])
+    if not have.freqs2.is_empty()
+        have.old.push(have.rope2)
+    have.kc = big.kc
+    have.vc = big.vc
+    have.rope = big.rope
+    have.rope2 = big.rope2
+    have.maxn = to
+    self.ps.runs = Map[int, List[gpu.Job]]()
+    if (env.get("AIL_LLM_LOAD_LOG") else "") != ""
+        io.eprint("--gpu-token: the cache now holds {to} positions")
 
 ## Each position's NV_HF cosines and sines, by the host's double precision.
 fn nv_rope(dev gpu.Device, m Model, freqs List[float], maxn int) gpu.Buffer ! Fail
@@ -718,16 +790,16 @@ fn NvDev.step_jobs(self, embed bool, head bool) List[gpu.Job]
                 n: self.dim,
                 offs: [0, 256],
             ))
-    for l in self.layers
+    for li, l in self.layers.enumerate()
         js.push(self.mv(l.qkv, self.x, l.ln1, self.raw, 0))
         shared := self.qg > 1
         js.push(gpu.Job(
             p: self.ps.m["{if shared then "attg" else "attn"}{if l.alt and self.swa > 0 then " win" else ""}"],
             bufs: [
                 self.raw,
-                l.kc,
-                l.vc,
-                if l.alt then self.rope2 else self.rope,
+                self.kv.kc[li],
+                self.kv.vc[li],
+                if l.alt then self.kv.rope2 else self.kv.rope,
                 self.st,
                 l.qkn,
                 self.att,
@@ -788,8 +860,7 @@ fn NvDev.head_jobs(self) List[gpu.Job]
 
 ## Reads token `tok` at `pos` and goes on greedily: the `k` tokens after it, of which the last is not read.
 fn NvDev.steps(self, m Model, tok int, pos int, k int) List[int] ! Fail
-    if pos + k > self.maxn
-        return Fail(msg: "past the {self.maxn} positions of the cache (--gpu-ctx)")
+    self.room(m, pos, k)?
     on := self.embed != none
     n := if on then k.max(1).min(NV_STEPS) else 1
     t0 := time.mono_ns()
@@ -986,19 +1057,26 @@ fn NvDev.pass_jobs(
                 n: nt * self.dim,
                 offs: [0, 4 * from],
             ))
-    for l in self.layers
+    for li, l in self.layers.enumerate()
         js.push(self.rms(p.x, l.ln1, p.h, nt))
         self.gemm(l.qkv, p.h, p.raw, nt, false, 1.0, mut js)?
         js.push(gpu.Job(
             p: self.ps.m["pass put"],
-            bufs: [p.raw, p.q, l.kc, l.vc, if l.alt then self.rope2 else self.rope, l.qkn],
+            bufs: [
+                p.raw,
+                p.q,
+                self.kv.kc[li],
+                self.kv.vc[li],
+                if l.alt then self.kv.rope2 else self.kv.rope,
+                l.qkn,
+            ],
             consts: [self.nh, self.nkv, pos0, fbits(self.scale), eps],
             n: nt * (self.nh + self.nkv) * 32,
             tg: 32,
         ))
         js.push(gpu.Job(
             p: self.ps.m[(if l.alt and self.swa > 0 then "pass att win" else "pass att")],
-            bufs: [p.q, l.kc, l.vc, p.att],
+            bufs: [p.q, self.kv.kc[li], self.kv.vc[li], p.att],
             consts: [self.nh, self.nkv, pos0, nt],
             n: (nt + 16 * p.asg / p.ah - 1) / (16 * p.asg / p.ah) * (self.nh / p.ah) * 32 * p.asg,
             tg: 32 * p.asg,
@@ -1090,8 +1168,7 @@ fn NvDev.read_passes(self, m Model, p NvPass, toks List[int], pos0 int, head boo
 ## The tokens `toks` from `pos0` on, `TokOut` as `want` says.
 fn nv_read(m Model, d NvDev, toks List[int], pos0 int, want int) TokOut ! Fail
     t0 := time.mono_ns()
-    if pos0 + toks.len() > d.maxn
-        return Fail(msg: "past the {d.maxn} positions of the cache (--gpu-ctx)")
+    d.room(m, pos0, toks.len())?
     mut tok := -1
     mut left := toks
     if p := d.pass
@@ -1128,4 +1205,4 @@ fn use_nv_token(mut m Model, name str, ctx int) str?
         st: ref TokState(ids: [], kv: new_k32(m)),
         maxn: ctx,
     )
-    "--gpu-token {name} on {d.dev.name()}: {d.layers.len()} layers repacked in {d.upload_ms} ms, up to {if d.embed == none then 1 else NV_STEPS} steps a run, a cache of {ctx} positions; greedy tokens match the CPU's on the checked prompts, not its bits"
+    "--gpu-token {name} on {d.dev.name()}: {d.layers.len()} layers repacked in {d.upload_ms} ms, up to {if d.embed == none then 1 else NV_STEPS} steps a run, a cache of {d.kv.maxn} positions{if d.kv.maxn < ctx then " that grows to {ctx}" else ""}; greedy tokens match the CPU's on the checked prompts, not its bits"
