@@ -592,6 +592,7 @@ HYB_KERNELS := [
     "norm",
     "add",
     "addnorm",
+    "last",
     "swiglu",
     "relusq",
     "prep",
@@ -770,7 +771,9 @@ fn HybDev.norm_x(self, w gpu.Buffer, b gpu.Buffer?, nt int, mut js HybJobs)
         tg: 256,
     ))
 
-fn HybDev.layer_jobs(self, li int, pos0 int, nt int, mut js HybJobs)
+## Layer `li` of `nt` tokens at positions `pos0` on, of which the last `m` go on to what follows: all of them, in the last layer the
+## last one (then the first of `x`), or in a pass without a head none, which leaves the layer's states alone to be made.
+fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
     if z := self.zaya
         self.zaya_layer(z, li, pos0, nt, mut js)
         return
@@ -792,18 +795,30 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, mut js HybJobs)
                     self.channel_mix_jobs(w, z, st, nt, mut js)
         self.mlp_jobs(l, nt, mut js)
         return
-    self.norm_x(l.ln, none, nt, mut js)
+    # An MLP of its own has no states: its norm too sees the last ones only.
+    mixes := l.ssm != none or l.conv != none or l.qkv != none or l.mla != none
+    if mixes
+        self.norm_x(l.ln, none, nt, mut js)
+    if m > 0 and m < nt
+        js.add("last", [gpu.Job(
+            p: self.ps["last"],
+            bufs: [self.x],
+            consts: [self.dim, (nt - m) * self.dim],
+            n: self.dim,
+        )])
+    if not mixes and m > 0
+        self.norm_x(l.ln, none, m, mut js)
     # An attention beside a scan adds its output to the scan's where the products can add.
     both := l.ssm != none
         and l.qkv != none
         and l.post1 == none
         and l.agate == none
-        and (nt == 1 or self.kp.tiled)
+        and (m == 1 or self.kp.tiled)
     if s := l.ssm
         if r := l.rec
-            self.ssm_jobs(s, r, nt, mut js)
-            if not both
-                js.hold(self.join(nt))
+            self.ssm_jobs(s, r, nt, m, mut js)
+            if not both and m > 0
+                js.hold(self.join(m))
     if cw := l.conv
         if r := l.rec
             if qx := l.qkv
@@ -838,28 +853,30 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, mut js HybJobs)
     if a := l.mla
         if k := self.kv.at.get(li)
             self.mla_jobs(a, l.rot, k, pos0, nt, mut js)
+    if m == 0
+        return
     if o := l.o
         js.add("att out", self.kp.prod(
             o,
             if l.mla == none then self.o2 else self.qb,
-            0,
+            4 * (nt - m) * o.cols,
             self.y,
             self.dim,
-            nt,
+            m,
             both,
             false,
         ))
         if p := l.post1
-            js.add("norm", [self.norm(self.y, 0, p, self.y, nt)])
-        js.hold(self.join(nt))
+            js.add("norm", [self.norm(self.y, 0, p, self.y, m)])
+        js.hold(self.join(m))
     if w := l.ln2
-        self.norm_x(w, none, nt, mut js)
+        self.norm_x(w, none, m, mut js)
     if e := l.moe
         if b := self.ex
-            self.moe_jobs(e, b, nt, mut js)
-    self.mlp_jobs(l, nt, mut js)
+            self.moe_jobs(e, b, m, mut js)
+    self.mlp_jobs(l, m, mut js)
     if l.loop
-        js.add("norm", [self.norm(self.x, 0, self.lnf, self.x, nt)])
+        js.add("norm", [self.norm(self.x, 0, self.lnf, self.x, m)])
 
 ## The MLP of `nt` tokens whose normed inputs `h` holds, into the residual: SwiGLU, or without a gate the squares of a ReLU;
 ## nothing in a layer without one.
@@ -887,7 +904,8 @@ fn HybDev.mlp_jobs(self, l HybLayer, nt int, mut js HybJobs)
         js.add("norm", [self.norm(self.y, 0, p, self.y, nt)])
     js.hold(self.join(nt))
 
-fn HybDev.ssm_jobs(self, s HybSsm, st DevState, nt int, mut js HybJobs)
+## The state-space mixer of `nt` tokens whose normed inputs `h` holds, and the output in `y` of the last `m`.
+fn HybDev.ssm_jobs(self, s HybSsm, st DevState, nt int, m int, mut js HybJobs)
     rs := s.inp.rows
     js.add("ssm in", self.kp.prod(s.inp, self.h, 0, self.raw, rs, nt, false, false))
     nh := if s.v2 then s.rank else 0
@@ -942,7 +960,17 @@ fn HybDev.ssm_jobs(self, s HybSsm, st DevState, nt int, mut js HybJobs)
             n: nt * s.ng * 256,
             tg: 256,
         )])
-    js.add("ssm out", self.kp.prod(s.out, self.o2, 0, self.y, self.dim, nt, false, false))
+    if m > 0
+        js.add("ssm out", self.kp.prod(
+            s.out,
+            self.o2,
+            4 * (nt - m) * s.di,
+            self.y,
+            self.dim,
+            m,
+            false,
+            false,
+        ))
 
 fn HybDev.att_jobs(self, l HybLayer, qkv KMat, st DevState, pos0 int, nt int, mut js HybJobs)
     rs := qkv.rows
@@ -1019,10 +1047,14 @@ fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
         js.add("norm", [self.norm_of(self.x, 0, e, self.embb, self.x, nt)])
     if z := self.zaya
         js.add("add", [self.zaya_res(z, self.x, z.in_s, z.zeros, z.in_b, nt)])
+    # RWKV's channel mix reads the token before; ZAYA1's layers are its own.
+    cuts := self.mix == none and self.zaya == none
+    rest := if head then 1 else 0
     for li in 0..self.layers.len()
-        self.layer_jobs(li, pos0, nt, mut js)
+        last := li == self.layers.len() - 1 and cuts
+        self.layer_jobs(li, pos0, nt, if last then rest else nt, mut js)
     if head
-        if nt == 1
+        if nt == 1 or cuts
             self.norm_x(self.lnf, self.lnfb, 1, mut js)
         else
             js.add("norm", [self.norm_of(
@@ -1131,6 +1163,12 @@ HYB_MSL := """
         constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
         if (int(i) >= n) return;
         x[i] += y[i] * as_type<float>(sb);
+    }
+
+    // x's first n numbers = those from number from on.
+    kernel void hyb_last(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], constant int &from [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] = x[long(from) + long(i)];
     }
 
     // out = SiLU(a) * b.
