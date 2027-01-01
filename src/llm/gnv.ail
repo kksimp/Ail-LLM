@@ -101,6 +101,9 @@ NV_AH := 2
 ## SIMD groups of a step's attention threadgroup.
 NV_ATT := 16
 
+## The most passes of a prompt in one run.
+NV_RUN := 8
+
 ## The most greedy steps in one run.
 NV_STEPS := 8
 
@@ -280,19 +283,29 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
         for a in [l.qkv, l.o, l.gu, l.down]
             d.need(a)?
     d.need(head)?
-    d.warm()?
+    d.warm(m)?
     mut out := d
     out.upload_ms = time.now_ms() - t0
     out
 
 ## Has the driver compile now what a step and prompts of every size run: on Vulkan it would do so at the first of each.
-fn NvDev.warm(self) ! Fail
+fn NvDev.warm(self, m Model) ! Fail
     mut js := self.step_jobs(self.embed != none, true)
     if p := self.pass
         for nt in [32, 64, 128, NV_PASS]
-            js.extend(self.pass_jobs(p, self.embed != none, 0, nt, true)?)
+            js.extend(self.pass_jobs(p, self.embed != none, 0, 0, nt, true)?)
     self.dev.make_ready([gpu.Ready(p: j.p, tg: j.tg) for j in js]) else err
         return nv_fail(err)
+    # and the first runs, slower than every later one: Vulkan keeps a run's commands from the second on
+    # (`AIL_LLM_NV_WARM`: 0 none, 1 steps and a small pass, 2 also a full one)
+    w := (env.get("AIL_LLM_NV_WARM") else "").to_int() else 1
+    if w < 1
+        return
+    for _ in 0..2
+        _ := self.steps(m, 0, 0, NV_STEPS.min(self.maxn))?
+    if p := self.pass
+        for nt in (if w > 1 then [32, NV_PASS] else [32])
+            _ := self.read_passes(m, p, [0 for _ in 0..nt.min(self.maxn)], 0, true)?
 
 fn nv_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
     dev.buffer(n.max(16)) else err
@@ -338,7 +351,7 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
         t: t,
         asg: asg,
         ah: ah,
-        toks: nv_buf(dev, 4 * t)?,
+        toks: nv_buf(dev, 4 * t * NV_RUN)?,
         x: nv_own(dev, 4 * t * d.dim)?,
         h: nv_own(dev, 2 * tt * d.dim)?,
         raw: nv_own(dev, 4 * t * (d.nh + 2 * d.nkv) * d.hd)?,
@@ -474,7 +487,7 @@ fn NvDev.need(self, a NvMat) ! Fail
                 continue
             # CUDA takes 4 bits faster without the loads ahead, 6 bits with them (tools/nvbench r4).
             pre := (env.get("AIL_LLM_NV_PRE") else "").to_int() else (if not self.dev.cuda() or a.parts.any(|p| p.fmt != 4) then 1 else 0)
-            mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n#define NV_PRE {pre}\n"
+            mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n#define NV_PRE {pre}\n#define NV_PAIR {if out == 2 and nv_pair(a) then 1 else 0}\n#define NV_R8 {if out != 2 and nv_rows8() then 1 else 0}\n"
             for f in [4, 6, 8]
                 src = "{src}#define NV_F{f} {if a.parts.any(|p| p.fmt == f) then 1 else 0}\n"
             self.ps.m[k] = self.dev.pipeline(
@@ -489,6 +502,18 @@ fn NvDev.need(self, a NvMat) ! Fail
                 ) else err
                     return Fail(msg: "nv_mv: {err}")
 
+## Whether gate and up are summed in one walk of x: both of one format, a whole number of 16 bytes apart.
+fn nv_pair(a NvMat) bool
+    a.parts.len() == 2
+        and a.parts[0].fmt == a.parts[1].fmt
+        and a.parts[0].rows == a.parts[1].rows
+        and (a.parts[1].off - a.parts[0].off) % 16 == 0
+        and (env.get("AIL_LLM_NV_PAIR") else "1") != "0"
+
+## Whether a SIMD group of a step's other products takes eight rows, not four (`AIL_LLM_NV_R8=1`).
+fn nv_rows8() bool
+    (env.get("AIL_LLM_NV_R8") else "0") == "1"
+
 ## 1.0's bits, given to the kernels as a constant.
 NV_ONE := 1065353216
 
@@ -500,7 +525,7 @@ fn NvDev.mv(self, a NvMat, x gpu.Buffer, norm gpu.Buffer?, out gpu.Buffer, mode 
             p := a.parts[i]
             consts.extend([p.fmt, p.off, (p.rows + 3) / 4])
             if mode != 2 or i == 0
-                groups += (p.rows + 3) / 4
+                groups += if mode != 2 and nv_rows8() then (p.rows + 7) / 8 else (p.rows + 3) / 4
         else
             consts.extend([0, 0, 0])
     normed := norm != none
@@ -575,12 +600,16 @@ fn NvDev.steps(self, m Model, tok int, pos int, k int) List[int] ! Fail
         return Fail(msg: "past the {self.maxn} positions of the cache (--gpu-ctx)")
     on := self.embed != none
     n := if on then k.max(1).min(NV_STEPS) else 1
+    t0 := time.mono_ns()
     self.start(m, tok, pos)
     mut js := List[gpu.Job]()
     for _ in 0..n
         js.extend(self.step_jobs(on, true))
+    t1 := time.mono_ns()
     self.dev.run_all(js) else err
         return nv_fail(err)
+    if env.get("AIL_LLM_NV_TIME") != none
+        io.eprint("nv: {n} steps from {pos}, {js.len()} jobs made in {(t1 - t0) / 1000} us, run in {(time.mono_ns() - t1) / 1000} us")
     self.st.read_i32(128 + n)[128..]
 
 fn NvDev.start(self, m Model, tok int, pos int)
@@ -685,8 +714,16 @@ fn NvDev.glu(self, a NvMat, x gpu.Buffer, mid gpu.Buffer, nt int) gpu.Job ! Fail
         offs: [g.off],
     )
 
-## The jobs of `nt` tokens in `p.toks` from position `pos0` on; with `head` the last one's logits and the greedy token after it.
-fn NvDev.pass_jobs(self, p NvPass, embed bool, pos0 int, nt int, head bool) List[gpu.Job] ! Fail
+## The jobs of `nt` tokens, those from `from` on in `p.toks`, from position `pos0` on; with `head` the last one's logits and the greedy token after it.
+fn NvDev.pass_jobs(
+    self,
+    p NvPass,
+    embed bool,
+    from int,
+    pos0 int,
+    nt int,
+    head bool,
+) List[gpu.Job] ! Fail
     mut js := List[gpu.Job]()
     eps := fbits(self.eps)
     if embed
@@ -696,6 +733,7 @@ fn NvDev.pass_jobs(self, p NvPass, embed bool, pos0 int, nt int, head bool) List
                 bufs: [e.w, p.toks, p.x],
                 consts: [e.parts[0].fmt, (e.rows + 3) / 4, self.dim, fbits(self.emb_scale)],
                 n: nt * self.dim,
+                offs: [0, 4 * from],
             ))
     for l in self.layers
         js.push(self.rms(p.x, l.ln1, p.h, nt))
@@ -745,23 +783,37 @@ fn NvDev.rms(self, x gpu.Buffer, w gpu.Buffer, y gpu.Buffer, nt int) gpu.Job
         tg: 128,
     )
 
-## The tokens `toks` from `pos0` on in passes; the greedy token after them with `head`, else -1.
+## The tokens `toks` from `pos0` on in passes; the greedy token after them with `head`, else -1. Up to NV_RUN passes are one
+## run: the card goes from one to the next without the host.
 fn NvDev.read_passes(self, m Model, p NvPass, toks List[int], pos0 int, head bool) int ! Fail
+    on := self.embed != none
+    timed := env.get("AIL_LLM_NV_TIME") != none
     mut i := 0
     while i < toks.len()
-        nt := p.t.min(toks.len() - i)
-        last := i + nt == toks.len()
+        t0 := time.mono_ns()
+        # without the card's own embedding the residuals of one pass are all there is room for
+        nr := (if on then NV_RUN * p.t else p.t).min(toks.len() - i)
+        last := i + nr == toks.len()
         mut st := [0 for _ in 0..65]
-        st[0] = pos0 + i + nt - 1
+        st[0] = pos0 + i + nr - 1
         self.st.write_i32(st)
-        on := self.embed != none
         if on
-            p.toks.write_i32(toks[i..i + nt])
+            p.toks.write_i32(toks[i..i + nr])
         else
-            p.x.write_f32([v for j in 0..nt for v in embed_at(m, toks[i + j], pos0 + i + j)])
-        self.dev.run_all(self.pass_jobs(p, on, pos0 + i, nt, last and head)?) else err
+            p.x.write_f32([v for j in 0..nr for v in embed_at(m, toks[i + j], pos0 + i + j)])
+        mut runs := List[List[gpu.Job]]()
+        mut k := 0
+        while k < nr
+            nt := p.t.min(nr - k)
+            runs.push(self.pass_jobs(p, on, k, pos0 + i + k, nt, last and head and k + nt == nr)?)
+            k += nt
+        t1 := time.mono_ns()
+        # on Vulkan a submission a pass, or one for all where they are quick: Windows allows one about 2 s
+        self.dev.run_chunks(runs) else err
             return nv_fail(err)
-        i += nt
+        if timed
+            io.eprint("nv: {nr} tokens from {pos0 + i}, {runs.len()} passes made in {(t1 - t0) / 1000} us, run in {(time.mono_ns() - t1) / 1000} us")
+        i += nr
     if head then self.st.read_i32(129)[128] else -1
 
 ## The tokens `toks` from `pos0` on, `TokOut` as `want` says.
