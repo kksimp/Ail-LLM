@@ -344,6 +344,33 @@ and settings, quiet Mac, in turn; prompt and decode speeds and resident memory (
 | footprint, 1 loop | 1,224 MB | 335 MB | 5 |
 | footprint, 4 loops | 1,397 MB | 511 MB | 5 |
 
+What a run without flags picks on a Mac since #836, fc590efc, 2026-12-31, quiet M2. The 1.5B's prompt tok/s with AIL's own tile for the
+prompt's products and with `AIL_GPU_GEMM_MX="64 64 32 hmma nopf"`, which the pick sets:
+
+| file, prompt | AIL's tile | `64 64 32 hmma nopf` | runs |
+|---|---|---|---|
+| Q4_K_M, 75 | 424 | 403 | 7 |
+| Q4_K_M, 800 | 665 | 763 | 7 |
+| Q4_K_M, 2,000 | 659 | 754 | 7 |
+| MLX 4-bit, 75 | 532 | 449 | 5 |
+| MLX 4-bit, 800 | 798 | 803 | 5 |
+
+The same build, `--gpu-token stdh` against `--act 8` on the CPU, medians of 5, 64 tokens generated:
+
+| file, prompt | GPU: prompt, decode | first token | CPU: prompt, decode | first token |
+|---|---|---|---|---|
+| Qwen2.5-Coder 1.5B Q8_0, 75 | 419, 27.4 | 805 ms | 175, 32.5 | 566 ms |
+
+Llama 3.1 8B Q4_K_M (4.9 GB) on the same Mac with 8 GB, a prompt of 300 tokens and 32 generated, one full run each:
+
+| engine | prompt tok/s | decode tok/s | whole run | footprint |
+|---|---|---|---|---|
+| ail-llm, no flags (`stdh`) | 90.6 | 17.75 | 27.0 s, 21.6 s of it loading | 1,544 MB |
+| ail-llm, CPU, `--act 8` | first token after 16.4 s | 1.39 | 40.0 s | 252 MB |
+| llama.cpp, GPU | 155.8 | 17.7 | 8.4 s | 268 MB |
+
+An earlier ail-llm GPU run and llama.cpp's CPU run were stopped by the job's guard, because swap grew by more than 1 GB.
+
 CPU, long prompt with the 8-bit cache, 2026-12-26, the same file on the M2, quiet, 6 threads, 8,000 tokens then 64 generated,
 `--no-lookup --kv i8 --act 8`, medians of three runs, the same text in all:
 

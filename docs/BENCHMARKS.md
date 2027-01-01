@@ -265,6 +265,8 @@ pull request 32766 (98738892). ail-llm owns 0.35 to 0.53 GB; the 3.4 GB file is 
   are slowest, since a short checked pass still costs about 33 ms
   ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **GGUF decode on the GPU after long prompts.** Level with llama.cpp up to 800 tokens, 64.4 against 70.5 tok/s after 2,000.
+- **An 8B model on 8 GB.** Llama 3.1 8B Q4_K_M generates 17.75 tok/s on the GPU, llama.cpp 17.7. Loading takes 21.6 s, so a
+  prompt of 300 tokens and 32 generated take 27.0 s against 8.4 s, and ail-llm owns 1.54 GB against 0.27 GB. One run each, 2026-12-31.
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
   against 5 to 17 s for the other engines. The MLX file's stacked matrices are still copied to the
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
