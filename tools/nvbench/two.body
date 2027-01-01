@@ -1,6 +1,20 @@
 #ifndef NV_K
 #define NV_K 64
 #endif
+#ifndef NV_GLU
+#define NV_GLU 0
+#endif
+// with NV_GLU a tile is 64 rows of the gate and the same 64 of the up matrix (w2 words on), and the result act(gate) up / 16 in
+// halves: `add` holds the activation, `mulb` w2
+#if NV_GLU
+#undef NV_GR
+#define NV_GR 128
+#define NV_RR 64
+#define NV_OT half
+#else
+#define NV_RR NV_GR
+#define NV_OT float
+#endif
 #define NV_TH (2 * NV_GR)
 #define NV_SH (NV_GR / 64)
 #define NV_NI (NV_GT / 16 / NV_SH)
@@ -11,7 +25,7 @@
 #define NV_U(v, sh, m) fma(as_type<float>(((v sh) & m) | one), fa, fb)
 #define NV_U4(v, s0, s1, s2, s3, m) half4(half(NV_U(v, s0, m)), half(NV_U(v, s1, m)), half(NV_U(v, s2, m)), half(NV_U(v, s3, m)))
 
-kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[buffer(1)]], device float *out [[buffer(2)]],
+kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[buffer(1)]], device NV_OT *out [[buffer(2)]],
     device const float *bias [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rows [[buffer(5)]], constant int &ntok [[buffer(6)]],
     constant uint &one [[buffer(7)]], constant int &add [[buffer(8)]], constant int &stride [[buffer(9)]], constant int &at [[buffer(10)]],
     constant int &hasb [[buffer(11)]], constant int &mulb [[buffer(12)]],
@@ -19,15 +33,15 @@ kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[b
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half xs[NV_GT * NV_GL];
     threadgroup half ws[NV_GR * NV_GL];
-    threadgroup float cs[1024];
+    threadgroup float cs[1024 * (1 + NV_GLU)];
     uint nh = uint(cols) / 16u;
     uint ng = uint(rows + 3) / 4u;
-    uint nrt = uint(rows + NV_GR - 1) / uint(NV_GR);
+    uint nrt = uint(rows + NV_RR - 1) / uint(NV_RR);
     uint ntt = uint(ntok + NV_GT - 1) / uint(NV_GT);
     uint pan = tg / (uint(NV_GP) * ntt);
     uint pw = min(nrt - pan * uint(NV_GP), uint(NV_GP));
     uint inp = tg - pan * uint(NV_GP) * ntt;
-    int r0 = int((pan * uint(NV_GP) + inp % pw) * uint(NV_GR));
+    int r0 = int((pan * uint(NV_GP) + inp % pw) * uint(NV_RR));
     int t0 = int(inp / pw) * NV_GT;
     int st = int(sg / 4u) * 16;
     int sr = int(sg % 4u) * 16;
@@ -36,7 +50,10 @@ kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[b
     coop_half16x16_acc hac[NV_NI * NV_SH];
     for (int i = 0; i < NV_NI * NV_SH; i++) hac[i] = coop_half16x16_acc(half(0.0f));
 #endif
-    uint lr = tid / 2u;
+    uint lr = tid / 2u % uint(NV_RR);
+#if NV_GLU
+    if (tid >= 128u) w += uint(mulb);
+#endif
     uint h = tid % 2u;
     uint row = r0 + int(lr) < rows ? uint(r0) + lr : 0u;
     uint e = row % 4u;
@@ -46,7 +63,7 @@ kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[b
     uint xo = (uint(t0) + tid / 8u) * uint(cols) + tid % 8u * 4u;
     uint xq = uint(NV_TH / 8) * uint(cols);
     uint xt = tid / 8u * uint(NV_GL) + tid % 8u * 4u;
-    uint wo = lr * uint(NV_GL) + 16u * h;
+    uint wo = tid / 2u * uint(NV_GL) + 16u * h;
 #if NV_F == 4
     uint nb = uint(cols) / 256u;
     device const uint2 *wp = (device const uint2 *)(w + gb * 8u + 2u * e);
@@ -147,6 +164,32 @@ kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[b
         }
 #endif
     }
+#if NV_GLU
+    uint up = uint(rows + 3) / 4u * 4u;
+    for (int i = 0; i < NV_NI; i++)
+        for (int s = 0; s < 2; s++) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (int(sg / 4u) == s) {
+                NV_PUT(acc, i * 2, cs, sr, 64)
+                NV_PUT(acc, i * 2 + 1, cs, 1024 + sr, 64)
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint z = tid; z < 1024u; z += uint(NV_TH)) {
+                int t = t0 + 32 * i + 16 * s + int(z / 64u);
+                int r = r0 + int(z % 64u);
+                if (t < ntok && r < rows) {
+                    float v = cs[z];
+                    float e = cs[1024u + z];
+                    if (hasb != 0) {
+                        v += bias[r];
+                        e += bias[up + uint(r)];
+                    }
+                    float a = add == 0 ? v / (1.0f + exp(-v)) : 0.5f * v * (1.0f + tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
+                    out[uint(t) * uint(rows) + uint(r)] = half(a * e * 0.0625f);
+                }
+            }
+        }
+#else
     float mul = as_type<float>(mulb);
     for (int i = 0; i < NV_NI; i++)
         for (int j = 0; j < NV_SH; j++)
@@ -167,4 +210,5 @@ kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[b
                     }
                 }
             }
+#endif
 }
