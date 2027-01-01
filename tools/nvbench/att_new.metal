@@ -79,6 +79,14 @@
         for (int i = int(tid); i < n4; i += 128) y[o + i] = half4(x[o + i] * w[i] * k);
     }
 
+    // The sums of a product's `np` pieces of columns, 4 `n` numbers each: to out, or added to it.
+    kernel void nv_sum(device const float4 *part [[buffer(0)]], device float4 *out [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &np [[buffer(3)]], constant int &add [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+        float4 v = part[i];
+        for (int p = 1; p < np; p++) v += part[uint(p) * uint(n) + i];
+        out[i] = add != 0 ? out[i] + v : v;
+    }
+
     // mid = act(gate) up / 16 of each token, `n` numbers each: a thread four.
     kernel void nv_act(device const float4 *gu [[buffer(0)]], device half4 *mid [[buffer(1)]], constant int &n [[buffer(2)]],
         constant int &act [[buffer(3)]], uint i [[thread_position_in_grid]]) {

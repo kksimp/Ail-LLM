@@ -1138,7 +1138,8 @@ GNV_COOP_MSL := """
 # A prompt pass's product by a matrix of format NV_F: out[t * stride + at + r] = `mul` times row r . x[t], added to what is
 # there with `add`. A threadgroup of NV_GR threads makes NV_GT tokens by NV_GR rows, 32 columns a step: a thread unpacks 16
 # weights of two rows a step, reads and writes 16 bytes at a time (small reads are what holds a product back the most), and
-# looks at nothing it loaded before the next step, so that no step waits for memory.
+# looks at nothing it loaded before the next step, so that no step waits for memory. Up to three matrices of one format, one
+# after the other, are one job; where a prompt is too short to give every processor a tile, the columns are split too.
 GNV_GEMM_MSL := """
     #ifndef NV_K
     #define NV_K 32
@@ -1175,22 +1176,46 @@ GNV_GEMM_MSL := """
     #define NV_U2(v, s0, s1, m) as_type<uint>(half2(NV_U(v, s0, m), NV_U(v, s1, m)))
 
     kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[buffer(1)]], device NV_OT *out [[buffer(2)]],
-        device const float *bias [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rows [[buffer(5)]], constant int &ntok [[buffer(6)]],
-        constant uint &one [[buffer(7)]], constant int &add [[buffer(8)]], constant int &stride [[buffer(9)]], constant int &at [[buffer(10)]],
+        device const float *bias [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rows0 [[buffer(5)]], constant int &ntok [[buffer(6)]],
+        constant uint &one [[buffer(7)]], constant int &add [[buffer(8)]], constant int &stride [[buffer(9)]], constant int &at0 [[buffer(10)]],
         constant int &hasb [[buffer(11)]], constant int &mulb [[buffer(12)]],
-        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        constant int &cs [[buffer(13)]], constant int &rows1 [[buffer(14)]], constant uint &w1 [[buffer(15)]],
+        constant int &rows2 [[buffer(16)]], constant uint &w2 [[buffer(17)]],
+        uint tgi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) \{
         threadgroup NV_TILE xs[2 * NV_GT * NV_GL / NV_TN];
         threadgroup NV_TILE ws[2 * NV_GR * NV_GL / NV_TN];
         threadgroup float cs[8 * NV_TH];
         uint nh = uint(cols) / 16u;
-        uint ng = uint(rows + 3) / 4u;
-        uint nrt = uint(rows + NV_RR - 1) / uint(NV_RR);
+        int rt0 = (rows0 + NV_RR - 1) / NV_RR;
+        int rt1 = (rows1 + NV_RR - 1) / NV_RR;
+        uint nrt = uint(rt0 + rt1 + (rows2 + NV_RR - 1) / NV_RR);
         uint ntt = uint(ntok + NV_GT - 1) / uint(NV_GT);
+        uint tg = tgi % (nrt * ntt);
+        // a piece of `cs` of the columns (256s), its sums apart from the others' in `out`
+        int piece = int(tgi / (nrt * ntt));
+        int cb = piece * cs;
+        int ce = min(cols, cb + cs);
         uint pan = tg / (uint(NV_GP) * ntt);
         uint pw = min(nrt - pan * uint(NV_GP), uint(NV_GP));
         uint inp = tg - pan * uint(NV_GP) * ntt;
-        int r0 = int((pan * uint(NV_GP) + inp % pw) * uint(NV_RR));
+        int ri = int(pan * uint(NV_GP) + inp % pw);
+        int rows = rows0;
+        int at = at0;
+        if (ri >= rt0) \{
+            ri -= rt0;
+            w += w1;
+            at += (rows0 + 3) / 4 * 4;
+            rows = rows1;
+            if (ri >= rt1) \{
+                ri -= rt1;
+                w += w2;
+                at += (rows1 + 3) / 4 * 4;
+                rows = rows2;
+            }
+        }
+        uint ng = uint(rows + 3) / 4u;
+        int r0 = ri * NV_RR;
         int t0 = int(inp / pw) * NV_GT;
         int st = int(sg) / NV_RW * 16;
         int sr = int(sg) % NV_RW * 16;
@@ -1242,11 +1267,11 @@ GNV_GEMM_MSL := """
         uint4 u[NV_Q];
         // While columns k0 on are multiplied in one half of the tiles, the next NV_K are unpacked into the other half and those
         // after them are on their way from memory: one barrier a step.
-        for (int k0 = -2 * NV_K; k0 < cols; k0 += NV_K) \{
+        for (int k0 = cb - 2 * NV_K; k0 < ce; k0 += NV_K) \{
             threadgroup_barrier(mem_flags::mem_threadgroup);
             int odd = (k0 / NV_K) & 1;
             int ka = k0 + NV_K;
-            if (ka >= 0 && ka < cols) \{
+            if (ka >= cb && ka < ce) \{
                 int xb = (1 - odd) * NV_GT * NV_GL + xt;
                 int wb = (1 - odd) * NV_GR * NV_GL + wo;
                 for (int q = 0; q < NV_Q; q++) NV_ST8(xs, xb + q * (NV_TH / NV_XC) * NV_GL, u[q])
@@ -1287,7 +1312,7 @@ GNV_GEMM_MSL := """
                 }
             }
             int k1 = k0 + 2 * NV_K;
-            if (k1 < cols) \{
+            if (k1 < ce) \{
                 // what the loads bring is not looked at before the next step
                 for (int q = 0; q < NV_Q; q++) u[q] = *(device const uint4 *)(x + (xo + uint(q) * xq + uint(k1)));
                 uint c = uint(k1) / 16u;
@@ -1310,7 +1335,7 @@ GNV_GEMM_MSL := """
                 dd = *(device const ushort2 *)(dp + (c >> 1) * 4u);
     #endif
             }
-            if (k0 < 0) continue;
+            if (k0 < cb) continue;
             int xo0 = odd * NV_GT * NV_GL;
             int wo0 = odd * NV_GR * NV_GL;
             for (int kk = 0; kk < NV_K; kk += 16) \{
@@ -1327,7 +1352,7 @@ GNV_GEMM_MSL := """
                 }
             }
     #if NV_HALF
-            if ((uint(k0) + uint(NV_K)) % uint(NV_HALF) == 0u || k0 + NV_K >= cols) \{
+            if ((uint(k0) + uint(NV_K)) % uint(NV_HALF) == 0u || k0 + NV_K >= ce) \{
                 for (int i = 0; i < NV_NI * NV_SH; i++) \{
                     coop_add(acc[i], hac[i]);
                     hac[i] = coop_half16x16_acc(half(0.0f));
@@ -1376,9 +1401,9 @@ GNV_GEMM_MSL := """
                     int t = t0 + st + 16 * NV_TW * i + z / 16;
                     int r = r0 + sr + 16 * NV_RW * j + z % 16;
                     if (t < ntok && r < rows) \{
-                        uint o = uint(t) * uint(stride) + uint(at + r);
+                        uint o = (uint(piece) * uint(ntok) + uint(t)) * uint(stride) + uint(at + r);
                         float y = cs[int(sg) * 256 + z] * mul;
-                        if (hasb != 0) y += bias[at + r];
+                        if (hasb != 0 && piece == 0) y += bias[at + r];
                         out[o] = add != 0 ? out[o] + y : y;
                     }
                 }
@@ -1403,6 +1428,14 @@ GNV_PASS_MSL := """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float k = rsqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(n) + as_type<float>(epsb));
         for (int i = int(tid); i < n4; i += 128) y[o + i] = half4(x[o + i] * w[i] * k);
+    }
+
+    // The sums of a product's `np` pieces of columns, 4 `n` numbers each: to out, or added to it.
+    kernel void nv_sum(device const float4 *part [[buffer(0)]], device float4 *out [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &np [[buffer(3)]], constant int &add [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        float4 v = part[i];
+        for (int p = 1; p < np; p++) v += part[uint(p) * uint(n) + i];
+        out[i] = add != 0 ? out[i] + v : v;
     }
 
     // mid = act(gate) up / 16 of each token, `n` numbers each: a thread four.

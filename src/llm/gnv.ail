@@ -77,6 +77,8 @@ pub struct NvDev
 struct NvPipes
     m Map[str, gpu.Pipeline]
     coop int = 0
+    ## The jobs of a run of so many steps: the same at every position (`st` holds it), and making them takes the card's time.
+    runs Map[int, List[gpu.Job]]
 
 ## The buffers of a prompt pass of up to `t` tokens.
 struct NvPass
@@ -93,10 +95,12 @@ struct NvPass
     att gpu.Buffer
     gu gpu.Buffer
     mid gpu.Buffer
+    ## The sums of a product's pieces.
+    part gpu.Buffer
 
 ## SIMD groups of a prompt's attention threadgroup, and the query heads it takes (`AIL_LLM_NV_ASG`, `AIL_LLM_NV_AH`).
-NV_ASG := 4
-NV_AH := 2
+NV_ASG := 2
+NV_AH := 1
 
 ## SIMD groups of a step's attention threadgroup.
 NV_ATT := 16
@@ -107,9 +111,9 @@ NV_RUN := 8
 ## The most greedy steps in one run.
 NV_STEPS := 8
 
-## The most tokens of a prompt pass (`AIL_LLM_NV_PASS`): 7 strips of 64 by the 24 of a 1,536-wide matrix are 168 tiles, at
-## most 4 a processor on a card of 46; 512 tokens leave 8 tiles that all the others wait for.
-NV_PASS := 448
+## The most tokens of a prompt pass (`AIL_LLM_NV_PASS`): the longer a pass, the less of it is spent at the ends of its jobs,
+## where a card's processors wait for the last one. 1,536 read 12% faster than 448 under CUDA.
+NV_PASS := 1536
 
 ## Whether the plan is taken: on CUDA and Vulkan; `AIL_LLM_NV=0` never.
 fn nv_on(dev gpu.Device) bool
@@ -181,7 +185,7 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
     if not nv_on(dev)
         return Fail(msg: "{dev.name()} keeps std.gpu.token's plan")
     plan := std_plan(m)?
-    ps := ref NvPipes(m: Map[str, gpu.Pipeline]())
+    ps := ref NvPipes(m: Map[str, gpu.Pipeline](), runs: Map[int, List[gpu.Job]]())
     pk := dev.library("{GNV_HEAD_MSL}\n{GNV_PACK_MSL}\n{GNV_AT_MSL}\n{GNV_MAX_MSL}") else err
         return nv_fail(err)
     for k in ["pack4", "pack6", "pack8", "embed", "max1", "max2"]
@@ -292,7 +296,7 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
 fn NvDev.warm(self, m Model) ! Fail
     mut js := self.step_jobs(self.embed != none, true)
     if p := self.pass
-        for nt in [32, 64, 128, NV_PASS]
+        for nt in [32, 128, NV_PASS]
             js.extend(self.pass_jobs(p, self.embed != none, 0, 0, nt, true)?)
     self.dev.make_ready([gpu.Ready(p: j.p, tg: j.tg) for j in js]) else err
         return nv_fail(err)
@@ -325,7 +329,7 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
     asg := (env.get("AIL_LLM_NV_ASG") else "").to_int() else NV_ASG
     lib := dev.library("#define NV_COOP {coop}\n#define NV_ASG {asg}\n#define NV_AH {ah}\n#define NV_HD {d.hd}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}") else err
         return nv_fail(err)
-    for k in ["rms", "act", "put", "att"]
+    for k in ["rms", "act", "put", "att", "sum"]
         d.ps.m["pass {k}"] = lib.pipeline(dev, "nv_{k}") else err
             return Fail(msg: "nv_{k}: {err}")
     d.ps.coop = coop
@@ -336,9 +340,8 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
             for a in [l.qkv, l.o, l.gu, l.down]
                 glu := nv_glu(a)
                 for p in a.parts
-                    for nt in [32, 64, 128, NV_PASS]
-                        gt, gr, k := d.shape(p.rows, nt, glu)
-                        z := (p.fmt, gt, gr, k, glu)
+                    for gt in [32, 64]
+                        z := (p.fmt, gt, 64, (d.shape(p.rows, 32, glu)).2, glu)
                         if not sizes.contains(z)
                             sizes.push(z)
         hs := d.half_sums()
@@ -359,6 +362,7 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
         att: nv_own(dev, 2 * tt * d.nh * d.hd)?,
         gu: nv_own(dev, 8 * t * d.ffn)?,
         mid: nv_own(dev, 2 * tt * d.ffn)?,
+        part: nv_own(dev, 4 * 64 * 64 * NV_TILES)?,
     )
 
 ## Each position's NV_HF cosines and sines, by the host's double precision.
@@ -458,7 +462,7 @@ fn nv_mv_name(a NvMat, norm bool, out int) str
     for f in [4, 6, 8]
         if a.parts.any(|p| p.fmt == f)
             fs += f.max(1)
-    "mv {if norm then 1 else 0} {out} {fs}"
+    "mv {if norm then 1 else 0} {out} {fs}{if nv_rows8(a) then " 8" else ""}"
 
 ## The threadgroups that share a query head's positions in a step: few heads alone would leave most of a card without work.
 fn nv_parts(nh int) int
@@ -485,9 +489,9 @@ fn NvDev.need(self, a NvMat) ! Fail
             k := nv_mv_name(a, norm, out)
             if self.ps.m.contains(k)
                 continue
-            # CUDA takes 4 bits faster without the loads ahead, 6 bits with them (tools/nvbench r4).
-            pre := (env.get("AIL_LLM_NV_PRE") else "").to_int() else (if not self.dev.cuda() or a.parts.any(|p| p.fmt != 4) then 1 else 0)
-            mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n#define NV_PRE {pre}\n#define NV_PAIR {if out == 2 and nv_pair(a) then 1 else 0}\n#define NV_R8 {if out != 2 and nv_rows8() then 1 else 0}\n"
+            # 4 bits are faster without the loads ahead, 6 bits with them (tools/nvbench r10).
+            pre := (env.get("AIL_LLM_NV_PRE") else "").to_int() else (if a.parts.any(|p| p.fmt != 4) then 1 else 0)
+            mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n#define NV_PRE {pre}\n#define NV_PAIR {if out == 2 and nv_pair(a) then 1 else 0}\n#define NV_R8 {if out != 2 and nv_rows8(a) then 1 else 0}\n"
             for f in [4, 6, 8]
                 src = "{src}#define NV_F{f} {if a.parts.any(|p| p.fmt == f) then 1 else 0}\n"
             self.ps.m[k] = self.dev.pipeline(
@@ -510,9 +514,9 @@ fn nv_pair(a NvMat) bool
         and (a.parts[1].off - a.parts[0].off) % 16 == 0
         and (env.get("AIL_LLM_NV_PAIR") else "1") != "0"
 
-## Whether a SIMD group of a step's other products takes eight rows, not four (`AIL_LLM_NV_R8=1`).
-fn nv_rows8() bool
-    (env.get("AIL_LLM_NV_R8") else "0") == "1"
+## Whether a SIMD group of a step's product takes eight rows, not four (`AIL_LLM_NV_R8=1`; no faster on an RTX 3070).
+fn nv_rows8(a NvMat) bool
+    a.parts.len() > 0 and (env.get("AIL_LLM_NV_R8") else "") == "1"
 
 ## 1.0's bits, given to the kernels as a constant.
 NV_ONE := 1065353216
@@ -525,7 +529,7 @@ fn NvDev.mv(self, a NvMat, x gpu.Buffer, norm gpu.Buffer?, out gpu.Buffer, mode 
             p := a.parts[i]
             consts.extend([p.fmt, p.off, (p.rows + 3) / 4])
             if mode != 2 or i == 0
-                groups += if mode != 2 and nv_rows8() then (p.rows + 7) / 8 else (p.rows + 3) / 4
+                groups += if mode != 2 and nv_rows8(a) then (p.rows + 7) / 8 else (p.rows + 3) / 4
         else
             consts.extend([0, 0, 0])
     normed := norm != none
@@ -602,15 +606,21 @@ fn NvDev.steps(self, m Model, tok int, pos int, k int) List[int] ! Fail
     n := if on then k.max(1).min(NV_STEPS) else 1
     t0 := time.mono_ns()
     self.start(m, tok, pos)
-    mut js := List[gpu.Job]()
-    for _ in 0..n
-        js.extend(self.step_jobs(on, true))
+    js := self.ps.runs.get(n) else self.run_jobs(on, n)
     t1 := time.mono_ns()
     self.dev.run_all(js) else err
         return nv_fail(err)
     if env.get("AIL_LLM_NV_TIME") != none
         io.eprint("nv: {n} steps from {pos}, {js.len()} jobs made in {(t1 - t0) / 1000} us, run in {(time.mono_ns() - t1) / 1000} us")
     self.st.read_i32(128 + n)[128..]
+
+## The jobs of `n` steps, kept for the next run of as many.
+fn NvDev.run_jobs(self, on bool, n int) List[gpu.Job]
+    mut js := List[gpu.Job]()
+    for _ in 0..n
+        js.extend(self.step_jobs(on, true))
+    self.ps.runs[n] = js
+    js
 
 fn NvDev.start(self, m Model, tok int, pos int)
     mut st := [0 for _ in 0..65]
@@ -657,7 +667,11 @@ fn NvDev.tile(self, f int, gt int, gr int, k int, glu bool) gpu.Pipeline ! Fail
     self.ps.m[name] = p
     p
 
-## `out[t][at ..] (+)= mul a x[t]` for `nt` tokens, a job a matrix of the stack.
+## The tiles a card of 46 processors works on at once, four a processor.
+NV_TILES := 184
+
+## `out[t][at ..] (+)= mul a x[t]` for `nt` tokens: a job for the matrices of one format that follow one another, and where
+## they make too few tiles for the card, in pieces of their columns (`AIL_LLM_NV_SPLIT=0`: never) and a job that sums those.
 fn NvDev.gemm(
     self,
     a NvMat,
@@ -669,27 +683,73 @@ fn NvDev.gemm(
     mut js List[gpu.Job],
 ) ! Fail
     mut at := 0
-    for p in a.parts
-        gt, gr, k := self.shape(p.rows, nt, false)
+    mut i := 0
+    while i < a.parts.len()
+        p := a.parts[i]
+        mut ps := [p]
+        while i + ps.len() < a.parts.len() and a.parts[i + ps.len()].fmt == p.fmt
+            ps.push(a.parts[i + ps.len()])
+        mut rows := 0
+        for q in ps
+            rows += q.rows
+        gt, gr, k := self.shape(rows, nt, false)
+        mut tiles := 0
+        for q in ps
+            tiles += (q.rows + gr - 1) / gr
+        tiles *= (nt + gt - 1) / gt
+        mut np := 1
+        mut to := out
+        mut stride := a.rows
+        if sb := self.pieces(a, tiles)
+            np = sb.0
+            to = sb.1
+            stride = p.rows
+        cs := (a.cols / 256 + np - 1) / np * 256
+        np = (a.cols + cs - 1) / cs
         js.push(gpu.Job(
             p: self.tile(p.fmt, gt, gr, k, false)?,
-            bufs: [a.w, x, out, a.bias],
+            bufs: [a.w, x, to, a.bias],
             consts: [
                 a.cols,
                 p.rows,
                 nt,
                 NV_ONE,
-                if add then 1 else 0,
-                a.rows,
+                if add and np == 1 then 1 else 0,
+                stride,
                 at,
                 if a.has_bias then 1 else 0,
                 fbits(mul),
+                cs,
+                if ps.len() > 1 then ps[1].rows else 0,
+                if ps.len() > 1 then (ps[1].off - p.off) / 4 else 0,
+                if ps.len() > 2 then ps[2].rows else 0,
+                if ps.len() > 2 then (ps[2].off - ps[1].off) / 4 else 0,
             ],
-            n: (p.rows + gr - 1) / gr * ((nt + gt - 1) / gt) * (gr * k / 32),
+            n: np * tiles * (gr * k / 32),
             tg: gr * k / 32,
             offs: [p.off],
         ))
-        at += (p.rows + 3) / 4 * 4
+        if np > 1
+            js.push(gpu.Job(
+                p: self.ps.m["pass sum"],
+                bufs: [to, out],
+                consts: [nt * p.rows / 4, np, if add then 1 else 0],
+                n: nt * p.rows / 4,
+            ))
+        for q in ps
+            at += (q.rows + 3) / 4 * 4
+        i += ps.len()
+
+## The pieces to take the columns of `a` in, when its `tiles` leave much of a card without work, and their sums' buffer.
+fn NvDev.pieces(self, a NvMat, tiles int)(int, gpu.Buffer)?
+    np := (NV_TILES / tiles.max(1)).min(a.cols / 512)
+    if np < 2
+        or a.parts.len() > 1
+        or a.parts[0].rows % 4 != 0
+        or (env.get("AIL_LLM_NV_SPLIT") else "1") == "0"
+        return none
+    p := self.pass else return none
+    (np, p.part)
 
 ## `mid[t] = act(gate x[t]) * (up x[t]) / 16` for `nt` tokens and the stack `a` of gate and up.
 fn NvDev.glu(self, a NvMat, x gpu.Buffer, mid gpu.Buffer, nt int) gpu.Job ! Fail
@@ -708,6 +768,11 @@ fn NvDev.glu(self, a NvMat, x gpu.Buffer, mid gpu.Buffer, nt int) gpu.Job ! Fail
             0,
             if a.has_bias then 1 else 0,
             (a.parts[1].off - g.off) / 4,
+            (a.cols + 255) / 256 * 256,
+            0,
+            0,
+            0,
+            0,
         ],
         n: (g.rows + gr - 1) / gr * ((nt + gt - 1) / gt) * (gr * k / 16),
         tg: gr * k / 16,
@@ -783,6 +848,18 @@ fn NvDev.rms(self, x gpu.Buffer, w gpu.Buffer, y gpu.Buffer, nt int) gpu.Job
         tg: 128,
     )
 
+## The next pass of `left` tokens in passes of at most `most`: even ones, in strips of 64, for a pass of a few tokens takes
+## a quarter as long as a full one.
+fn nv_next(left int, most int) int
+    n := (left + most - 1) / most
+    ((left + n - 1) / n + 63).bit_and(-64).min(most).min(left)
+
+@test fn nv_passes_are_even()
+    assert_eq(nv_next(2952, 1536), 1536)
+    assert_eq(nv_next(3100, 1536), 1088)
+    assert_eq(nv_next(21, 1536), 21)
+    assert_eq(nv_next(136, 32), 32)
+
 ## The tokens `toks` from `pos0` on in passes; the greedy token after them with `head`, else -1. Up to NV_RUN passes are one
 ## run: the card goes from one to the next without the host.
 fn NvDev.read_passes(self, m Model, p NvPass, toks List[int], pos0 int, head bool) int ! Fail
@@ -804,7 +881,7 @@ fn NvDev.read_passes(self, m Model, p NvPass, toks List[int], pos0 int, head boo
         mut runs := List[List[gpu.Job]]()
         mut k := 0
         while k < nr
-            nt := p.t.min(nr - k)
+            nt := nv_next(nr - k, p.t)
             runs.push(self.pass_jobs(p, on, k, pos0 + i + k, nt, last and head and k + nt == nr)?)
             k += nt
         t1 := time.mono_ns()
