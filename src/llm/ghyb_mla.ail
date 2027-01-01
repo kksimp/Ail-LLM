@@ -1,0 +1,333 @@
+use std.gpu
+
+# Latent attention (mla.ail, DeepSeek 2 and 3) on the plan of ghyb.ail. Every file runs in the absorbed form: one key head a
+# layer, whose keys are the rotated part shared by all queries and the normed latent, and whose values are that latent. Each
+# query head goes through its own matrix into the latent, and its output through another out of it. A file without those two
+# (`attn_kv_b` in their place) has the same numbers in the rows of `attn_kv_b`, the keys' transposed.
+
+## A layer's latent attention on the device.
+struct HybMla
+    ## `attn_q`, or `attn_q_a`, its norm's weights and `attn_q_b`.
+    q KMat
+    qn gpu.Buffer?
+    q2 KMat?
+    kv KMat
+    kn gpu.Buffer
+    ## Each head's `rank` rows of `nope`, and its `vd` rows of `rank`, in half precision.
+    kb gpu.Buffer
+    vb gpu.Buffer
+    rank int
+    nope int
+    rope int
+    vd int
+    nh int
+    ## The numbers of a key: `rope + rank`, and zeros up to whole SIMD groups.
+    wide int
+    eps float
+
+## The numbers of one key of `a` on the device.
+fn mla_wide(a Mla) int
+    (a.rank + a.rope + 31) / 32 * 32
+
+## Why the plan cannot run the latent attention of layer `l`, or "".
+fn hyb_mla_why(m Model, l Layer) str
+    a := l.mla else return ""
+    c := m.cfg
+    if a.pad != 0
+        or a.tail != 0
+        or a.src >= 0
+        or not a.ss.is_empty()
+        or a.sc != 0.0
+        or not a.kn.is_empty()
+        return "this latent attention is not in the plan"
+    if a.nh != c.n_heads or a.rope != (if c.n_rot == 0 then c.hd else c.n_rot)
+        return "latent attention of {a.nh} heads, {a.rope} numbers of them rotated"
+    if [a.rank, a.nope, a.rope, a.vd].any(|n| n % 4 != 0) or a.rope == 0 or mla_wide(a) > 1024
+        return "latents of {a.rank} beside {a.rope}, heads of {a.nope} and values of {a.vd}"
+    if l.rope and m.inv_freq.len() != a.rope / 2
+        return "a rotation of part of a head"
+    for b in m.layers
+        if z := b.mla
+            if z.nh > 0 and mla_wide(z) != mla_wide(a)
+                return "latents of several widths"
+        elif hyb_att(b)
+            return "latent attention beside another kind"
+    ""
+
+## The matrices of `l`'s latent attention that run in the file's blocks.
+fn hyb_mla_mats(a Mla) List[QLin]
+    a.q.concat([a.kv_a])
+
+fn hyb_mla(dev gpu.Device, m Model, a Mla) HybMla ! Fail
+    # A head's rows a task.
+    kbs := if a.k_b.is_empty() then [mla_kb_rows(m, a, h) par for h in 0..a.nh] else [
+        mla_halves(m, a.k_b[0], h * a.rank, a.rank) par
+        for h in 0..a.nh
+    ]
+    vbs := if a.v_b.is_empty() then [
+        mla_halves(m, a.kv_b, h * (a.nope + a.vd) + a.nope, a.vd) par
+        for h in 0..a.nh
+    ] else [mla_halves(m, a.v_b[0], h * a.vd, a.vd) par for h in 0..a.nh]
+    HybMla(
+        q: kmat(dev, m, [a.q[0]], true)?,
+        qn: if a.q.len() == 2 then fbuf(dev, a.q_norm)? else none,
+        q2: if a.q.len() == 2 then kmat(dev, m, [a.q[1]], true)? else none,
+        kv: kmat(dev, m, [a.kv_a], true)?,
+        kn: fbuf(dev, a.kv_norm)?,
+        kb: mla_join(dev, kbs)?,
+        vb: mla_join(dev, vbs)?,
+        rank: a.rank,
+        nope: a.nope,
+        rope: a.rope,
+        vd: a.vd,
+        nh: a.nh,
+        wide: mla_wide(a),
+        eps: mla_eps(m, a),
+    )
+
+## Rows `r0..r0 + n` of `q` in half precision.
+fn mla_halves(m Model, q QLin, r0 int, n int) bytes
+    mut out := List[u8]()
+    out.reserve(2 * n * q.cols)
+    for r in r0..r0 + n
+        for v in dequant_row(m.d, q, m.bf, r)
+            out.push_f16_le(v)
+    bytes.from_list(out)
+
+## Head `h`'s rows of `attn_kv_b` that make its key, by column.
+fn mla_kb_rows(m Model, a Mla, h int) bytes
+    rows := [dequant_row(m.d, a.kv_b, m.bf, h * (a.nope + a.vd) + c) for c in 0..a.nope]
+    mut out := List[u8]()
+    out.reserve(2 * a.rank * a.nope)
+    for r in 0..a.rank
+        for c in 0..a.nope
+            out.push_f16_le(rows[c][r])
+    bytes.from_list(out)
+
+fn mla_join(dev gpu.Device, bs List[bytes]) gpu.Buffer ! Fail
+    b := dev.buffer(bs.map(|x| x.len()).sum()) else err
+        return hyb_fail(err)
+    mut at := 0
+    for x in bs
+        b.put_range(at, x, 0, x.len())
+        at += x.len()
+    b
+
+## The latent attention of `nt` tokens whose normed inputs `h` holds: the output matrix's input in `qb`.
+fn HybDev.mla_jobs(self, a HybMla, rot int, st DevState, pos0 int, nt int, mut js HybJobs)
+    k := self.mla else return
+    hq := a.nope + a.rope
+    if q2 := a.q2
+        js.add("q a", self.kp.prod(a.q, self.h, 0, self.o2, a.q.rows, nt, false, false))
+        js.add("norm", [gpu.Job(
+            p: self.ps["norm"],
+            bufs: [self.o2, a.qn else self.ones, self.o2],
+            consts: [a.q.rows, fbits(a.eps), 1],
+            n: 256 * nt,
+            tg: 256,
+        )])
+        js.add("q b", self.kp.prod(q2, self.o2, 0, self.raw, a.nh * hq, nt, false, false))
+    else
+        js.add("q", self.kp.prod(a.q, self.h, 0, self.raw, a.nh * hq, nt, false, false))
+    js.add("kv a", self.kp.prod(a.kv, self.h, 0, self.cv, a.rank + a.rope, nt, false, false))
+    mag := fbits(self.rope_mag)
+    js.add("keys", [gpu.Job(
+        p: self.ps["mla_kv"],
+        bufs: [self.cv, a.kn, self.inv, st.s0, st.s1],
+        consts: [a.rank, a.rope, a.wide, pos0, rot, mag, fbits(a.eps)],
+        n: 256 * nt,
+        tg: 256,
+    )])
+    js.add("queries", [gpu.Job(
+        p: self.ps["mla_q"],
+        bufs: [self.raw, a.kb, self.inv, self.qb],
+        consts: [a.nh, a.nope, a.rope, a.rank, a.wide, pos0, rot, mag, nt],
+        n: nt * a.nh * a.wide,
+    )])
+    js.add("attn", [k.job(
+        self.qb,
+        st,
+        self.sc,
+        self.o2,
+        [pos0, a.nh, 1, a.wide],
+        self.kv.maxn,
+        self.att_scale,
+        nt,
+    )])
+    js.add("values", [gpu.Job(
+        p: self.ps["mla_v"],
+        bufs: [self.o2, a.vb, self.qb],
+        consts: [a.nh, a.vd, a.rank, a.wide, nt],
+        n: nt * a.nh * a.vd,
+    )])
+
+HYB_MLA_KERNELS := ["mla_kv", "mla_q", "mla_v"]
+
+HYB_MLA_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Number i of the n of x turned by position p: the halves' pairs, or (rot 2) the neighbours', first ones first; times mag.
+    static inline float mla_turn(device const float *x, device const float *inv, int i, int n, int p, int rot, float mag) \{
+        if (rot == 0) return x[i];
+        int h = n / 2;
+        int j = i < h ? i : i - h;
+        float a = x[rot == 2 ? 2 * j : j];
+        float b = x[rot == 2 ? 2 * j + 1 : j + h];
+        float an = float(p) * inv[j];
+        float cs = cos(an);
+        float sn = sin(an);
+        return mag * (i < h ? a * cs - b * sn : b * cs + a * sn);
+    }
+
+    static inline float mla_dot(device const half4 *w, device const float4 *x, int n) \{
+        float s = 0.0f;
+        for (int c = 0; c < n / 4; c++) s += dot(float4(w[c]), x[c]);
+        return s;
+    }
+
+    // A threadgroup of 256 a token: its key, the rotated part and the normed latent, and its value, the latent.
+    kernel void hyb_mla_kv(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *inv [[buffer(2)]],
+        device half *kc [[buffer(3)]], device half *vc [[buffer(4)]], constant int &rank [[buffer(5)]], constant int &rope [[buffer(6)]],
+        constant int &wide [[buffer(7)]], constant int &pos0 [[buffer(8)]], constant int &rot [[buffer(9)]],
+        constant int &magb [[buffer(10)]], constant int &epsb [[buffer(11)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        device const float *row = x + long(g) * long(rank + rope);
+        long at = long(pos0 + int(g)) * long(wide);
+        float s = 0.0f;
+        for (int i = int(t); i < rank; i += 256) s += row[i] * row[i];
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s = 0.0f;
+        for (int k = 0; k < 8; k++) s += sh[k];
+        float r = rsqrt(s / float(rank) + as_type<float>(epsb));
+        for (int i = int(t); i < wide; i += 256) \{
+            vc[at + i] = i < rank ? half(row[i] * r * w[i]) : half(0.0f);
+            int c = i - rope;
+            if (c < 0) kc[at + i] = half(mla_turn(row + rank, inv, i, rope, pos0 + int(g), rot, as_type<float>(magb)));
+            else kc[at + i] = c < rank ? half(row[c] * r * w[c]) : half(0.0f);
+        }
+    }
+
+    // A thread a number of a query head: the rotated part, then the head's other numbers through its matrix into the latent.
+    kernel void hyb_mla_q(device const float *raw [[buffer(0)]], device const half *kb [[buffer(1)]], device const float *inv [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &nope [[buffer(5)]], constant int &rope [[buffer(6)]],
+        constant int &rank [[buffer(7)]], constant int &wide [[buffer(8)]], constant int &pos0 [[buffer(9)]], constant int &rot [[buffer(10)]],
+        constant int &magb [[buffer(11)]], constant int &nt [[buffer(12)]], uint gid [[thread_position_in_grid]]) \{
+        int i = int(gid) % wide;
+        int th = int(gid) / wide;
+        if (th >= nt * nh) return;
+        device const float *row = raw + long(th) * long(nope + rope);
+        int c = i - rope;
+        float y = 0.0f;
+        if (c < 0) y = mla_turn(row + nope, inv, i, rope, pos0 + th / nh, rot, as_type<float>(magb));
+        else if (c < rank)
+            y = mla_dot((device const half4 *)(kb + (long(th % nh) * long(rank) + long(c)) * long(nope)), (device const float4 *)row, nope);
+        out[gid] = y;
+    }
+
+    // A thread a number of a head's output: its latent through the head's matrix.
+    kernel void hyb_mla_v(device const float *x [[buffer(0)]], device const half *vb [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &nh [[buffer(3)]], constant int &vd [[buffer(4)]], constant int &rank [[buffer(5)]], constant int &wide [[buffer(6)]],
+        constant int &nt [[buffer(7)]], uint gid [[thread_position_in_grid]]) \{
+        int th = int(gid) / vd;
+        if (th >= nt * nh) return;
+        int r = int(gid) % vd;
+        out[gid] = mla_dot((device const half4 *)(vb + (long(th % nh) * long(vd) + long(r)) * long(rank)),
+            (device const float4 *)(x + long(th) * long(wide)), rank);
+    }
+"""
+
+## Skipped where there is no GPU. Two tokens' keys, queries and outputs at position 5 against the sums written out: 3 heads of 8
+## numbers beside 8 rotated ones, a latent of 28, values of 4.
+@needs(fs) @test fn a_latent_attentions_kernels_are_its_definition()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    lib := dev.library(HYB_MLA_MSL)?
+    nh, nope, rope, rank, vd, wide, nt, pos0, mag := (3, 8, 8, 28, 4, 64, 2, 5, 1.25)
+    f32s := |xs List[float]| [v.to_f32().to_float() for v in xs]
+    halves := |xs List[float]| [(v * 1024.0).round() / 1024.0 for v in xs]
+    put := |xs List[float]| mla_join(dev, [mla_half_bytes(xs)])
+    near := |a float, b float| (a - b).abs() < 2e-3 * (1.0 + b.abs())
+    inv := [1.0, 0.3, 0.1, 0.03]
+    raw := f32s(q35_noise(nt * nh * (nope + rope), 3))
+    kva := f32s(q35_noise(nt * (rank + rope), 5))
+    w := f32s(q35_noise(rank, 7))
+    kb := halves(q35_noise(nh * rank * nope, 9))
+    vb := halves(q35_noise(nh * vd * rank, 11))
+    kc := hyb_zeros(dev, (pos0 + nt) * wide)?
+    vc := hyb_zeros(dev, (pos0 + nt) * wide)?
+    qo := hyb_zeros(dev, nt * nh * wide)?
+    vo := hyb_zeros(dev, nt * nh * vd)?
+    for rot in [1, 2]
+        hyb_test_run(dev, [
+            gpu.Job(
+                p: lib.pipeline(dev, "hyb_mla_kv")?,
+                bufs: [fbuf(dev, kva)?, fbuf(dev, w)?, fbuf(dev, inv)?, kc, vc],
+                consts: [rank, rope, wide, pos0, rot, fbits(mag), fbits(1e-6)],
+                n: 256 * nt,
+                tg: 256,
+            ),
+            gpu.Job(
+                p: lib.pipeline(dev, "hyb_mla_q")?,
+                bufs: [fbuf(dev, raw)?, put(kb)?, fbuf(dev, inv)?, qo],
+                consts: [nh, nope, rope, rank, wide, pos0, rot, fbits(mag), nt],
+                n: nt * nh * wide,
+            ),
+            gpu.Job(
+                p: lib.pipeline(dev, "hyb_mla_v")?,
+                bufs: [qo, put(vb)?, vo],
+                consts: [nh, vd, rank, wide, nt],
+                n: nt * nh * vd,
+            ),
+        ])?
+        ks := kc.take(2 * (pos0 + nt) * wide)
+        vs := vc.take(2 * (pos0 + nt) * wide)
+        qs := qo.read_f32(nt * nh * wide)
+        out := vo.read_f32(nt * nh * vd)
+        for t in 0..nt
+            row := kva[t * (rank + rope)..(t + 1) * (rank + rope)]
+            c := rms(row[..rank], w, 1e-6)
+            key := mla_turned(row[rank..], inv, pos0 + t, rot, mag).concat(c)
+            for i in 0..wide
+                at := 2 * ((pos0 + t) * wide + i)
+                assert(
+                    near(ks.f16_le(at), if i < key.len() then key[i] else 0.0),
+                    "key {t} {i} (rotation {rot})",
+                )
+                assert(near(vs.f16_le(at), if i < rank then c[i] else 0.0), "value {t} {i}")
+            for h in 0..nh
+                th := t * nh + h
+                q := raw[th * (nope + rope)..(th + 1) * (nope + rope)]
+                lat := [
+                    [kb[(h * rank + r) * nope + j] * q[j] for j in 0..nope].sum()
+                    for r in 0..rank
+                ]
+                query := mla_turned(q[nope..], inv, pos0 + t, rot, mag).concat(lat)
+                for i in 0..wide
+                    assert(
+                        near(qs[th * wide + i], if i < query.len() then query[i] else 0.0),
+                        "query {th} {i} (rotation {rot})",
+                    )
+                for r in 0..vd
+                    want := [vb[(h * vd + r) * rank + j] * qs[th * wide + j] for j in 0..rank].sum()
+                    assert(near(out[th * vd + r], want), "output {th} {r}")
+
+fn mla_half_bytes(xs List[float]) bytes
+    mut out := List[u8]()
+    for v in xs
+        out.push_f16_le(v)
+    bytes.from_list(out)
+
+## `x` turned by position `p`, as `hyb_mla_q` turns it.
+fn mla_turned(x List[float], inv List[float], p int, rot int, mag float) List[float]
+    n := x.len()
+    mut v := if rot == 2 then unperm(x, 1, n, n) else x
+    cs := [(f * p.to_float()).cos() * mag for f in inv]
+    sn := [(f * p.to_float()).sin() * mag for f in inv]
+    rope_part(mut v, 1, n, n, cs, sn)
+    v

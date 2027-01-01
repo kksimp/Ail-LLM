@@ -1,0 +1,466 @@
+use std.gpu
+use std.gpu.kquant
+
+# ZAYA1 (zaya.ail) on the plan of ghyb.ail: attention whose queries and keys pass two short convolutions over the positions, and
+# one expert a token, which a small router picks from an input that grows from layer to layer; its last class takes none. The
+# scan's place in the layer's state (`HybLayer.rec`) holds the raw rows of the last two positions.
+
+## A layer's own parts.
+struct HybZaya
+    ## The first convolution's two taps a channel, then its biases; the second's matrices and its biases; the keys' temperatures.
+    cw gpu.Buffer
+    grp gpu.Buffer
+    gb gpu.Buffer
+    temp gpu.Buffer
+    ## The residual's scales: of what is added, of what was there, and the bias.
+    a_hs gpu.Buffer
+    a_rs gpu.Buffer
+    a_rb gpu.Buffer
+    f_hs gpu.Buffer
+    f_rs gpu.Buffer
+    f_rb gpu.Buffer
+    ## The router's first matrix, and the rest of it one after the other (`zaya_router`).
+    r_in KMat
+    route gpu.Buffer
+    shape kquant.ExpertShape
+    gu KMat
+    down KMat
+
+pub struct HybZayaDev
+    ps Map[str, gpu.Pipeline]
+    layers List[HybZaya]
+    in_s gpu.Buffer
+    in_b gpu.Buffer
+    zeros gpu.Buffer
+    ks kquant.Experts
+    ## The router's width, its rows, and the input that goes on to the next layer.
+    rd int
+    r0 gpu.Buffer
+    st gpu.Buffer
+    ids gpu.Buffer
+    wt gpu.Buffer
+    a gpu.Buffer
+
+## Why the plan cannot run ZAYA1's layers as the file has them, or "".
+fn hyb_zaya_why(m Model, z Zaya) str
+    c := m.cfg
+    if c.hd % 32 != 0 or c.hd > 256 or c.n_kv != 2 or c.n_heads % 2 != 0
+        return "{c.n_heads} heads of {c.hd} for {c.n_kv} key heads"
+    if c.rope_mscale != 1.0
+        or c.rope_perm
+        or c.norm_ln
+        or c.att_softcap != 0.0
+        or not c.ban_ids.is_empty()
+        or c.ban_to > c.ban_from
+        return "its norms' or attention's options are not the plan's"
+    if z.n_exp >= 64
+        return "{z.n_exp} experts"
+    for i, l in m.layers.enumerate()
+        w := z.layers[i]
+        rd := w.r_in.rows
+        if rd % 32 != 0
+            or rd > 512
+            or w.fc1.rows != rd
+            or w.fc1.cols != rd
+            or w.fc2.rows != rd
+            or w.fc2.cols != rd
+            or w.r_out.cols != rd
+            or w.r_out.rows != z.n_exp + 1
+            or w.pb.len() != z.n_exp + 1
+            or rd != z.layers[0].r_in.rows
+            return "a router of {rd} numbers"
+        if l.v.rows != 2 * c.hd or l.swa
+            return "a layer's values are not the plan's"
+        if [l.q, l.k, l.v, l.o, w.gu, w.down].any(|q| not q.bias.is_empty())
+            return "a matrix has a bias"
+        if w.gu.fmt != z.layers[0].gu.fmt and not is_kfmt(w.gu.fmt)
+            return "experts in {fmt_name(w.gu.fmt)}"
+    ""
+
+## The numbers of the router after its first matrix: that one's bias, what the carried input is scaled by, the norm's weights, the
+## two square matrices each with its bias, the classes' matrix and bias, and the classes' bias for the pick.
+fn zaya_router(m Model, w ZyLayer) List[float]
+    rd := w.r_in.rows
+    or0 := |v List[float], n int| if v.is_empty() then [0.0 for _i in 0..n] else v
+    mut out := or0(w.r_in.bias, rd)
+    out.extend(or0(w.eda, rd))
+    out.extend(w.rn)
+    for q in [w.fc1, w.fc2, w.r_out]
+        for r in 0..q.rows
+            out.extend(dequant_row(m.d, q, m.bf, r))
+        out.extend(or0(q.bias, q.rows))
+    out.extend(w.pb)
+    out
+
+## ZAYA1's parts on the device, for passes of `tm` tokens; none for other models.
+fn hyb_zaya(dev gpu.Device, m Model, tm int) HybZayaDev? ! Fail
+    z := m.zaya else return none
+    c := m.cfg
+    rd := z.layers[0].r_in.rows
+    lib := dev.library("#define ZY_HD {c.hd}\n#define ZY_RD {rd}\n{HYB_ZAYA_MSL}") else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["qk", "keep", "res", "route"]
+        ps[e] = lib.pipeline(dev, "zy_{e}") else err
+            return Fail(msg: "zy_{e}: {err}")
+    mut layers := List[HybZaya]()
+    mut fmts := List[int]()
+    for w in z.layers
+        gu := kmat(dev, m, [w.gu], true)?
+        down := kmat(dev, m, [w.down], true)?
+        for q in [gu, down]
+            if not fmts.contains(q.parts[0].fmt)
+                fmts.push(q.parts[0].fmt)
+        layers.push(HybZaya(
+            cw: fbuf(dev, w.cw.concat(w.cb))?,
+            grp: fbuf(dev, w.grp)?,
+            gb: fbuf(dev, w.gb)?,
+            temp: fbuf(dev, w.temp)?,
+            a_hs: fbuf(dev, w.a_hs)?,
+            a_rs: fbuf(dev, w.a_rs)?,
+            a_rb: fbuf(dev, w.a_rb)?,
+            f_hs: fbuf(dev, w.f_hs)?,
+            f_rs: fbuf(dev, w.f_rs)?,
+            f_rb: fbuf(dev, w.f_rb)?,
+            r_in: kmat(dev, m, [w.r_in], true)?,
+            route: fbuf(dev, zaya_router(m, w))?,
+            shape: kquant.ExpertShape(
+                n: z.n_exp,
+                used: 1,
+                dim: c.dim,
+                ffn: z.ffe,
+                stride: 2 * z.ffe,
+                uoff: z.ffe,
+            ),
+            gu: gu,
+            down: down,
+        ))
+    ks := kquant.open_experts(dev, fmts) else err
+        return hyb_fail(err)
+    HybZayaDev(
+        ps: ps,
+        layers: layers,
+        in_s: fbuf(dev, z.in_s)?,
+        in_b: fbuf(dev, [z.in_b[i] * z.in_s[i] for i in 0..c.dim])?,
+        zeros: hyb_zeros(dev, c.dim)?,
+        ks: ks,
+        rd: rd,
+        r0: hyb_zeros(dev, tm * rd)?,
+        st: hyb_zeros(dev, tm * rd)?,
+        ids: hyb_zeros(dev, tm)?,
+        wt: hyb_zeros(dev, tm)?,
+        a: hyb_zeros(dev, tm * z.ffe)?,
+    )
+
+## x = y hs + x rs + rb, number by number.
+fn HybDev.zaya_res(
+    self,
+    z HybZayaDev,
+    y gpu.Buffer,
+    hs gpu.Buffer,
+    rs gpu.Buffer,
+    rb gpu.Buffer,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: z.ps["res"],
+        bufs: [self.x, y, hs, rs, rb],
+        consts: [self.dim, nt * self.dim],
+        n: nt * self.dim,
+    )
+
+## Layer `li` of `nt` tokens at positions `pos0` on.
+fn HybDev.zaya_layer(self, z HybZayaDev, li int, pos0 int, nt int, mut js HybJobs)
+    l := self.layers[li]
+    w := z.layers[li]
+    qkv := l.qkv else return
+    o := l.o else return
+    ln2 := l.ln2 else return
+    rec := l.rec else return
+    kv := self.kv.at.get(li) else return
+    rs := qkv.rows
+    js.add("norm", [self.norm(self.x, 0, l.ln, self.h, nt)])
+    js.add("att in", self.kp.prod(qkv, self.h, 0, self.raw, rs, nt, false, false))
+    js.add("prep", [gpu.Job(
+        p: z.ps["qk"],
+        bufs: [self.raw, rec.s0, w.cw, w.grp, w.gb, w.temp, self.inv, self.qb, kv.s0, kv.s1],
+        consts: [rs, self.nh, self.nkv, pos0, l.nr],
+        n: nt * (self.nh + self.nkv) * self.hd,
+        tg: self.hd,
+    )])
+    js.add("keep", [gpu.Job(p: z.ps["keep"], bufs: [self.raw, rec.s0], consts: [rs, nt], n: rs)])
+    js.add("attn", [self.att_main(kv, pos0, nt)])
+    js.add("att out", self.kp.prod(o, self.o2, 0, self.y, self.dim, nt, false, false))
+    js.add("add", [self.zaya_res(z, self.y, w.a_hs, w.a_rs, w.a_rb, nt)])
+    js.add("norm", [self.norm(self.x, 0, ln2, self.h, nt)])
+    js.add("router", self.kp.prod(w.r_in, self.h, 0, z.r0, z.rd, nt, false, false))
+    js.add("router", [gpu.Job(
+        p: z.ps["route"],
+        bufs: [z.r0, z.st, w.route, z.ids, z.wt],
+        consts: [w.shape.n, if li == 0 then 0 else 1, fbits(self.eps)],
+        n: nt * 256,
+        tg: 256,
+    )])
+    g := w.gu.parts[0]
+    d := w.down.parts[0]
+    no := self.ones
+    js.add("experts", [
+        z.ks.gu_job(w.shape, g.fmt, g.w, g.w, self.h, z.ids, z.a, no, no, false, nt),
+        z.ks.down_job(w.shape, d.fmt, d.w, z.a, z.ids, z.wt, self.y, no, false, nt),
+    ])
+    js.add("add", [self.zaya_res(z, self.y, w.f_hs, w.f_rs, w.f_rb, nt)])
+
+HYB_ZAYA_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // A head of a token, a threadgroup of a lane a number. The raw rows (rs numbers: nh heads of queries, nkv of keys, two of
+    // values) of the two positions before the pass are in st, the older first. A channel's convolution of two taps (cw), a head's
+    // matrices over its results at the last position and this one (grp, gb), the raw heads' residual, a norm to the root of the
+    // head's width (times temp for a key), and the rotation of the first nr numbers. Of the values the first key head takes this
+    // position's first half, the second the last one's second half.
+    kernel void zy_qk(device const float *raw [[buffer(0)]], device const float *st [[buffer(1)]], device const float *cw [[buffer(2)]],
+        device const float *grp [[buffer(3)]], device const float *gb [[buffer(4)]], device const float *temp [[buffer(5)]],
+        device const float *inv [[buffer(6)]], device float *qo [[buffer(7)]], device half *kc [[buffer(8)]],
+        device half *vc [[buffer(9)]], constant int &rs [[buffer(10)]], constant int &nh [[buffer(11)]],
+        constant int &nkv [[buffer(12)]], constant int &pos0 [[buffer(13)]], constant int &nr [[buffer(14)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float yp[ZY_HD];
+        threadgroup float yc[ZY_HD];
+        threadgroup float sh[8];
+        int ng = nh + nkv;
+        int tt = int(gid) / ng;
+        int g = int(gid) % ng;
+        int i = int(t);
+        int at = g * ZY_HD + i;
+        int nqk = ng * ZY_HD;
+        device const float *r2 = raw + long(tt) * long(rs);
+        float x0 = tt > 1 ? r2[long(at) - 2 * long(rs)] : st[tt * rs + at];
+        float x1 = tt > 0 ? r2[long(at) - long(rs)] : st[rs + at];
+        float x2 = r2[at];
+        float b = cw[2 * nqk + at];
+        yp[i] = cw[2 * at] * x0 + cw[2 * at + 1] * x1 + b;
+        yc[i] = cw[2 * at] * x1 + cw[2 * at + 1] * x2 + b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const float *m0 = grp + long(g * ZY_HD + i) * long(ZY_HD);
+        device const float *m1 = m0 + long(ng * ZY_HD) * long(ZY_HD);
+        float s = gb[at];
+        for (int j = 0; j < ZY_HD; j++) s += m0[j] * yp[j] + m1[j] * yc[j];
+        bool isq = g < nh;
+        int rep = nh / nkv;
+        if (isq) s += 0.5f * (x2 + r2[(nh + g / rep) * ZY_HD + i]);
+        else \{
+            float mean = 0.0f;
+            for (int r = 0; r < rep; r++) mean += 0.5f * (r2[((g - nh) * rep + r) * ZY_HD + i] + x2);
+            s += mean / float(rep);
+        }
+        sh[sg] = simd_sum(s * s);
+        yc[i] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < ZY_HD / 32; k++) a += sh[k];
+        float f = sqrt(float(ZY_HD)) / max(sqrt(a), 1e-6f);
+        if (!isq) f *= temp[g - nh];
+        float y = s;
+        if (i < nr) \{
+            int h2 = nr / 2;
+            bool low = i < h2;
+            int k = low ? i : i - h2;
+            float z = yc[low ? i + h2 : k];
+            float an = float(pos0 + tt) * inv[k];
+            y = low ? y * cos(an) - z * sin(an) : y * cos(an) + z * sin(an);
+        }
+        y *= f;
+        if (isq) \{ qo[(long(tt) * long(nh) + long(g)) * long(ZY_HD) + long(i)] = y; return; }
+        int kh = g - nh;
+        long c = (long(pos0 + tt) * long(nkv) + long(kh)) * long(ZY_HD) + long(i);
+        kc[c] = half(y);
+        vc[c] = half(kh == 0 ? r2[nqk + i] : tt > 0 ? r2[long(nqk + ZY_HD + i) - long(rs)] : st[rs + nqk + ZY_HD + i]);
+    }
+
+    // st = the raw rows of the last two positions.
+    kernel void zy_keep(device const float *raw [[buffer(0)]], device float *st [[buffer(1)]], constant int &rs [[buffer(2)]],
+        constant int &nt [[buffer(3)]], uint t [[thread_position_in_grid]]) \{
+        int i = int(t);
+        if (i >= rs) return;
+        st[i] = nt > 1 ? raw[long(nt - 2) * long(rs) + long(i)] : st[rs + i];
+        st[rs + i] = raw[long(nt - 1) * long(rs) + long(i)];
+    }
+
+    kernel void zy_res(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *hs [[buffer(2)]],
+        device const float *rs [[buffer(3)]], device const float *rb [[buffer(4)]], constant int &dim [[buffer(5)]],
+        constant int &n [[buffer(6)]], uint t [[thread_position_in_grid]]) \{
+        int i = int(t);
+        if (i >= n) return;
+        int j = i % dim;
+        x[i] = y[i] * hs[j] + x[i] * rs[j] + rb[j];
+    }
+
+    // GELU by the error function (Abramowitz and Stegun 7.1.26 is too coarse: a series below 2, a continued fraction above).
+    static inline float zy_gelu(float x) \{
+        float a = fabs(x) * 0.70710678f;
+        float e;
+        if (a < 2.0f) \{
+            float q = a * a;
+            float term = a;
+            float sum = a;
+            for (int k = 1; k < 24; k++) \{ term *= -q / float(k); sum += term / float(2 * k + 1); }
+            e = 1.0f - 1.1283791671f * sum;
+        } else if (a < 9.0f) \{
+            float c = a;
+            for (int k = 12; k > 0; k--) c = a + 0.5f * float(k) / c;
+            e = exp(-a * a) * 0.5641895835f / c;
+        } else e = 0.0f;
+        return x > 0.0f ? x - 0.5f * x * e : 0.5f * x * e;
+    }
+
+    // A token a threadgroup of 256: the router's input (r0 and its bias, and what the layers before handed on times e), which goes
+    // on in st, through a norm and two GELU layers to the classes; the class with the largest probability and bias is the expert
+    // (ids) with its probability as the weight (wt), 0 where the class is the last, which takes none.
+    kernel void zy_route(device const float *r0 [[buffer(0)]], device float *st [[buffer(1)]], device const float *w [[buffer(2)]],
+        device int *ids [[buffer(3)]], device float *wt [[buffer(4)]], constant int &n [[buffer(5)]], constant int &more [[buffer(6)]],
+        constant int &epsb [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float a[ZY_RD];
+        threadgroup float b[ZY_RD];
+        threadgroup float sh[8];
+        long o = long(g) * long(ZY_RD);
+        float s = 0.0f;
+        for (int i = int(t); i < ZY_RD; i += 256) \{
+            float v = r0[o + i] + w[i];
+            if (more != 0) v += st[o + i] * w[ZY_RD + i];
+            st[o + i] = v;
+            s += v * v;
+        }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s = 0.0f;
+        for (int k = 0; k < 8; k++) s += sh[k];
+        float r = rsqrt(s / float(ZY_RD) + as_type<float>(epsb));
+        for (int i = int(t); i < ZY_RD; i += 256) a[i] = st[o + i] * r * w[2 * ZY_RD + i];
+        device const float *m = w + 3 * ZY_RD;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(t); i < ZY_RD; i += 256) \{
+            float v = m[ZY_RD * ZY_RD + i];
+            for (int j = 0; j < ZY_RD; j++) v += m[i * ZY_RD + j] * a[j];
+            b[i] = zy_gelu(v);
+        }
+        m += ZY_RD * ZY_RD + ZY_RD;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(t); i < ZY_RD; i += 256) \{
+            float v = m[ZY_RD * ZY_RD + i];
+            for (int j = 0; j < ZY_RD; j++) v += m[i * ZY_RD + j] * b[j];
+            a[i] = zy_gelu(v);
+        }
+        m += ZY_RD * ZY_RD + ZY_RD;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int nc = n + 1;
+        if (int(t) < nc) \{
+            float v = m[nc * ZY_RD + int(t)];
+            for (int j = 0; j < ZY_RD; j++) v += m[int(t) * ZY_RD + j] * a[j];
+            b[t] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t != 0) return;
+        device const float *pb = m + nc * ZY_RD + nc;
+        float top = b[0];
+        for (int e = 1; e < nc; e++) top = max(top, b[e]);
+        float all = 0.0f;
+        for (int e = 0; e < nc; e++) \{ b[e] = exp(b[e] - top); all += b[e]; }
+        int best = 0;
+        for (int e = 1; e < nc; e++)
+            if (b[e] / all + pb[e] > b[best] / all + pb[best]) best = e;
+        ids[g] = best == n ? 0 : best;
+        wt[g] = best == n ? 0.0f : b[best] / all;
+    }
+"""
+
+## Skipped where there is no GPU. A pass and the steps after it against `zy_qkv_of`, the convolutions' rows across the seam.
+@needs(fs) @test fn convolved_heads_are_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    hd := 32
+    nh := 4
+    ng := nh + 2
+    rs := (ng + 2) * hd
+    m := test_model32s(hd * nh, 1, nh, 2, 128, 96, false)
+    mut c := m.cfg
+    c.hd = hd
+    c.n_kv = 2
+    c.n_rot = hd
+    w := test_zy_layer(ng, hd)
+    lib := dev.library("#define ZY_HD {hd}\n#define ZY_RD 32\n{HYB_ZAYA_MSL}")?
+    qk := lib.pipeline(dev, "zy_qk")?
+    keep := lib.pipeline(dev, "zy_keep")?
+    inv := [0.5 / (i + 1).to_float() for i in 0..hd / 2]
+    st := hyb_zeros(dev, 2 * rs)?
+    kc := hyb_zeros(dev, 8 * hd)?
+    vc := hyb_zeros(dev, 8 * hd)?
+    bufs := [
+        fbuf(dev, w.cw.concat(w.cb))?,
+        fbuf(dev, w.grp)?,
+        fbuf(dev, w.gb)?,
+        fbuf(dev, w.temp)?,
+        fbuf(dev, inv)?,
+    ]
+    all := q35_noise(6 * rs, 21)
+    nqk := ng * hd
+    mut hist := List[float]()
+    mut pos := 0
+    for nt in [1, 3, 1, 1]
+        raw := fbuf(dev, all[pos * rs..(pos + nt) * rs])?
+        qo := hyb_zeros(dev, nt * nh * hd)?
+        hyb_test_run(dev, [
+            gpu.Job(
+                p: qk,
+                bufs: [raw, st].concat(bufs).concat([qo, kc, vc]),
+                consts: [rs, nh, 2, pos, hd],
+                n: nt * ng * hd,
+                tg: hd,
+            ),
+            gpu.Job(p: keep, bufs: [raw, st], consts: [rs, nt], n: rs),
+        ])?
+        got := qo.read_f32(nt * nh * hd)
+        for t in 0..nt
+            p := pos + t
+            row := all[p * rs..(p + 1) * rs]
+            hist.extend(row[..nqk])
+            hist.extend(row[nqk + hd..rs])
+            cs := [(p.to_float() * f).cos() for f in inv]
+            sn := [(p.to_float() * f).sin() for f in inv]
+            want := zy_qkv_of(c, w, hist, p, row[..nqk], row[nqk..rs], cs, sn)
+            far := q35_far(want[0], got[t * nh * hd..(t + 1) * nh * hd])
+            assert(far < 1e-4, "queries of position {p}: {far}")
+        pos += nt
+
+fn test_zy_layer(ng int, hd int) ZyLayer
+    n := ng * hd
+    q := test_model32s(64, 1, 4, 2, 128, 96, false).layers[0].up
+    ZyLayer(
+        cw: q35_noise(2 * n, 1),
+        cb: q35_noise(n, 2),
+        grp: q35_noise(2 * n * hd, 3),
+        gb: q35_noise(n, 4),
+        temp: [0.7, 1.3],
+        a_hs: [],
+        a_rs: [],
+        a_rb: [],
+        f_hs: [],
+        f_rs: [],
+        f_rb: [],
+        r_in: q,
+        eda: [],
+        rn: [],
+        fc1: q,
+        fc2: q,
+        r_out: q,
+        pb: [],
+        gu: q,
+        gu_dt: "Q4_K",
+        down: q,
+        down_dt: "Q4_K",
+    )
