@@ -33,6 +33,34 @@ default on NVIDIA) or Vulkan (`$env:AIL_GPU='vulkan'`); `--gpu-token stdh` is th
 ./run.sh replay                                  # the f32 token's and prompt blocks' plans through AIL's kernels as C++ (any host)
 ```
 
+### What runs when you name no mode
+
+A prompt on the command line and `serve` start each model with the fastest settings measured whose answers are as good
+(`src/llm/auto.ail`):
+
+| Machine | Model | Runs as |
+|---|---|---|
+| Mac | Qwen 3.5 | `--gpu-token q35` |
+| Mac | Dory 2.0 | `--gpu-token dory` |
+| Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
+| Mac | mixtures of experts | the CPU, which generates more than twice as fast as the GPU forms ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
+| Mac | weights over 60% of the machine's memory | the CPU, which also runs files larger than memory; the GPU forms were never tried there |
+| Windows, Linux | all | the CPU |
+
+On the CPU a GGUF file runs with `--act 8`, which loses what llama.cpp loses ([QUALITY.md](QUALITY.md)); an MLX directory
+runs in the exact mode. On Windows and Linux the GPU forms are experimental and have to be asked for.
+
+- A request longer than the GPU's cache (4,096 positions with `stdh`; `--gpu-ctx`) runs on the CPU as in the last row.
+- `--act exact` and `--gpu-token off` give the exact CPU mode, whose numbers are the reference's. The rest of this page and
+  the measurements call that one the default mode, which it was until 2026-12-31. `AIL_LLM_AUTO=0` turns the picking off;
+  the checks under `tools/` set it.
+- A flag that belongs to the CPU's path (`--gate`, `--check-guided`, `--kv`, `--act`, `--q6`, `--helper`, drafts, cache and
+  memo files, `--logits`, `--stepwise`, `--full-head`, `--bf16-fold`) keeps the run there. `--gpu-token auto` picks the GPU
+  form all the same.
+- Cache and memo files, `--logits`, `--stepwise`, `--full-head`, `--q6` and `--bf16-fold` keep the exact activations too
+  unless `--act 8` is given.
+- `kernels`, `batch`, `perplexity`, `picks`, the embedding models and the music commands keep their own defaults.
+
 `run.sh` leaves `AIL_THREADS` alone: on macOS AIL's pool stays on the performance cores by itself.
 With neither `AIL_THREADS` nor `--threads` set, ail-llm caps the pool at the physical cores
 (`task.cores_physical()`) when a core runs two threads: a token is bound by memory bandwidth, and
@@ -281,7 +309,7 @@ small random models (about 280 tree passes, a branch chosen in about 100), and t
 
 **`--gpu-ctx N`** (with any `--gpu-token` form, also for `serve`; `AIL_LLM_GPU_CTX=N` when the
 flag is not given, which `kernels` reads too) sets the positions the device cache holds: 4096
-by default. A prompt plus its output (`-n`) longer than the cache runs on the CPU's exact path,
+by default. A prompt plus its output (`-n`) longer than the cache runs on the CPU,
 and a line says so. N is rounded up to a multiple of 64 (std.gpu.token's 128-bit attention sum
 takes only such a cache) and refused, before anything goes to the device, below 1 or past the
 context the model was trained for when its file gives one (config.json

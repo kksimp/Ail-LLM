@@ -66,9 +66,9 @@ begin with is `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` (1.1 GB) from
 On Windows write `.\ail-llm.exe` in place of `./ail-llm`.
 
 ```sh
-./ail-llm model.gguf "Write a haiku about rain" --chat                      # on the CPU
-./ail-llm model.gguf "Write a haiku about rain" --chat --act 8              # on the CPU, faster, slightly rounded
-./ail-llm model.gguf "Write a haiku about rain" --chat --gpu-token stdh     # on the GPU
+./ail-llm model.gguf "Write a haiku about rain" --chat                      # the fastest settings for the model
+./ail-llm model.gguf "Write a haiku about rain" --chat --gpu-token off --act exact  # the CPU's exact mode, slower
+./ail-llm model.gguf "Write a haiku about rain" --chat --gpu-token stdh     # on the GPU of a Windows or Linux computer
 ./ail-llm serve model.gguf --http 127.0.0.1:8080                            # a server for other programs
 ./ail-llm info model.gguf                                                   # whether this build runs a model
 ```
@@ -76,8 +76,8 @@ On Windows write `.\ail-llm.exe` in place of `./ail-llm`.
 The server answers `/v1/chat/completions` and `/v1/completions`, so programs that speak the OpenAI API can use it at
 `http://127.0.0.1:8080/v1`. Keep it on `127.0.0.1` unless you want other computers to reach it.
 
-`-n 500` sets how many tokens an answer may have. Not every model runs on the GPU yet: without `--gpu-token` any
-supported one runs on the CPU.
+`-n 500` sets how many tokens an answer may have. On a Mac most models run on the GPU; on
+Windows and Linux they run on the CPU unless you ask for the GPU, which is experimental there.
 
 ## More
 

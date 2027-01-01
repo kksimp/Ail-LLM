@@ -24,6 +24,10 @@ import subprocess
 import sys
 import time
 
+import os
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 PROMPT = "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n"
 OTHER = "fn main() {\n    let xs = vec![3, 1, 2];\n"
 

@@ -24,6 +24,9 @@ import sys
 import time
 import urllib.request
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = 8099
 TEMPLATES = {

@@ -4,7 +4,7 @@ What a quantized file loses against its full-precision model, and what each CPU 
 the same files. Each cell is the mean KL divergence from the full-precision model's predictions (lower is better, 0 is
 the same model) and how often the likeliest token is the same one, in percent (higher is better).
 
-In short: on GGUF files `--act 8` loses what llama.cpp loses, at most 3% more on every file here, and the default
+In short: on GGUF files `--act 8`, how they run on the CPU unless you say otherwise, loses what llama.cpp loses, at most 3% more on every file here, and the exact
 mode less than both: a third of it on some Q8_0 files. `--q6 fast` gives `--act 8`'s numbers. Two places lose more than they need to: the 8-bit
 cache on files of 5 bits and up, and `--act 8` on 8-bit MLX files (last section).
 
@@ -35,9 +35,9 @@ The files without a model name are Qwen2.5 1.5B. 8 chunks, 2,040 predictions a c
 
 `--act 8 --q6 fast` equals the `--act 8` column in every digit shown on the files that have it (the K-quants).
 
-The default mode is slower to score, so it was run on the first 4 chunks, and the other two columns are cut to the same:
+The exact mode is slower to score, so it was run on the first 4 chunks, and the other two columns are cut to the same:
 
-| file | llama.cpp | exact (the default) | `--act 8` |
+| file | llama.cpp | exact | `--act 8` |
 |---|---|---|---|
 | Q8_0 | 0.0010 / 97.9 | 0.0003 / 98.9 | 0.0009 / 98.5 |
 | Q6_K | 0.0065 / 95.2 | 0.0032 / 96.6 | 0.0067 / 95.3 |
@@ -73,7 +73,7 @@ Qwen2.5 1.5B again, groups of 64, converted from the full-precision weights by m
 
 On the first 4 chunks:
 
-| file | exact (the default) | `--act 8` |
+| file | exact | `--act 8` |
 |---|---|---|
 | MLX 8-bit | 0.0005 / 98.5 | 0.0036 / 95.8 |
 | MLX 6-bit | 0.0050 / 95.4 | 0.0068 / 95.6 |
@@ -105,7 +105,7 @@ codes sat far from it; they now load nearer to it, with the same weights (`src/l
   Hadamard matrix first, which spreads a head's few large numbers over all of them and leaves every product as it was.
   With half-precision keys and 8-bit values (`AIL_LLM_KV8=kf16`) the loss was 0.0001. Below 5 bits the file's own loss hides it.
 - **`--act 8` on 8-bit MLX files.** A weight is read as two 4-bit halves, whose inputs `x` and `16x` share one 8-bit scale, so the
-  low half's input keeps 4 bits. The result is still better than Q6_K's. The default mode, or a Q8_0 GGUF file, has no such loss.
+  low half's input keeps 4 bits. The result is still better than Q6_K's. The exact mode, or a Q8_0 GGUF file, has no such loss.
 
 ## How to repeat it
 

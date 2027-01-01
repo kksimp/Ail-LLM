@@ -30,6 +30,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ahead import free_port  # noqa: E402
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 PROMPTS = [
     "Write a Python function that checks whether a string is a palindrome.",
     "Write a Rust function that returns the n-th Fibonacci number.",

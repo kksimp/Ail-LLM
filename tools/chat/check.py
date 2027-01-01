@@ -44,6 +44,9 @@ jinja2 = need("jinja2", "jinja2")
 from jinja2.sandbox import ImmutableSandboxedEnvironment  # noqa: E402
 from jinja2.ext import loopcontrols  # noqa: E402
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 
 def hf_env():
     """jinja2 as transformers' _compile_jinja_template sets it up."""

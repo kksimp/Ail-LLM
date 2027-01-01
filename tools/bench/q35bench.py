@@ -8,6 +8,9 @@ The prompt is a lyric-polish chat (tools/bench/q35-prompt.txt) rendered by the m
 """
 import json, os, re, subprocess, sys, time
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 def main():
     args = sys.argv[1:]
     n = 128

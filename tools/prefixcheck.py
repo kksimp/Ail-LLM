@@ -26,6 +26,9 @@
 # Without MODEL: the tiny samebits model (attention only, format 1).
 import json, os, subprocess, sys, tempfile
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 

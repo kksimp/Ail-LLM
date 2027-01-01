@@ -25,6 +25,9 @@ import subprocess
 import sys
 import time
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 
 def requests(text, chars):
     rng = random.Random(7)

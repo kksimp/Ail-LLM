@@ -19,6 +19,8 @@
 #       0.25); the GPU's f32 rounding may pick the other one there, and the rest of that
 #       generation is not compared. Prints "all within margin".
 set -euo pipefail
+# The exact mode where a run names none (src/llm/auto.ail).
+export AIL_LLM_AUTO="${AIL_LLM_AUTO:-0}"
 cd "$(dirname "$0")/.."
 model="${1:?usage: tools/check.sh MODEL_DIR [--accel]}"
 bin=build/ail-llm

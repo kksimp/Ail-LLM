@@ -32,6 +32,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gguf_file as gf  # noqa: E402
 
+# The exact mode where a run names none (src/llm/auto.ail).
+os.environ.setdefault("AIL_LLM_AUTO", "0")
+
 TIME = 30
 HEALTH = 5
 MEM = 3 << 29

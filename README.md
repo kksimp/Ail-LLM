@@ -96,8 +96,7 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 with them. From a source checkout:
 
 ```sh
-./run.sh MODEL_DIR "Write hello world in AIL" --chat                    # CPU
-./run.sh MODEL_DIR "Write hello world in AIL" --chat --gpu-token stdh   # GPU (Metal)
+./run.sh MODEL_DIR "Write hello world in AIL" --chat                    # the GPU on a Mac, else the CPU
 ./run.sh model.gguf "Write hello world in AIL" --chat                   # a GGUF file
 ./run.sh serve MODEL_DIR --http 127.0.0.1:8080                          # HTTP server
 ./run.sh chat                                                           # chat window (docs/CHAT.md)
