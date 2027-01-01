@@ -90,7 +90,7 @@ A prompt on the command line and `serve` start each model with the fastest setti
 |---|---|---|
 | Mac | Qwen 3.5 | `--gpu-token q35` |
 | Mac | Dory 2.0 | `--gpu-token dory` |
-| Mac | RWKV 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H | `--gpu-token hyb` |
+| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H | `--gpu-token hyb` |
 | Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | mixtures of experts | the CPU, which generates more than twice as fast as the GPU forms ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
 | Mac | weights over 60% of the machine's memory | the CPU, which also runs files larger than memory; the GPU forms were never tried there |
@@ -2590,11 +2590,11 @@ Where a pass costs more than it brings, the self-check turns the blocks off.
 ## Recurrent and hybrid models on the GPU
 
 `--gpu-token hyb` (`stdf` and `stdh` mean the same for these models) runs whole tokens and prompts of up to 256 tokens a pass
-on the GPU (`src/llm/ghyb.ail`, `src/llm/ghyb_rwkv.ail`): Mamba, Falcon Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2,
-Nemotron-H, RWKV 7 and ARWKV 7, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2). What a layer has follows from the file. The recurrent states are in single precision and read and
+on the GPU (`src/llm/ghyb.ail`, `src/llm/ghyb_rwkv.ail`, `src/llm/ghyb_rwkv6.ail`): Mamba, Falcon Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2,
+Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2). What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
-[ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). RWKV 6, PLaMo 2's mixer, latent attention, biased
+[ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention, biased
 matrices and plain MLPs other than a squared ReLU stay on the CPU, which says why. It needs SIMD groups of 32 lanes and heads
 of 32, 64, 128 or 256 numbers.
 
@@ -4152,7 +4152,7 @@ src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed att
 src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/gdory.ail      Dory 2.0's whole-token GPU plan (`--gpu-token dory`)
-src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (`--gpu-token hyb`); RWKV 7 in ghyb_rwkv.ail, experts in ghyb_moe.ail
+src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (`--gpu-token hyb`); RWKV in ghyb_rwkv.ail and ghyb_rwkv6.ail, experts in ghyb_moe.ail
 src/llm/gkprod.ail     the matrix products of gdory.ail's and ghyb.ail's plans, in the file's GGUF blocks
 src/llm/gown.ail       what gq35.ail's, gdory.ail's and ghyb.ail's plans have in common: states, caches, prompts' starts
 src/llm/dory2.ail      Dory 2.0: Gated DeltaProducts, attention and MLPs, the middle layers looped under a condition (`dory2`)

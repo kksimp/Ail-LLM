@@ -942,7 +942,7 @@ correctness only), greedy tokens against the CPU's exact mode after a prompt of 
 | RWKV-v7 World 191M | `rwkv7` | Q4_K_M | yes, both |
 | ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, both |
 | Mamba-2 130M | `mamba2` | Q8_0 | yes, both |
-| made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
+| made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, `rwkv6`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
 
 `tools/hybcheck.py` compares a model with the CPU on a short prompt, one longer than a pass, four follow-up requests to
 `serve`, and (`--long`) a prompt past the first 4,096 positions.

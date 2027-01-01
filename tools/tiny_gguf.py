@@ -213,6 +213,8 @@ def main():
         return encoder(arch, out, vocab_from, seed)
     if arch in ("rwkv7", "arwkv7"):
         return rwkv7(arch, out, vocab_from, seed)
+    if arch == "rwkv6":
+        return rwkv6(out, vocab_from, seed)
     if arch in ("nemotron_h", "falcon_mamba", "granitehybrid", "lfm2moe"):
         return mambas(arch, out, vocab_from, seed)
     if arch == "sensenova_loop":
@@ -789,6 +791,37 @@ def rwkv7(arch, out, vocab_from, seed):
             f.t(f"{p}.channel_mix_lerp_k.weight", 1, 1, dim)
             f.t(f"{p}.channel_mix_key.weight", ffn, dim)
             f.t(f"{p}.channel_mix_value.weight", dim, ffn)
+    f.end()
+
+
+def rwkv6(out, vocab_from, seed):
+    """RWKV 6: 3 layers, 64 wide, heads of 32, LoRAs of 8, the residual halved after every second layer. VOCAB_FROM is an RWKV file."""
+    f = Tiny("rwkv6", out, vocab_from, seed)
+    dim, r, ffn = 64, 8, 96
+    f.k(context_length=32768, embedding_length=dim, block_count=3, attention__layer_norm_epsilon=1e-5, wkv__head_size=32,
+        rescale_every_n_layers=2, time_mix_extra_dim=r, time_decay_extra_dim=r, feed_forward_length=ffn, attention__head_count=0)
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output.weight", f.vocab, dim)
+    for name in ("token_embd_norm", "output_norm"):
+        f.t(f"{name}.weight", dim, one=True)
+        f.t(f"{name}.bias", dim)
+    for i in range(3):
+        p = f"blk.{i}"
+        for name in ("attn_norm", "attn_norm_2", "time_mix_ln"):
+            f.t(f"{p}.{name}.weight", dim, one=True)
+            f.t(f"{p}.{name}.bias", dim)
+        for name in ("time_mix_lerp_x", "channel_mix_lerp_k", "channel_mix_lerp_r", "time_mix_first", "time_mix_decay"):
+            f.t(f"{p}.{name}.weight", dim, one=True)
+        f.t(f"{p}.time_mix_lerp_fused.weight", 5 * dim, one=True)
+        f.t(f"{p}.time_mix_w1.weight", 5 * r, dim)
+        f.t(f"{p}.time_mix_w2.weight", 5, dim, r)
+        f.t(f"{p}.time_mix_decay_w1.weight", r, dim)
+        f.t(f"{p}.time_mix_decay_w2.weight", dim, r)
+        for name in ("key", "value", "receptance", "gate", "output"):
+            f.t(f"{p}.time_mix_{name}.weight", dim, dim)
+        f.t(f"{p}.channel_mix_key.weight", ffn, dim)
+        f.t(f"{p}.channel_mix_value.weight", dim, ffn)
+        f.t(f"{p}.channel_mix_receptance.weight", dim, dim)
     f.end()
 
 
