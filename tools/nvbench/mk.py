@@ -49,3 +49,31 @@ r('            if (k1 < cols) {','            if (k1 < (AB_G ? 32 : cols)) {')
 r('                for (int i = 0; i < NV_NI; i++) {\n                    NV_LDA','                for (int i = 0; i < (AB_M ? 0 : NV_NI); i++) {\n                    NV_LDA')
 r('        // the results, each','        if (ab.x == half(7.0f) && ab.y + ab.z + ab.w == half(5.0f)) out[0] = NV_OT(ab.x);\n        // the results, each')
 open('abl3.metal','w').write(H0+g)
+open('four.metal','w').write(H0+open('four.body').read())
+# the app's product with the scales worked out a step later than they are loaded, so that no step waits for memory
+g=d0['GNV_GEMM_MSL']
+r('    float fas[NV_J];\n    float fbs[NV_J];' if '\n    float fas' in g else '        float fas[NV_J];\n        float fbs[NV_J];','        uint rs[NV_J];\n        ushort rt[NV_J];\n        ushort rd[NV_J];\n        ushort rm[NV_J];')
+r('''                    float fa = fas[j];
+                    float fb = fbs[j];
+''','''    #if NV_F == 4
+                    float fa = nv_h(rd[j]) * float((rs[j] >> (6u * e)) & 63u) * 16.0f;
+                    float fb = -fa - nv_h(rm[j]) * float((((rs[j] >> 24) | (uint(rt[j]) << 8)) >> (6u * e)) & 63u);
+    #elif NV_F == 6
+                    float fa = nv_h(rd[j]) * float(int(rs[j] << (24u - 8u * e)) >> 24) * 64.0f;
+                    float fb = fa * -1.5f;
+    #else
+                    float fa = nv_h(rd[j]) * 256.0f;
+                    float fb = fa * -1.5f;
+    #endif
+''')
+a=g.index('                    uint s = sp[c >> 1];'); b=g.index('    #elif NV_F == 6\n                    v[j] = uint3'); g=g[:a]+'''                    rs[j] = sp[c >> 1];
+                    rt[j] = tp[c >> 1];
+                    rd[j] = dp[(c >> 4) * 8u];
+                    rm[j] = dp[(c >> 4) * 8u + 4u];
+'''+g[b:]
+a=g.index('                    int si = int(sp[c]'); b=g.index('    #else',a); g=g[:a]+'''                    rs[j] = sp[c];
+                    rd[j] = dp[(c >> 4) * 4u];
+'''+g[b:]
+a=g.index('                    fas[j] = nv_h(dp[(c >> 1)'); b=g.index('    #endif',a); g=g[:a]+'''                    rd[j] = dp[(c >> 1) * 4u];
+'''+g[b:]
+open('late.metal','w').write(H0+g)
