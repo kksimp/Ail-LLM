@@ -69,7 +69,8 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 | peak memory footprint, prompt of 800 tokens | **1,103 MB** | 1,733 MB |
 | peak resident memory | 1.92 to 1.94 GB | **1.20 to 1.21 GB** |
 
-Measured 2027-01-01, medians of five rounds in turn, mlx-lm 0.32.2; mlx-lm's rows are its second, warm pass. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
+Measured 2027-01-01, medians of five rounds in turn, mlx-lm 0.32.2; mlx-lm's rows are its second, warm pass. ail-llm wrote with
+the repetition penalty of 1.1 that the model's own settings ask for and mlx-lm without one, which costs ail-llm 2 to 3% in the decode rows. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
 
 ### 1.5B against llama.cpp (Q4_K_M GGUF file)
 
