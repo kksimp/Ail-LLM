@@ -281,8 +281,8 @@ into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory
 stacked MLX matrix stays in its mapped parts and runs a product a part. On an M2 with the 7B
 (aligned) that owns 0.64 GB instead of 3.05 GB and loads in 16 s instead of 25 to 30 s, for
 2 to 4% slower decoding. `AIL_LLM_GPU_MAP=0` copies every matrix as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
-blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) runs too:
-its q and k rows are copied in Hugging Face's order at upload (the rest maps as it is).
+blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) maps whole too:
+the device turns its q and k rows in the file's order.
 A GGUF file in the K-quants, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, F16, BF16 or F32 runs in these
 two forms as well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's. Running is not always faster: with Pythia 1.4B Q8_0 on an
