@@ -24,7 +24,7 @@ GPU, generating text (decode):
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | **85.0 to 90.1** | mlx-lm 80.6 to 85.8 |
+| 1.5B | MLX 4-bit | 76.6 to 94.1 | mlx-lm 76.9 to 87.4 |
 | 0.5B | Q8_0 GGUF | **125 to 154** | llama.cpp 93 to 123 |
 | 1.5B | Q4_K_M GGUF | 66.4 to 79.2 | llama.cpp 68.8 to 74.5 |
 | 7B | MLX 4-bit | **21.7 to 22.4** | mlx-lm 18.5 to 21.5 |
@@ -34,14 +34,14 @@ GPU, reading the prompt:
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | **517 to 771** | mlx-lm 454 to 713 |
+| 1.5B | MLX 4-bit | **595 to 807** | mlx-lm 457 to 710 |
 | 0.5B | Q8_0 GGUF | 1,442 to 2,729 | **llama.cpp 2,270 to 3,191** |
 | 1.5B | Q4_K_M GGUF | 449 to 755 | **llama.cpp 643 to 880** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
 | 7B | Q4_K_M GGUF | 82 to 85 | llama.cpp 52 to 117 |
 
-The 1.5B ranges go over prompts of 75, 425 and 800 tokens on the MLX file and 75, 200, 800 and 2,350 on the GGUF files. ail-llm
-generates faster than mlx-lm on both MLX files and than llama.cpp on the 0.5B Q8_0 file. On the 1.5B Q4_K_M file it is 5% ahead of
+The 1.5B ranges go over prompts of 75, 200, 800 and 2,350 tokens. ail-llm generates faster than mlx-lm on both MLX files (level after
+2,350 tokens on the 1.5B) and than llama.cpp on the 0.5B Q8_0 file. On the 1.5B Q4_K_M file it is 5% ahead of
 llama.cpp after a short prompt and 3.5% behind after 2,350 tokens; the 7B is level. It reads prompts faster than mlx-lm on the 1.5B MLX
 file; the other engines are ahead on the GGUF files of the 0.5B and 1.5B and on the 7B MLX file, and on the 7B GGUF file the two ranges overlap.
 
@@ -53,21 +53,23 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 
 | GPU | ail-llm | mlx-lm |
 |---|---|---|
-| prompt, 75 tokens | **517** | 454 |
-| prompt, 425 tokens | **711** | 666 |
-| prompt, 800 tokens | **771** | 713 |
+| prompt, 75 tokens | **595** | 457 |
+| prompt, 200 tokens | **722** | 594 |
+| prompt, 800 tokens | **807** | 710 |
+| prompt, 2,350 tokens | **795** | 687 |
 | prompt, about 4,000 tokens | **691 to 693** | 660 to 664 |
-| decode after 75 tokens | **90.1** | 85.8 |
-| decode after 425 tokens | **87.7** | 83.2 |
-| decode after 800 tokens | **85.0** | 80.6 |
+| decode after 75 tokens | **91.7** | 83.1 |
+| decode after 200 tokens | **94.1** | 87.4 |
+| decode after 800 tokens | **81.9** | 79.6 |
+| decode after 2,350 tokens | 76.6 | 76.9 |
 | decode after about 4,000 tokens | 68.3 | 68.5 to 68.6 |
-| first token, prompt of 800 tokens | **1,042 ms** | 1,123 ms |
-| peak memory footprint, prompt of 75 tokens | 1,342 MB | 1,308 MB |
-| peak memory footprint, prompt of 800 tokens | **1,346 MB** | 1,731 MB |
-| peak resident memory | 1.54 to 1.55 GB | **1.21 GB** |
+| loading the model | 1.3 to 1.5 s | **0.6 s** |
+| first token after that, prompt of 800 tokens | **998 ms** | 1,129 ms |
+| peak memory footprint, prompt of 75 tokens | **1,109 MB** | 1,306 MB |
+| peak memory footprint, prompt of 800 tokens | **1,103 MB** | 1,733 MB |
+| peak resident memory | 1.92 to 1.94 GB | **1.20 to 1.21 GB** |
 
-Measured 2026-12-24, medians of three rounds in turn, 128 tokens, mlx-lm 0.32.2 with mlx 0.33.0; mlx-lm's rows are its
-second, warm pass. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
+Measured 2027-01-01, medians of five rounds in turn, mlx-lm 0.32.2; mlx-lm's rows are its second, warm pass. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
 
 ### 1.5B against llama.cpp (Q4_K_M GGUF file)
 
@@ -294,7 +296,7 @@ pull request 32766 (98738892). ail-llm owns 0.35 to 0.53 GB; the 3.4 GB file is 
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
 - **The exact CPU mode on GGUF files.** At 55 to 58% of llama.cpp's decode speed in early December, and slower at
   prompts; not timed again since. `--act 8` is level at decode and more than twice as fast at prompts.
-- **Memory on the MLX file on the GPU.** More resident memory than mlx-lm (1.5 against 1.2 GB), though it owns less on long prompts: an MLX matrix
+- **Memory on the MLX file on the GPU.** More resident memory than mlx-lm (1.9 against 1.2 GB), though it owns less: an MLX matrix
   is stored in several parts, which ail-llm copies once into one device buffer.
 - **Speech recognition on an NVIDIA card.** Once loaded, a 90 s song takes 3.8 to 4.1 s on an RTX 3070, where
   openai-whisper takes 2.8 s in a process that has already transcribed ([Windows](#windows)).
