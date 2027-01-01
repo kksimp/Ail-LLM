@@ -13,7 +13,9 @@ speed, lower for load time and memory.
 - [7B model](#7b-model): [against mlx-lm](#7b-against-mlx-lm-mlx-4-bit-file),
   [against llama.cpp](#7b-against-llamacpp-q4_k_m-gguf-file)
 - [Music, speech and voice models](#music-speech-and-voice-models)
+- [Dory 2.0](#dory-20-against-llamacpp)
 - [Where it is behind](#where-it-is-behind)
+- [Windows](#windows)
 - [How it was measured](#how-it-was-measured) and [how to reproduce](#reproduce)
 
 ## At a glance
@@ -396,8 +398,9 @@ ail-llm's on 2026-12-03, two runs each, in fresh processes.
   the same token as the exact path at 58 of 58 measured positions and gave the same tokens
   on every timed prompt. A decode token takes 10.4 ms at position 64, 10.7 at 255 and 11.6
   at 1023 (1.5B MLX).
-- **Exact** is the default CPU path: the same tokens as the NumPy reference.
-- `--act 8` is an opt-in CPU mode with 8-bit activations. A rounding correction keeps the
+- **Exact** (`--gpu-token off --act exact`) is the CPU path with the NumPy reference's tokens. It was the default when these
+  rows were timed; MLX directories still start in it on the CPU.
+- `--act 8` is the CPU mode with 8-bit activations, the default for GGUF files on the CPU since 0.1.0. A rounding correction keeps the
   logits within about 0.3 to 0.6 of the exact ones; not the same tokens on every prompt.
 
 ## Reproduce
@@ -407,8 +410,8 @@ ail-llm's on 2026-12-03, two runs each, in fresh processes.
 P="$(cat tools/bench/chat-prompt.txt)"   # 224 bytes, no final newline; 74 tokens with --chat
 ./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup --gpu-token stdh   # GPU, MLX directory
 ./build/ail-llm MODEL.gguf "$P" -n 96 --chat --no-lookup --gpu-token stdh  # GPU, GGUF file
-./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup                    # CPU, exact
-./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup --act 8            # CPU, 8-bit activations
+./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup --gpu-token off --act exact  # CPU, exact
+./build/ail-llm MODEL_DIR "$P" -n 96 --chat --no-lookup --gpu-token off --act 8      # CPU, 8-bit activations
 mlx_lm.generate --model MODEL_DIR --prompt "$P" --max-tokens 96 --temp 0   # mlx-lm 0.32.2
 llama-completion -m MODEL.gguf -p "$P" -n 96 --temp 0 -ngl 99 --no-warmup  # llama.cpp 1.0.0 (-ngl 0: CPU)
 ./run.sh kernels MODEL_DIR --gpu-token stdh   # ms a token at positions 64, 255, 1023
