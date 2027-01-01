@@ -197,6 +197,7 @@ fn ssm_zero(s Ssm) ref SsmState
     ref SsmState(
         conv: [0.0 for _ in 0..ssm_channels(s) * (s.d_conv - 1)],
         s: [0.0 for _ in 0..s.d_inner * s.d_state],
+        shared: true,
     )
 
 ## The empty states of `m`'s layers for a new cache: none where no layer has
@@ -209,7 +210,17 @@ fn ssm_states(m Model) List[ref SsmState]
         return ola_states(m, ol)
     if not model_has_ssm(m)
         return []
-    [if s := l.ssm then ssm_zero(s) else ref SsmState(conv: [], s: []) for l in m.layers]
+    # One state for all layers of a size, shared (`SsmState.shared`): zeros, which the first pass replaces layer by layer.
+    # One each was 335 MB of Mamba-2 2.7B, all of it held until the pass got there.
+    mut out := List[ref SsmState]()
+    none_st := ref SsmState(conv: [], s: [], shared: true)
+    for l in m.layers
+        s := l.ssm else
+            out.push(none_st)
+            continue
+        zero := out.find(|z| z.s.len() == s.d_inner * s.d_state and z.conv.len() == ssm_channels(s) * (s.d_conv - 1))
+        out.push(zero else ssm_zero(s))
+    out
 
 ## The numbers of the scan's state of `st` as `ssm_flat` gives it, of a
 ## state in one list or a Mamba-3 layer's.
@@ -1370,6 +1381,22 @@ fn old32(s Ssm, old ref SsmState, olds List[SsmPart], pt int, h0 int, h1 int) Li
         return [r.v[i].to_f32() for i in 0..n]
     [x.to_f32() for x in ssm_cols(r.v[0..n], hd, ds)]
 
+## `old32` added to `w`, with no list between: the old state's numbers are
+## copied once, and the other parts of the layer not at all.
+fn old32_into(mut w List[f32], s Ssm, old ref SsmState, pt int, h0 int, h1 int)
+    ds := s.d_state
+    hd := s.d_inner / s.rank
+    if old.rd == 0
+        for h in h0..h1
+            at := h * hd * ds
+            for j in 0..ds
+                for p in 0..hd
+                    w.push(old.s[at + p * ds + j].to_f32())
+    elif not old.rows[pt].s32.is_empty()
+        w.extend(old.rows[pt].s32)
+    else
+        w.extend(old32(s, old, old.rows, pt, h0, h1))
+
 ## `scan2_run_part` in singles (`Ssm.f32`): each token's step as
 ## `scan2_part` takes it, so a prompt run gives the bits of its tokens fed
 ## one at a time.
@@ -1425,15 +1452,17 @@ fn scan2_rung32(
     # doubles it.
     mut w := List[f32]()
     w.reserve(sn + hd)
-    w.extend(old32(s, old, old.rows, pt, h0, h1))
+    old32_into(mut w, s, old, pt, h0, h1)
     for _q in 0..hd
         w.push(0.0.to_f32())
     tn := bcs.len()
     mut ys := [List[float]() for _t in 0..tn]
+    # A kept token's state is copied from `w` head by head; the run's last
+    # token's is `w` itself at the end.
     mut kst := List[List[f32]]()
     for t in 0..tn
         ys[t].reserve(n)
-        if keep[t]
+        if keep[t] and t < tn - 1
             mut k := List[f32]()
             k.reserve(sn + hd)
             kst.push(k)
@@ -1468,15 +1497,17 @@ fn scan2_rung32(
             w.selective_scan(at, hd, hd, dav, xdt, bvs[gt + t], cvs[gt + t], sn)
             for p in 0..hd
                 ys[t].push(w[sn + p].to_float() + bc[c0h + p] * dh)
-            if keep[t]
+            if keep[t] and t < tn - 1
                 kst[ki].extend(w[at..at + hs])
                 ki += 1
     mut sts := List[SsmPart]()
-    mut ki := 0
-    for t in 0..tn
+    for t in 0..tn - 1
         if keep[t]
-            sts.push(SsmPart(v: ys[t], s32: kst[ki]))
-            ki += 1
+            sts.push(SsmPart(v: ys[t], s32: kst.remove_at(0)))
+    if tn > 0 and keep[tn - 1]
+        for _q in 0..hd
+            w.pop()
+        sts.push(SsmPart(v: ys[tn - 1], s32: w))
     RunPart(ys: ys, sts: sts)
 
 ## The heads of `scan2_part` in singles from the old state `old` into `pt`: the
@@ -3191,6 +3222,39 @@ fn gssm_layer(
         assert_eq(if a.rows.is_empty() then a.s else a.rows[0].v, rows0)
         a = a2
         b = b2
+
+@test fn a_run_in_singles_keeps_each_state_asked_for()
+    # Two heads of three channels, five tokens, from a state of doubles and
+    # then from one in singles: the outputs and every kept state are those of
+    # the tokens run one at a time, and the old state stays as it is.
+    mut s := test_ssm()
+    s.f32 = true
+    s.n_group = 1
+    s.rank = 2
+    s.d_state = 4
+    s.d_inner = 6
+    s.a = [-0.4, -0.9]
+    s.d = [0.3, -0.7]
+    bcs := [[((t * 5 + i) * 3 % 11).to_float() * 0.21 - 0.9 for i in 0..14] for t in 0..5]
+    sps := [[0.1 * (t + 2 * h + 1).to_float() for h in 0..2] for t in 0..5]
+    keep := [true, false, true, false, true]
+    mut old := ref SsmState(conv: [], s: [(i * 7 % 13).to_float() * 0.11 - 0.6 for i in 0..24])
+    for _r in 0..2
+        flat := ssm_flat(old)
+        got := scan2_rung32(s, old, bcs, sps, keep, 0, 0, 2)
+        mut st := old
+        mut ki := 0
+        for t in 0..5
+            one := scan2_rung32(s, st, bcs[t..t + 1], sps[t..t + 1], [true], 0, 0, 2)
+            assert_eq(got.ys[t], one.ys[0])
+            if keep[t]
+                assert_eq(got.sts[ki].v, one.sts[0].v)
+                assert_eq(got.sts[ki].s32, one.sts[0].s32)
+                ki += 1
+            st = ref SsmState(conv: [], s: [], rows: one.sts, rd: 4, cols: 3)
+        assert_eq(got.sts.len(), ki)
+        assert_eq(ssm_flat(old), flat)
+        old = st
 
 ## The convolution's inputs of `st`, which stays as it is.
 fn conv_of(st ref SsmState) List[float]
