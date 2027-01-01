@@ -14,6 +14,7 @@
     }
     #if NV_COOP
     #define NV_ACCS(c, n) coop_float16x16_acc c[n]; for (int z = 0; z < n; z++) c[z] = coop_float16x16_acc(0.0f);
+    #define NV_ZERO(c, n) for (int z = 0; z < n; z++) c[z] = coop_float16x16_acc(0.0f);
     #define NV_LDA(m, n) coop_half16x16_a m[n];
     #define NV_LDB(m, n) coop_half16x16_b m[n];
     #define NV_GETA(m, p, o, s) coop_load(m, p + (o), s, 0);
@@ -22,6 +23,7 @@
     #define NV_PUT(c, i, p, o, s) coop_store(c[i], p + (o), s, 0);
     #else
     #define NV_ACCS(c, n) float c[(n) * 8]; for (int z = 0; z < (n) * 8; z++) c[z] = 0.0f;
+    #define NV_ZERO(c, n) for (int z = 0; z < (n) * 8; z++) c[z] = 0.0f;
     #define NV_LDA(m, n) int m[n];
     #define NV_LDB(m, n) int m[n];
     #define NV_GETA(m, p, o, s) m = o;

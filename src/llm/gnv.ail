@@ -287,26 +287,30 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
     d.ps.coop = coop
     if coop == 1
         # All a prompt can take, at the load: the driver keeps them, but the first start makes them.
-        mut fs := List[int]()
+        mut sizes := List[(int, int, int, bool)]()
         for l in d.layers
             for a in [l.qkv, l.o, l.gu, l.down]
+                glu := nv_glu(a)
                 for p in a.parts
-                    if not fs.contains(p.fmt)
-                        fs.push(p.fmt)
-        sizes := [(f, gt, gr) for f in fs for gt in [32, 64, 128] for gr in [64, 128]]
-        dev.translate([(nv_tile_msl(coop, z.0, z.1, z.2), "nv_gemm") for z in sizes])
+                    for nt in [32, 64, 128, 512]
+                        gt, gr := nv_shape(p.rows, nt, glu)
+                        if not sizes.any(|z| z.0 == p.fmt and z.1 == gt and z.2 == gr and z.3 == glu)
+                            sizes.push((p.fmt, gt, gr, glu))
+        dev.translate([(nv_tile_msl(coop, z.0, z.1, z.2, z.3), "nv_gemm") for z in sizes])
         for z in sizes
-            _ := d.tile(z.0, z.1, z.2)?
+            _ := d.tile(z.0, z.1, z.2, z.3)?
+    # a product's tiles read whole strips of tokens
+    tt := (t + 127) / 128 * 128
     NvPass(
         t: t,
         toks: nv_buf(dev, 4 * t)?,
         x: nv_own(dev, 4 * t * d.dim)?,
-        h: nv_own(dev, 2 * t * d.dim)?,
+        h: nv_own(dev, 2 * tt * d.dim)?,
         raw: nv_own(dev, 4 * t * (d.nh + 2 * d.nkv) * d.hd)?,
         q: nv_own(dev, 2 * t * d.nh * d.hd)?,
-        att: nv_own(dev, 2 * t * d.nh * d.hd)?,
+        att: nv_own(dev, 2 * tt * d.nh * d.hd)?,
         gu: nv_own(dev, 8 * t * d.ffn)?,
-        mid: nv_own(dev, 2 * t * d.ffn)?,
+        mid: nv_own(dev, 2 * tt * d.ffn)?,
     )
 
 ## Each position's NV_HF cosines and sines, by the host's double precision.
@@ -513,16 +517,32 @@ fn NvDev.start(self, m Model, tok int, pos int)
 
 # ---- A prompt pass ----
 
-fn nv_tile_msl(coop int, f int, gt int, gr int) str
+## Whether a prompt makes gate, up and the activation of the stack `a` in one product (`AIL_LLM_NV_GLU=0` turns it off).
+fn nv_glu(a NvMat) bool
+    a.parts.len() == 2
+        and a.parts[0].fmt == a.parts[1].fmt
+        and (env.get("AIL_LLM_NV_GLU") else "1") != "0"
+
+## The tile of a product with a matrix of `rows` rows for `nt` tokens: its tokens and rows.
+fn nv_shape(rows int, nt int, glu bool)(int, int)
+    gt := if nt <= 32 then 32 elif nt <= 64 then 64 else 128
+    # Narrow tiles where wide ones would leave most of the card without work.
+    (gt, if glu or rows * nt <= 2048 * 512 then 64 else 128)
+
+## The columns a tile takes at a time.
+fn nv_wide() int
+    (env.get("AIL_LLM_NV_K") else "").to_int() else 32
+
+fn nv_tile_msl(coop int, f int, gt int, gr int, glu bool) str
     hs := if coop == 1 then env.get("AIL_LLM_NV_HALF") else "0" else "0"
-    "#define NV_COOP {coop}\n#define NV_HALF {hs}\n#define NV_F {f}\n#define NV_GT {gt}\n#define NV_GR {gr}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_GEMM_MSL}"
+    "#define NV_COOP {coop}\n#define NV_HALF {hs}\n#define NV_K {nv_wide()}\n#define NV_GLU {if glu then 1 else 0}\n#define NV_F {f}\n#define NV_GT {gt}\n#define NV_GR {gr}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_GEMM_MSL}"
 
 ## A pass's product kernel for format `f` and tiles of `gt` tokens by `gr` rows.
-fn NvDev.tile(self, f int, gt int, gr int) gpu.Pipeline ! Fail
-    k := "gemm {f} {gt} {gr}"
+fn NvDev.tile(self, f int, gt int, gr int, glu bool) gpu.Pipeline ! Fail
+    k := "gemm {f} {gt} {gr} {glu}"
     if p := self.ps.m.get(k)
         return p
-    p := self.dev.pipeline(nv_tile_msl(self.ps.coop, f, gt, gr), "nv_gemm") else err
+    p := self.dev.pipeline(nv_tile_msl(self.ps.coop, f, gt, gr, glu), "nv_gemm") else err
         return Fail(msg: "nv_gemm: {err}")
     self.ps.m[k] = p
     p
@@ -538,13 +558,11 @@ fn NvDev.gemm(
     mul float,
     mut js List[gpu.Job],
 ) ! Fail
-    gt := if nt <= 32 then 32 elif nt <= 64 then 64 else 128
     mut at := 0
     for p in a.parts
-        # Narrow tiles where wide ones would leave most of the card without work.
-        gr := if p.rows * nt <= 2048 * 512 then 64 else 128
+        gt, gr := nv_shape(p.rows, nt, false)
         js.push(gpu.Job(
-            p: self.tile(p.fmt, gt, gr)?,
+            p: self.tile(p.fmt, gt, gr, false)?,
             bufs: [a.w, x, out, a.bias],
             consts: [
                 a.cols,
@@ -562,6 +580,29 @@ fn NvDev.gemm(
             offs: [p.off],
         ))
         at += (p.rows + 3) / 4 * 4
+
+## `mid[t] = act(gate x[t]) * (up x[t]) / 16` for `nt` tokens and the stack `a` of gate and up.
+fn NvDev.glu(self, a NvMat, x gpu.Buffer, mid gpu.Buffer, nt int) gpu.Job ! Fail
+    g := a.parts[0]
+    gt, gr := nv_shape(g.rows, nt, true)
+    gpu.Job(
+        p: self.tile(g.fmt, gt, gr, true)?,
+        bufs: [a.w, x, mid, a.bias],
+        consts: [
+            a.cols,
+            g.rows,
+            nt,
+            NV_ONE,
+            self.act,
+            g.rows,
+            0,
+            if a.has_bias then 1 else 0,
+            (a.parts[1].off - g.off) / 4,
+        ],
+        n: (g.rows + gr - 1) / gr * ((nt + gt - 1) / gt) * 4 * gr,
+        tg: 4 * gr,
+        offs: [g.off],
+    )
 
 ## The jobs of `nt` tokens in `p.toks` from position `pos0` on; with `head` the last one's logits and the greedy token after it.
 fn NvDev.pass_jobs(self, p NvPass, embed bool, pos0 int, nt int, head bool) List[gpu.Job] ! Fail
@@ -594,14 +635,17 @@ fn NvDev.pass_jobs(self, p NvPass, embed bool, pos0 int, nt int, head bool) List
         ))
         self.gemm(l.o, p.att, p.x, nt, true, 1.0, mut js)?
         js.push(self.rms(p.x, l.ln2, p.h, nt))
-        self.gemm(l.gu, p.h, p.gu, nt, false, 1.0, mut js)?
         ffn := l.gu.rows / 2
-        js.push(gpu.Job(
-            p: self.ps.m["pass act"],
-            bufs: [p.gu, p.mid],
-            consts: [ffn, self.act],
-            n: nt * ffn / 4,
-        ))
+        if nv_glu(l.gu)
+            js.push(self.glu(l.gu, p.h, p.mid, nt)?)
+        else
+            self.gemm(l.gu, p.h, p.gu, nt, false, 1.0, mut js)?
+            js.push(gpu.Job(
+                p: self.ps.m["pass act"],
+                bufs: [p.gu, p.mid],
+                consts: [ffn, self.act],
+                n: nt * ffn / 4,
+            ))
         # nv_act leaves a sixteenth: half precision holds the largest products then
         self.gemm(l.down, p.mid, p.x, nt, true, 16.0, mut js)?
     if head
