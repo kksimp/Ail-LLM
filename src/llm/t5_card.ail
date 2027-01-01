@@ -1,0 +1,279 @@
+# T5 (t5.ail) on a GPU, CUDA, Vulkan or Metal: the encoder is enc_card.ail's pass, and its last states stay on the device, where
+# every decoder layer makes its keys and values of them once. A token of the decoder is one run of jobs, with the keys and
+# values of the tokens before it in buffers that grow with the text. The kernels and products are enc_card.ail's.
+use std.gpu
+use std.io
+use std.time
+
+struct T5cLayer
+    qkv EcMat
+    o EcMat
+    cq EcMat
+    ## The keys and the values of the encoder's states.
+    ckv EcMat
+    co EcMat
+    gu EcMat
+    down EcMat
+    na EcNorm
+    nc EcNorm
+    nf EcNorm
+    ## Its table in `T5Card.rels`, -1 for none.
+    rel int
+
+pub struct T5Card
+    g EncCard
+    layers List[T5cLayer]
+    out EcNorm
+    head EcMat
+    rels List[List[float]]
+    ## The buffers of one token.
+    x gpu.Buffer
+    h gpu.Buffer
+    q gpu.Buffer
+    a gpu.Buffer
+    y gpu.Buffer
+    gu gpu.Buffer
+    f gpu.Buffer
+    tok gpu.Buffer
+    logits gpu.Buffer
+    pub about str
+
+## A text's keys and values on the device: each layer's own tokens' (rows of queries, keys and values, room for `most`), and
+## the encoder's.
+struct T5cState
+    own List[gpu.Buffer]
+    cross List[gpu.Buffer]
+    by List[gpu.Buffer]
+    n int
+    most int
+    pos int
+
+fn t5c_open(m T5Model) T5Card ! Fail
+    t0 := time.mono_ns()
+    e := m.enc
+    g := enc_card_open(e)?
+    dev := g.dev
+    nq := e.n_heads * e.hd
+    nk := e.n_kv * e.hd
+    mut ls := List[T5cLayer]()
+    mut rels := List[List[float]]()
+    mut gu := 0
+    mut f := 0
+    for l in m.layers
+        ffn := l.down.cols
+        if ffn % 4 != 0 or l.up.rows != ffn or l.q.rows != nq or l.k.rows != nk
+            return Fail(msg: "a decoder layer of {l.up.rows} by {ffn}")
+        mut rel := -1
+        if not l.rel.is_empty()
+            rel = ec_at(rels, l.rel)
+            if rel == rels.len()
+                rels.push(l.rel)
+        ls.push(T5cLayer(
+            qkv: ec_mat(dev, g.k, e, [l.q, l.k, l.v])?,
+            o: ec_mat(dev, g.k, e, [l.o])?,
+            cq: ec_mat(dev, g.k, e, [l.cq])?,
+            ckv: ec_mat(dev, g.k, e, [l.ck, l.cv])?,
+            co: ec_mat(dev, g.k, e, [l.co])?,
+            gu: ec_mat(dev, g.k, e, if l.gated then [l.gate, l.up] else [l.up])?,
+            down: ec_mat(dev, g.k, e, [l.down])?,
+            na: ec_norm(dev, g.none_, l.na, [])?,
+            nc: ec_norm(dev, g.none_, l.nc, [])?,
+            nf: ec_norm(dev, g.none_, l.nf, [])?,
+            rel: rel,
+        ))
+        gu = gu.max(ls[ls.len() - 1].gu.rows)
+        f = f.max(ffn)
+    T5Card(
+        g: g,
+        layers: ls,
+        out: ec_norm(dev, g.none_, m.out_norm, [])?,
+        head: ec_mat(dev, g.k, e, [m.head])?,
+        rels: rels,
+        x: ec_buf(dev, 4 * e.dim)?,
+        h: ec_buf(dev, 4 * e.dim)?,
+        q: ec_buf(dev, 4 * nq)?,
+        a: ec_buf(dev, 4 * nq)?,
+        y: ec_buf(dev, 4 * e.dim)?,
+        gu: ec_buf(dev, 4 * gu)?,
+        f: ec_buf(dev, 4 * f)?,
+        tok: ec_buf(dev, 16)?,
+        logits: ec_buf(dev, 4 * m.head.rows)?,
+        about: "T5 on {dev.name()}: {e.layers.len()} layers read, {ls.len()} write, loaded in {time.since_ms(t0)} ms",
+    )
+
+## The tokens a text's buffers have room for at first.
+T5C_ROOM := 128
+
+## The decoder's state after the encoder read `ids`, with room for `most` tokens.
+fn T5Card.start(self, m T5Model, ids List[int], most int) T5cState ! Fail
+    e := m.enc
+    dev := self.g.dev
+    hs := self.g.pass_on(e, [ids], POOL_NONE, false)?
+    n := ids.len()
+    qw := (e.n_heads + 2 * e.n_kv) * e.hd
+    cross := [ec_buf(dev, 4 * n * 2 * e.n_kv * e.hd)? for _ in self.layers]
+    dev.run_all([self.g.mul(l.ckv, hs.0, cross[i], n) for i, l in self.layers.enumerate()]) else err
+        return ec_err(err)
+    T5cState(
+        own: [ec_buf(dev, 4 * most * qw)? for _ in self.layers],
+        cross: cross,
+        by: [ec_f32s(dev, ec_by(e, r, most, both: false))? for r in self.rels],
+        n: n,
+        most: most,
+        pos: 0,
+    )
+
+## Twice the room, with what the tokens so far left in it.
+fn T5cState.grow(mut self, c T5Card, e EncModel) ! Fail
+    dev := c.g.dev
+    qw := (e.n_heads + 2 * e.n_kv) * e.hd
+    to := 2 * self.most
+    mut own := List[gpu.Buffer]()
+    for b in self.own
+        w := ec_buf(dev, 4 * to * qw)?
+        w.write_f32(b.read_f32(self.pos * qw))
+        own.push(w)
+    by := [ec_f32s(dev, ec_by(e, r, to, both: false))? for r in c.rels]
+    for l in [self.own, self.by]
+        for b in l
+            b.release()
+    self.own = own
+    self.by = by
+    self.most = to
+
+fn T5cState.release(self)
+    for l in [self.own, self.cross, self.by]
+        for b in l
+            b.release()
+
+## The job of one token's attention in layer `l`: over its own text's tokens (`own`), else over the encoder's.
+fn T5Card.look(self, e EncModel, s T5cState, l int, own bool) gpu.Job
+    nk := e.n_kv * e.hd
+    nq := e.n_heads * e.hd
+    sw := if own then nq + 2 * nk else 2 * nk
+    rel := self.layers[l].rel
+    by := own and rel >= 0
+    gpu.Job(
+        p: self.g.k["one"],
+        bufs: [
+            if own then s.own[l] else self.q,
+            if own then s.own[l] else s.cross[l],
+            if by then s.by[rel] else self.g.none_,
+            self.a,
+        ],
+        consts: [
+            if own then s.pos + 1 else s.n,
+            e.n_heads,
+            e.n_kv,
+            e.hd,
+            sw,
+            if own then nq else 0,
+            if own then nq + nk else nk,
+            ec_bits(1.0),
+            if by then s.most else 0,
+            s.pos,
+        ],
+        n: e.n_heads * ((e.hd + EC_HC - 1) / EC_HC),
+        offs: if own and s.pos > 0 then [4 * s.pos * sw] else [],
+    )
+
+## Feeds token `tok` to the decoder; the logits of the next one are then in `logits`.
+fn T5Card.step(self, m T5Model, mut s T5cState, tok int) ! Fail
+    e := m.enc
+    g := self.g
+    if s.pos >= s.most
+        s.grow(self, e)?
+    no := EcNorm(b: g.none_, on: false)
+    qw := (e.n_heads + 2 * e.n_kv) * e.hd
+    mut js := List[gpu.Job]()
+    if g.emb_fmt >= 0
+        self.tok.write_i32([tok, 0])
+        js.push(gpu.Job(
+            p: g.k["embed"],
+            bufs: [g.emb, self.tok, g.none_, g.none_, self.x],
+            consts: [e.dim, g.emb_fmt, ec_bits(1.0), 0],
+            n: e.dim / 4,
+        ))
+    else
+        self.x.write_f32(dequant_row(e.d, e.embed, e.bf, tok))
+    js.push(g.add_norm(e, self.x, self.y, false, no, self.x, self.layers[0].na, self.h, 1))
+    for i, l in self.layers.enumerate()
+        js.push(g.mul(l.qkv, self.h, s.own[i], 1, at: s.pos * qw))
+        js.push(self.look(e, s, i, true))
+        js.push(g.mul(l.o, self.a, self.y, 1))
+        js.push(g.add_norm(e, self.x, self.y, true, no, self.x, l.nc, self.h, 1))
+        js.push(g.mul(l.cq, self.h, self.q, 1))
+        js.push(self.look(e, s, i, false))
+        js.push(g.mul(l.co, self.a, self.y, 1))
+        js.push(g.add_norm(e, self.x, self.y, true, no, self.x, l.nf, self.h, 1))
+        js.push(g.mul(l.gu, self.h, self.gu, 1))
+        gated := m.layers[i].gated
+        js.push(gpu.Job(
+            p: g.k["act"],
+            bufs: [self.gu, self.f],
+            consts: [l.down.cols, if gated then EACT_GELU else EACT_RELU, if gated then 1 else 0],
+            n: l.down.cols / 4,
+        ))
+        js.push(g.mul(l.down, self.f, self.y, 1))
+        js.push(g.add_norm(
+            e,
+            self.x,
+            self.y,
+            true,
+            no,
+            self.x,
+            if i + 1 < self.layers.len() then self.layers[i + 1].na else self.out,
+            self.h,
+            1,
+        ))
+    js.push(g.mul(self.head, self.h, self.logits, 1))
+    g.dev.run_all(js) else err
+        return ec_err(err)
+    s.pos += 1
+
+## How far the device's logits after `toks` are from the CPU's, the encoder having read `ids`: 1 less the smallest cosine.
+fn t5c_far(c T5Card, m T5Model, ids List[int], toks List[int]) float ! Fail
+    mut s := c.start(m, ids, 2)?
+    mut w := t5_encode(m, ids)
+    mut far := 0.0
+    for t in toks
+        c.step(m, mut s, t)?
+        far = far.max(1.0 - ec_cos(c.logits.read_f32(m.head.rows), t5_step(m, mut w, t)))
+    s.release()
+    far
+
+## Puts the whole of `m` on the GPU (`--gpu-token`) where its logits are the CPU's on a made-up text; the line for standard error.
+pub fn t5_use_card(mut m T5Model) str
+    c := t5c_open(m) else err
+        return "--gpu-token: T5 on the CPU: {err.msg}"
+    far := t5c_far(
+        c,
+        m,
+        [(7 * i * i + 3 * i + 5) % m.enc.embed.rows for i in 0..6],
+        [m.start, 9, 4],
+    ) else err
+        return "--gpu-token: T5 on the CPU: {err.msg}"
+    if not (far < 0.001)
+        return "--gpu-token: T5 on the CPU: the device's logits are not the CPU's (cosine {1.0 - far:.5})"
+    m.card = c
+    "--gpu-token: {c.about}, cosine to the CPU's {1.0 - far:.7}"
+
+## The decoder's state after `ids` where `m` is on the GPU; none where it is not, or where that failed (said).
+fn t5c_begin(m T5Model, ids List[int]) T5cState?
+    c := m.card else return none
+    s := c.start(m, ids, T5C_ROOM) else err
+        io.eprint("--gpu-token: on the CPU instead: {err.msg}")
+        return none
+    s
+
+## The logits after `tok` from the device's state `on`; empty without one, and where it fails (said), `on` none from then on.
+fn t5c_next(m T5Model, mut on T5cState?, tok int) List[float]
+    c := m.card else return []
+    mut s := on else return []
+    c.step(m, mut s, tok) else err
+        io.eprint("--gpu-token: on the CPU instead: {err.msg}")
+        s.release()
+        on = none
+        return []
+    on = s
+    c.logits.read_f32(m.head.rows)

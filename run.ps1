@@ -192,7 +192,7 @@ switch ($cmd) {
             elseif (Get-ChildItem -Recurse src\chat, src\chat_main.ail | Where-Object { $_.LastWriteTime -gt $t } | Select-Object -First 1) { $stale = $true }
         }
         if ($stale) {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build src/chat_main.ail -o $chat
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $ail build --gc default src/chat_main.ail -o $chat
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path $chat)) { Fail 'the chat window did not build' }
         }
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\app-host\windows\run.ps1')

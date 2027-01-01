@@ -1,0 +1,863 @@
+## An encoder's whole pass on a GPU (`embed`, `rerank` and their `serve` routes): Metal, CUDA and Vulkan, every architecture
+## enc.ail reads and every format a file has. At load each matrix becomes half-precision numbers on the device (a K-quant's or
+## Q8_0's weights too: the rounding is a hundredth of what the format itself lost), q, k and v one matrix and gate and up
+## another, multiplied by std.gpu.dense (tensor cores on NVIDIA cards). Whole texts go through together, one after the other in
+## one list of tokens; each sees only its own. Norms, rotation, attention and activations are the kernels below, which need no
+## SIMD groups. The numbers are the GPU's: the CPU's vectors to about 1e-6 in cosine.
+use std.env
+use std.gpu
+use std.gpu.dense
+use std.io
+use std.time
+
+## Tokens of a pass.
+EC_PASS := 4096
+
+## Numbers of a head a thread of the attention sums.
+EC_HC := 64
+
+## A layer on the device: its matrices as f16, their biases, its norms, and the attention's bias by distance (-1: none).
+struct EcLayer
+    qkv EcMat
+    o EcMat
+    gu EcMat
+    down EcMat
+    na EcNorm
+    na2 EcNorm
+    nf EcNorm
+    post_a EcNorm
+    post_f EcNorm
+    qk gpu.Buffer
+    ## Bit 0: the queries have a norm of their own, bit 1: the keys.
+    qk_on int
+    qk_bias bool
+    rot int
+    rel int
+    win int
+
+struct EcMat
+    w gpu.Buffer
+    b gpu.Buffer
+    rows int
+    cols int
+    biased bool
+
+## A norm's weights, then its bias; `on` 0 for none.
+struct EcNorm
+    b gpu.Buffer
+    on bool
+
+## The buffers of a pass of up to `n` tokens.
+struct EcBufs
+    n int
+    x gpu.Buffer
+    h gpu.Buffer
+    qkv gpu.Buffer
+    att gpu.Buffer
+    y gpu.Buffer
+    gu gpu.Buffer
+    f gpu.Buffer
+    ## Each token's text: its first token and the one after its last.
+    se gpu.Buffer
+    ## Each token and its position, each text's first token and the one after its last, and the vectors of `k` texts or tokens
+    ## as they go through the pooling and the dense projections.
+    tok gpu.Buffer
+    te gpu.Buffer
+    k int
+    vs List[gpu.Buffer]
+    cs List[gpu.Buffer]
+
+pub struct EncCard
+    dev gpu.Device
+    mm dense.Product
+    k Map[str, gpu.Pipeline]
+    layers List[EcLayer]
+    embd EcNorm
+    out EcNorm
+    ## The rotation tables' frequencies, and T5's bias tables.
+    invs List[List[float]]
+    rels List[List[float]]
+    none_ gpu.Buffer
+    ## The embedding table as the file stores it (`emb_fmt` 0 F16, 1 Q8_0; -1: the host makes the rows), the row added to every
+    ## token and the learned positions.
+    emb gpu.Buffer
+    emb_fmt int
+    emb_add gpu.Buffer
+    emb_pos gpu.Buffer
+    ## The projections after the pooling.
+    proj List[EcMat]
+    bufs ref EcKept
+    pub about str
+
+## The buffers kept from pass to pass.
+struct EcKept
+    b EcBufs?
+    ## The positions the rotation tables hold, and the bias tables by distance with the distance they reach.
+    most int = 0
+    by List[gpu.Buffer] = []
+    far int = 0
+
+fn ec_err(e gpu.GpuError) Fail
+    Fail(msg: e.why)
+
+fn ec_bits(x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bytes.from_list(l).i32_le(0)
+
+fn ec_f32s(dev gpu.Device, xs List[float]) gpu.Buffer ! Fail
+    mut l := List[u8]()
+    l.reserve(4 * xs.len())
+    for x in xs
+        l.push_f32_le(x)
+    dev.upload(bytes.from_list(l)) else e
+        return ec_err(e)
+
+## The rows of `qs` (the same columns) one under the other, in half precision. Q8_0 goes to the card as it is and is turned there.
+fn ec_mat(dev gpu.Device, k Map[str, gpu.Pipeline], m EncModel, qs List[QLin]) EcMat ! Fail
+    c := qs[0].cols
+    rows := [q.rows for q in qs].sum()
+    w := dev.weight_buffer(2 * rows * c + 16) else e
+        return ec_err(e)
+    mut at := 0
+    for q in qs
+        n := q.rows * c
+        if q.fmt == FMT_F16
+            w.put_range(2 * at, m.d, q.woff, 2 * n)
+        elif q.fmt == FMT_Q8_0 and at % 4 == 0
+            raw := dev.upload_range(m.d, q.woff, n / 32 * 34) else e
+                return ec_err(e)
+            dev.run_all([gpu.Job(p: k["q8"], bufs: [raw, w], consts: [at / 4], n: n / 4)]) else e
+                return ec_err(e)
+            raw.release()
+        else
+            step := 64
+            all := join_pairs([
+                ec_half(m, q, 64 * i, (64 * i + step).min(q.rows)) par
+                for i in 0..(q.rows + 63) / 64
+            ])
+            w.put_range(2 * at, all, 0, 2 * n)
+        at += n
+    biased := qs.any(|q| not q.bias.is_empty())
+    mut b := List[float]()
+    if biased
+        for q in qs
+            b.extend(if q.bias.is_empty() then [0.0 for _i in 0..q.rows] else q.bias)
+    else
+        b = [0.0]
+    EcMat(w: w, b: ec_f32s(dev, b)?, rows: rows, cols: c, biased: biased)
+
+fn ec_half(m EncModel, q QLin, a int, e int) bytes
+    mut l := List[u8]()
+    l.reserve(2 * (e - a) * q.cols)
+    for r in a..e
+        for v in dequant_row(m.d, q, m.bf, r)
+            l.push_f16_le(v)
+    bytes.from_list(l)
+
+fn ec_norm(dev gpu.Device, none_ gpu.Buffer, w List[float], b List[float]) EcNorm ! Fail
+    if w.is_empty()
+        return EcNorm(b: none_, on: false)
+    mut all := w
+    all.extend(if b.is_empty() then [0.0 for _i in 0..w.len()] else b)
+    EcNorm(b: ec_f32s(dev, all)?, on: true)
+
+## Why the device's pass cannot run `m`, or "".
+fn ec_why(m EncModel) str
+    if m.arch == "qwen3-enc"
+        return "the song encoders have their own pass (enc_gpu.ail)"
+    if m.dim % 4 != 0 or m.hd > 1024
+        return "states of {m.dim} numbers in heads of {m.hd}"
+    for l in m.layers
+        ffn := l.down.cols
+        if ffn % 4 != 0 or l.up.rows != (if l.fused then 2 * ffn else ffn)
+            return "an MLP of {l.up.rows} by {ffn}"
+        for w in [l.qn, l.kn]
+            if not w.is_empty() and w.len() != m.hd and w.len() % m.hd != 0
+                return "norms of {w.len()} numbers over heads of {m.hd}"
+    ""
+
+## `m`'s whole pass on the GPU.
+pub fn enc_card_open(m EncModel) EncCard ! Fail
+    why := ec_why(m)
+    if why != ""
+        return Fail(msg: why)
+    dev := gpu.open() else e
+        return ec_err(e)
+    if not dev.msl_simd()
+        return Fail(msg: "{dev.name()} does not run std.gpu's SIMD-group kernels")
+    ec_build(m, dev)?
+
+fn ec_build(m EncModel, dev gpu.Device) EncCard ! Fail
+    t0 := time.mono_ns()
+    form := env.get("AIL_LLM_ENC_CARD") else ""
+    mm := dense.open(dev, dense.Kind(
+        half: form != "f32" and form != "split",
+        split: form == "split",
+    )) else e
+        return ec_err(e)
+    lib := dev.library(EC_MSL) else e
+        return ec_err(e)
+    mut k := Map[str, gpu.Pipeline]()
+    for s in ["sum", "turn", "attn", "act", "q8", "embed", "pool", "one"]
+        k[s] = lib.pipeline(dev, "ec_{s}") else e
+            return ec_err(e)
+    none_ := dev.buffer(16) else e
+        return ec_err(e)
+    mut invs := List[List[float]]()
+    mut rels := List[List[float]]()
+    mut ls := List[EcLayer]()
+    mut size := 0
+    for l in m.layers
+        mut rot := -1
+        if not l.inv.is_empty()
+            rot = ec_at(invs, l.inv)
+            if rot == invs.len()
+                invs.push(l.inv)
+        mut rel := -1
+        r := if m.alibi > 0.0 then [0.0] else l.rel
+        if not r.is_empty()
+            rel = ec_at(rels, r)
+            if rel == rels.len()
+                rels.push(r)
+        # Queries' norm, its bias, keys' norm, its bias; `nh * hd` and `nkv * hd` numbers each.
+        mut qk := List[float]()
+        nq := m.n_heads * m.hd
+        nk := m.n_kv * m.hd
+        for p in [(l.qn, 1.0, nq), (l.qnb, 0.0, nq), (l.kn, 1.0, nk), (l.knb, 0.0, nk)]
+            if p.0.is_empty()
+                qk.extend([p.1 for _i in 0..p.2])
+            else
+                qk.extend([p.0[i % p.0.len()] for i in 0..p.2])
+        on := (if l.qn.is_empty() then 0 else 1) + (if l.kn.is_empty() then 0 else 2)
+        whole := (l.qn.len() > m.hd) or (l.kn.len() > m.hd)
+        if whole
+            return Fail(msg: "norms over all heads of the queries")
+        ls.push(EcLayer(
+            qkv: ec_mat(dev, k, m, [l.q, l.k, l.v])?,
+            o: ec_mat(dev, k, m, [l.o])?,
+            gu: ec_mat(dev, k, m, if l.gated then [l.gate, l.up] else [l.up])?,
+            down: ec_mat(dev, k, m, [l.down])?,
+            na: ec_norm(dev, none_, l.na, l.nab)?,
+            na2: ec_norm(dev, none_, l.na2, l.na2b)?,
+            nf: ec_norm(dev, none_, l.nf, l.nfb)?,
+            post_a: ec_norm(dev, none_, l.post_a, [])?,
+            post_f: ec_norm(dev, none_, l.post_f, [])?,
+            qk: if on == 0 then none_ else ec_f32s(dev, qk)?,
+            qk_on: on,
+            qk_bias: false,
+            rot: rot,
+            rel: rel,
+            win: if l.swa and m.swa > 0 then m.swa / 2 else 0,
+        ))
+        last := ls[ls.len() - 1]
+        for a in [last.qkv, last.o, last.gu, last.down]
+            size += 2 * a.rows * a.cols
+    for q in m.dense
+        if q.cols % 4 != 0 or q.rows % 4 != 0
+            return Fail(msg: "a projection of {q.rows} by {q.cols}")
+    em := m.embed
+    emb_fmt := if em.fmt == FMT_F16 then 0 elif em.fmt == FMT_Q8_0 then 1 else -1
+    EncCard(
+        dev: dev,
+        mm: mm,
+        k: k,
+        layers: ls,
+        embd: ec_norm(dev, none_, m.embd_norm, m.embd_norm_b)?,
+        out: ec_norm(dev, none_, m.out_norm, m.out_norm_b)?,
+        invs: invs,
+        rels: rels,
+        none_: none_,
+        emb: if emb_fmt < 0 then none_ else ec_part(
+            dev,
+            m.d,
+            em.woff,
+            if emb_fmt == 0 then 2 * em.rows * em.cols else em.rows * (em.cols / 32 * 34),
+        )?,
+        emb_fmt: emb_fmt,
+        emb_add: if m.type_row.is_empty() then none_ else ec_f32s(dev, m.type_row)?,
+        emb_pos: if m.pos.is_empty() then none_ else ec_rows_of(dev, m, m.pos[0])?,
+        proj: [ec_mat(dev, k, m, [q])? for q in m.dense],
+        bufs: ref EcKept(b: none),
+        about: "the whole pass on {dev.name()}: {ls.len()} layers, {size / 1048576} MiB of half-precision weights in {time.since_ms(t0)} ms",
+    )
+
+fn ec_part(dev gpu.Device, d bytes, at int, n int) gpu.Buffer ! Fail
+    dev.upload_range(d, at, n) else e
+        return ec_err(e)
+
+## All of `q` in single precision.
+fn ec_rows_of(dev gpu.Device, m EncModel, q QLin) gpu.Buffer ! Fail
+    ec_f32s(dev, [v for r in 0..q.rows for v in dequant_row(m.d, q, m.bf, r)])
+
+## The place of `x` in `xs`, or its length.
+fn ec_at(xs List[List[float]], x List[float]) int
+    for i in 0..xs.len()
+        if xs[i] == x
+            return i
+    xs.len()
+
+## The buffers for `n` tokens and `k` vectors after the pooling.
+fn EncCard.bufs_for(self, m EncModel, n int, k int) EcBufs ! Fail
+    if b := self.bufs.b
+        if b.n >= n and b.k >= k
+            return b
+        for o in [b.x, b.h, b.qkv, b.att, b.y, b.gu, b.f, b.se, b.tok, b.te]
+            o.release()
+        for o in b.cs
+            o.release()
+        for o in b.vs
+            o.release()
+        self.bufs.b = none
+        self.bufs.most = 0
+    # room for a pass, or for the one long text that is more
+    t := if n <= 512 then 512 else n.max(EC_PASS)
+    kt := k.max(64)
+    mut gu := 0
+    mut f := 0
+    for l in self.layers
+        gu = gu.max(l.gu.rows)
+        f = f.max(l.down.cols)
+    mk := |w int| ec_buf(self.dev, 4 * t * w)
+    b := EcBufs(
+        n: t,
+        x: mk(m.dim)?,
+        h: mk(m.dim)?,
+        qkv: mk((m.n_heads + 2 * m.n_kv) * m.hd)?,
+        att: mk(m.n_heads * m.hd)?,
+        y: mk(m.dim)?,
+        gu: mk(gu)?,
+        f: mk(f)?,
+        se: mk(2)?,
+        tok: mk(2)?,
+        te: ec_buf(self.dev, 8 * kt)?,
+        k: kt,
+        vs: [ec_buf(self.dev, 4 * kt * m.dim)?].concat([
+            ec_buf(self.dev, 4 * kt * a.rows)?
+            for a in self.proj
+        ]),
+        cs: [ec_buf(self.dev, 4 * t * m.hd)? for _i in 0..self.invs.len()],
+    )
+    self.bufs.b = b
+    b
+
+fn ec_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.weight_buffer(n) else e
+        return ec_err(e)
+
+## `a` times the `n` rows of `x`, into `out` from number `at` on.
+fn EncCard.mul(self, a EcMat, x gpu.Buffer, out gpu.Buffer, n int, at int = 0) gpu.Job
+    self.mm.job(a.w, x, a.b, out, dense.Shape(
+        rows: a.rows,
+        cols: a.cols,
+        ntok: n,
+        biased: a.biased,
+        offs: if at == 0 then [] else [0, 0, 0, 4 * at],
+    ))
+
+## `s = x + y` (y through the RMSNorm `post` first where there is one; no y with `add` off), and `out` its norm `nm`. `s` may be
+## `x`, and `out` too. Without a norm only the sum.
+fn EncCard.add_norm(
+    self,
+    m EncModel,
+    x gpu.Buffer,
+    y gpu.Buffer,
+    add bool,
+    post EcNorm,
+    s gpu.Buffer,
+    nm EcNorm,
+    out gpu.Buffer,
+    n int,
+) gpu.Job
+    flags := (if add then 1 else 0)
+        + (if post.on then 2 else 0)
+        + (if nm.on then 4 else 0)
+        + (if m.rms then 8 else 0)
+    gpu.Job(
+        p: self.k["sum"],
+        bufs: [x, y, post.b, s, nm.b, out],
+        consts: [m.dim, flags, ec_bits(m.eps)],
+        n: n,
+    )
+
+## The vectors of `texts` on the device, one after the other: each token's with `POOL_NONE`, else each text's; the last states
+## through the output norm, the pooling and, with `tail`, the dense projections.
+fn EncCard.pass(self, m EncModel, texts List[List[int]], pooling int, tail bool) List[float] ! Fail
+    v := self.pass_on(m, texts, pooling, tail)?
+    v.0.read_f32(v.1)
+
+## `pass` with its numbers left on the device: their buffer, good until the next pass, and how many they are.
+fn EncCard.pass_on(
+    self,
+    m EncModel,
+    texts List[List[int]],
+    pooling int,
+    tail bool,
+)(gpu.Buffer, int) ! Fail
+    n := [t.len() for t in texts].sum()
+    k := if pooling != POOL_NONE then texts.len() elif tail
+        and not self.proj.is_empty() then n else 1
+    b := self.bufs_for(m, n, k)?
+    mut se := List[int]()
+    mut te := List[int]()
+    mut most := 0
+    mut ids := List[(int, int)]()
+    for t in texts
+        a := ids.len()
+        most = most.max(t.len())
+        te.push(a)
+        te.push(a + t.len())
+        for p in 0..t.len()
+            ids.push((t[p], p))
+            se.push(a)
+            se.push(a + t.len())
+    b.se.write_i32(se)
+    if pooling != POOL_NONE
+        b.te.write_i32(te)
+    if self.emb_fmt >= 0
+        b.tok.write_i32([v for t in ids for v in [t.0, t.1]])
+    else
+        step := 32
+        mut xs := List[float]()
+        for part in [
+            ec_rows(m, ids[step * i..(step * i + step).min(n)]) par
+            for i in 0..(n + step - 1) / step
+        ]
+            xs.extend(part)
+        b.x.write_f32(xs)
+    if most > self.bufs.most
+        to := most.max((2 * self.bufs.most).max(64)).min(b.n)
+        for i, inv in self.invs.enumerate()
+            half := m.hd / 2
+            tab := [
+                [if j < inv.len() then (p.to_float() * inv[j]).cos() else 1.0 for j in 0..half].concat(
+                    [if j < inv.len() then (p.to_float() * inv[j]).sin() else 0.0 for j in 0..half],
+                )
+                for p in 0..to
+            ]
+            b.cs[i].write_f32([v for r in tab for v in r])
+        self.bufs.most = to
+    if most > self.bufs.far and not self.rels.is_empty()
+        for r in self.bufs.by
+            r.release()
+        self.bufs.far = most.max(64)
+        mut made := List[gpu.Buffer]()
+        for r in self.rels
+            made.push(ec_f32s(self.dev, ec_by(m, r, self.bufs.far))?)
+        self.bufs.by = made
+    by := self.bufs.by
+    far := self.bufs.far
+    nh := m.n_heads
+    qw := (nh + 2 * m.n_kv) * m.hd
+    none_ := EcNorm(b: self.none_, on: false)
+    mut chunks := List[List[gpu.Job]]()
+    mut js := List[gpu.Job]()
+    # h: a layer's input through its norm
+    pre := m.style == ENC_PRE
+    first := self.layers[0]
+    if self.emb_fmt >= 0
+        js.push(gpu.Job(
+            p: self.k["embed"],
+            bufs: [self.emb, b.tok, self.emb_add, self.emb_pos, b.x],
+            consts: [
+                m.dim,
+                self.emb_fmt,
+                ec_bits(m.emb_scale),
+                (if m.type_row.is_empty() then 0 else 1) + (if m.pos.is_empty() then 0 else 2),
+            ],
+            n: n * m.dim / 4,
+        ))
+    if self.embd.on
+        js.push(self.add_norm(m, b.x, b.y, false, none_, b.x, self.embd, b.x, n))
+    if pre and first.na.on
+        js.push(self.add_norm(m, b.x, b.y, false, none_, b.x, first.na, b.h, n))
+    for li, l in self.layers.enumerate()
+        js.push(self.mul(l.qkv, if pre and l.na.on then b.h else b.x, b.qkv, n))
+        if l.rot >= 0 or l.qk_on != 0
+            js.push(gpu.Job(
+                p: self.k["turn"],
+                bufs: [b.qkv, if l.rot >= 0 then b.cs[l.rot] else self.none_, l.qk, b.se],
+                consts: [
+                    nh,
+                    m.n_kv,
+                    m.hd,
+                    qw,
+                    l.qk_on,
+                    if l.rot >= 0 then 1 else 0,
+                    if m.rms then 1 else 0,
+                    ec_bits(m.eps),
+                ],
+                n: n * (nh + m.n_kv),
+            ))
+        js.push(gpu.Job(
+            p: self.k["attn"],
+            bufs: [b.qkv, b.att, b.se, if l.rel >= 0 then by[l.rel] else self.none_],
+            consts: [
+                n,
+                nh,
+                m.n_kv,
+                m.hd,
+                qw,
+                ec_bits(m.att_scale),
+                l.win,
+                if m.causal then 1 else 0,
+                if l.rel >= 0 then far else 0,
+            ],
+            n: n * nh * ((m.hd + EC_HC - 1) / EC_HC),
+        ))
+        js.push(self.mul(l.o, b.att, b.y, n))
+        mut ffx := b.h
+        if pre
+            js.push(self.add_norm(m, b.x, b.y, true, l.post_a, b.x, l.nf, b.h, n))
+        elif l.na2.on
+            # two norms, the second of a sum with the layer's input
+            js.push(self.add_norm(m, b.x, b.y, true, none_, b.h, l.na, b.h, n))
+            js.push(self.add_norm(m, b.x, b.h, true, none_, b.x, l.na2, b.x, n))
+            ffx = b.x
+        else
+            js.push(self.add_norm(m, b.x, b.y, true, none_, b.x, l.na, b.x, n))
+            ffx = b.x
+        js.push(self.mul(l.gu, ffx, b.gu, n))
+        ml := m.layers[li]
+        two := ml.gated or ml.fused
+        js.push(gpu.Job(
+            p: self.k["act"],
+            bufs: [b.gu, b.f],
+            consts: [l.down.cols, m.act, if two then 1 else 0],
+            n: n * l.down.cols / 4,
+        ))
+        js.push(self.mul(l.down, b.f, b.y, n))
+        if pre
+            next := if li + 1 < self.layers.len() then self.layers[li + 1].na else self.out
+            js.push(self.add_norm(m, b.x, b.y, true, l.post_f, b.x, next, b.h, n))
+        else
+            js.push(self.add_norm(m, b.x, b.y, true, none_, b.x, l.nf, b.x, n))
+        chunks.push(js)
+        js = []
+    if self.out.on and not pre
+        js.push(self.add_norm(m, b.x, b.y, false, none_, b.x, self.out, b.x, n))
+    mut v := if pre and self.out.on then b.h else b.x
+    mut w := m.dim
+    if pooling != POOL_NONE
+        js.push(gpu.Job(
+            p: self.k["pool"],
+            bufs: [v, b.te, b.vs[0]],
+            consts: [m.dim, pooling],
+            n: k * m.dim / 4,
+        ))
+        v = b.vs[0]
+    if tail
+        for i, a in self.proj.enumerate()
+            js.push(self.mul(a, v, b.vs[i + 1], k))
+            v = b.vs[i + 1]
+            w = a.rows
+    if not js.is_empty()
+        chunks.push(js)
+    self.dev.run_chunks(chunks) else e
+        return ec_err(e)
+    (v, (if pooling == POOL_NONE then n else k) * w)
+
+## The embeddings of tokens at positions, one after the other.
+fn ec_rows(m EncModel, ids List[(int, int)]) List[float]
+    mut o := List[float]()
+    o.reserve(ids.len() * m.dim)
+    for t in ids
+        o.extend(enc_embed(m, t.0, t.1))
+    o
+
+## What a head adds to a score by distance: `[h * (2 * most + 1) + key - query + most]`.
+fn ec_by(m EncModel, rel List[float], most int, both bool = true) List[float]
+    mut o := List[float]()
+    for h in 0..m.n_heads
+        slope := if m.alibi > 0.0 then alibi_slope(m.alibi, m.n_heads, h) else 0.0
+        for d in -most..most + 1
+            o.push(if m.alibi > 0.0 then -slope * d.abs().to_float() else rel[rel_bucket(d.max(0), (-d).max(0), m.n_bkts, both) * m.n_heads + h])
+    o
+
+## `embed_texts` on the device: each text's vectors, in the order of `texts`.
+fn enc_card_texts(
+    g EncCard,
+    m EncModel,
+    texts List[List[int]],
+    asked int,
+) List[List[List[float]]] ! Fail
+    pooling := if asked == POOL_RANK then m.rank_pool else asked
+    ord := [i for i in 0..texts.len()].sorted(by: |i| -texts[i].len())
+    mut out := [List[List[float]]() for _i in 0..texts.len()]
+    mut a := 0
+    while a < ord.len()
+        mut b := a
+        mut n := 0
+        while b < ord.len() and (b == a or n + texts[ord[b]].len() <= EC_PASS)
+            n += texts[ord[b]].len()
+            b += 1
+        x := g.pass(m, [texts[i] for i in ord[a..b]], pooling, asked != POOL_RANK)?
+        if x.any(|v| v.is_nan() or v.is_infinite())
+            return Fail(msg: "the device's output is not numbers")
+        w := x.len() / (if pooling == POOL_NONE then n else b - a)
+        mut at := 0
+        for i in ord[a..b]
+            for _ in 0..(if pooling == POOL_NONE then texts[i].len() else 1)
+                out[i].push(x[at..at + w])
+                at += w
+        a = b
+    out
+
+## How far the device's vectors of two made-up texts are from the CPU's: 1 less the smallest cosine, over the tokens and over
+## the texts. `m` is in its exact form.
+pub fn enc_card_check(g EncCard, m EncModel) float ! Fail
+    top := m.embed.rows
+    ids := [[(7 * i * i + 3 * i + 5) % top for i in 0..n] for n in [3, 7]]
+    mut far := 0.0
+    for p in [
+        POOL_NONE,
+        if m.pooling == POOL_NONE or m.pooling == POOL_RANK then POOL_MEAN else m.pooling,
+    ]
+        got := enc_card_texts(g, m, ids, p)?
+        want := embed_texts_cpu(m, ids, p)
+        for t in 0..ids.len()
+            for i in 0..want[t].len()
+                far = far.max(1.0 - ec_cos(got[t][i], want[t][i]))
+    far
+
+fn ec_cos(a List[float], b List[float]) float
+    a.dot(b) / (a.dot(a) * b.dot(b)).sqrt().max(1.0e-300)
+
+EC_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+    #define EC_HC 64
+
+    // Four weights a thread from a Q8_0 matrix, in half precision from number 4 to on.
+    kernel void ec_q8(device const ushort *w [[buffer(0)]], device half4 *out [[buffer(1)]], constant int &to [[buffer(2)]],
+        uint g [[thread_position_in_grid]]) \{
+        device const ushort *b = w + long(g / 8u) * 17;
+        device const char *q = (device const char *)(b + 1) + int(g % 8u) * 4;
+        out[long(to) + long(g)] = half4(float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])) * float(as_type<half>(b[0])));
+    }
+
+    // Four numbers a thread of a token's row: times the scale, plus the row for every token (1) and the position's (2).
+    kernel void ec_embed(device const ushort *w [[buffer(0)]], device const int *t [[buffer(1)]], device const float4 *add [[buffer(2)]],
+        device const float4 *pos [[buffer(3)]], device float4 *x [[buffer(4)]], constant int &dim [[buffer(5)]], constant int &fmt [[buffer(6)]],
+        constant int &scb [[buffer(7)]], constant int &flags [[buffer(8)]], uint g [[thread_position_in_grid]]) \{
+        int d4 = dim / 4;
+        int k = int(g) / d4;
+        int c = int(g) % d4;
+        long row = long(t[2 * k]);
+        float4 v;
+        if (fmt == 0) \{
+            v = float4(((device const half4 *)w)[row * long(d4) + long(c)]);
+        } else \{
+            device const ushort *b = w + row * long(dim / 32 * 17) + long(c / 8 * 17);
+            device const char *q = (device const char *)(b + 1) + c % 8 * 4;
+            v = float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])) * float(as_type<half>(b[0]));
+        }
+        v = v * as_type<float>(scb);
+        if ((flags & 1) != 0) v = v + add[c];
+        if ((flags & 2) != 0) v = v + pos[long(t[2 * k + 1]) * long(d4) + long(c)];
+        x[g] = v;
+    }
+
+    // Four numbers a thread of a text's vector: its tokens' mean (1), its first token's (2) or its last one's (3).
+    kernel void ec_pool(device const float4 *x [[buffer(0)]], device const int *te [[buffer(1)]], device float4 *out [[buffer(2)]],
+        constant int &dim [[buffer(3)]], constant int &mode [[buffer(4)]], uint g [[thread_position_in_grid]]) \{
+        int d4 = dim / 4;
+        int k = int(g) / d4;
+        int c = int(g) % d4;
+        int a = te[2 * k];
+        int b = te[2 * k + 1];
+        if (mode == 2) b = a + 1;
+        if (mode == 3) a = b - 1;
+        float4 s = float4(0.0f);
+        for (int p = a; p < b; p++) s = s + x[long(p) * long(d4) + long(c)];
+        out[g] = s / float(b - a);
+    }
+
+    // A thread a token: s = x + y (flags 1; y through the RMSNorm pw first, 2), then out = its norm w, b (4; RMSNorm with 8).
+    kernel void ec_sum(device const float4 *x [[buffer(0)]], device const float4 *y [[buffer(1)]], device const float4 *pw [[buffer(2)]],
+        device float4 *s [[buffer(3)]], device const float4 *w [[buffer(4)]], device float4 *out [[buffer(5)]], constant int &dim [[buffer(6)]],
+        constant int &flags [[buffer(7)]], constant int &epsb [[buffer(8)]], uint g [[thread_position_in_grid]]) \{
+        int d4 = dim / 4;
+        long a = long(g) * long(d4);
+        float eps = as_type<float>(epsb);
+        float pk = 1.0f;
+        if ((flags & 2) != 0) \{
+            float z = 0.0f;
+            for (int i = 0; i < d4; i++) z += dot(y[a + i], y[a + i]);
+            pk = 1.0f / sqrt(z / float(dim) + eps);
+        }
+        float sum = 0.0f;
+        float sq = 0.0f;
+        for (int i = 0; i < d4; i++) \{
+            float4 v = x[a + i];
+            if ((flags & 1) != 0) \{
+                float4 u = y[a + i];
+                if ((flags & 2) != 0) u = u * pk * pw[i];
+                v = v + u;
+            }
+            s[a + i] = v;
+            sum += v.x + v.y + v.z + v.w;
+            sq += dot(v, v);
+        }
+        if ((flags & 4) == 0) return;
+        float mean = (flags & 8) != 0 ? 0.0f : sum / float(dim);
+        if ((flags & 8) == 0) \{
+            sq = 0.0f;
+            for (int i = 0; i < d4; i++) \{
+                float4 v = s[a + i] - mean;
+                sq += dot(v, v);
+            }
+        }
+        float k = 1.0f / sqrt(sq / float(dim) + eps);
+        for (int i = 0; i < d4; i++) out[a + i] = (s[a + i] - mean) * k * w[i] + w[d4 + i];
+    }
+
+    // A thread a head of a token's queries, then of its keys: the head's norm (on 1 for queries, 2 for keys) and its rotation in
+    // halves, in place. cs: hd / 2 cosines and as many sines a position.
+    kernel void ec_turn(device float *z [[buffer(0)]], device const float *cs [[buffer(1)]], device const float *qk [[buffer(2)]],
+        device const int *se [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &hd [[buffer(6)]],
+        constant int &qw [[buffer(7)]], constant int &on [[buffer(8)]], constant int &rot [[buffer(9)]], constant int &rms [[buffer(10)]],
+        constant int &epsb [[buffer(11)]], uint g [[thread_position_in_grid]]) \{
+        int t = int(g) / (nh + nkv);
+        int h = int(g) % (nh + nkv);
+        bool isk = h >= nh;
+        device float *v = z + long(t) * long(qw) + long(h * hd);
+        int hf = hd / 2;
+        float k = 1.0f;
+        float mean = 0.0f;
+        bool nm = (on & (isk ? 2 : 1)) != 0;
+        long w = isk ? long(2 * nh * hd + (h - nh) * hd) : long(h * hd);
+        int wb = isk ? nkv * hd : nh * hd;
+        if (nm) \{
+            float s = 0.0f;
+            if (rms == 0) \{
+                for (int i = 0; i < hd; i++) mean += v[i];
+                mean /= float(hd);
+            }
+            for (int i = 0; i < hd; i++) s += (v[i] - mean) * (v[i] - mean);
+            k = 1.0f / sqrt(s / float(hd) + as_type<float>(epsb));
+        }
+        device const float *c = cs + long(t - se[2 * t]) * long(hd);
+        for (int i = 0; i < hf; i++) \{
+            float a = v[i];
+            float b = v[i + hf];
+            if (nm) \{
+                a = (a - mean) * k * qk[w + i] + qk[w + wb + i];
+                b = (b - mean) * k * qk[w + hf + i] + qk[w + wb + hf + i];
+            }
+            if (rot != 0) \{
+                float p = a * c[i] - b * c[i + hf];
+                b = b * c[i] + a * c[i + hf];
+                a = p;
+            }
+            v[i] = a;
+            v[i + hf] = b;
+        }
+    }
+
+    // A thread up to EC_HC numbers of a query head of a token: one walk of the keys it sees. The values are summed by
+    // exp(score - m), m a score met so far; where one is 16 above, the sums are scaled down to it.
+    kernel void ec_attn(device const float *z [[buffer(0)]], device float *out [[buffer(1)]], device const int *se [[buffer(2)]],
+        device const float *by [[buffer(3)]], constant int &n [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]],
+        constant int &hd [[buffer(7)]], constant int &qw [[buffer(8)]], constant int &scb [[buffer(9)]], constant int &win [[buffer(10)]],
+        constant int &causal [[buffer(11)]], constant int &most [[buffer(12)]], uint g [[thread_position_in_grid]]) \{
+        int t = int(g) % n;
+        int r = int(g) / n;
+        int h = r % nh;
+        int c0 = r / nh * EC_HC;
+        int kh = h / (nh / nkv);
+        int lo = se[2 * t];
+        int hi = se[2 * t + 1];
+        if (win > 0) \{
+            lo = max(lo, t - win);
+            hi = min(hi, t + win + 1);
+        }
+        if (causal != 0) hi = min(hi, t + 1);
+        device const float *q = z + long(t) * long(qw) + long(h * hd);
+        device const float *b = by + long(h) * long(2 * most + 1) + long(most - t);
+        float scale = as_type<float>(scb);
+        int nc = min(EC_HC, hd - c0);
+        float acc[EC_HC];
+        for (int i = 0; i < EC_HC; i++) acc[i] = 0.0f;
+        float m = -3.0e38f;
+        float sum = 0.0f;
+        for (int p = lo; p < hi; p++) \{
+            device const float *k = z + long(p) * long(qw) + long((nh + kh) * hd);
+            float s = 0.0f;
+            for (int i = 0; i < hd; i++) s += q[i] * k[i];
+            s *= scale;
+            if (most > 0) s += b[p];
+            if (s > m + 16.0f) \{
+                float a = exp(m - s);
+                sum *= a;
+                for (int i = 0; i < EC_HC; i++) acc[i] *= a;
+                m = s;
+            }
+            float e = exp(s - m);
+            sum += e;
+            device const float *v = k + long(nkv * hd + c0);
+            for (int i = 0; i < EC_HC; i++) if (i < nc) acc[i] += e * v[i];
+        }
+        device float *o = out + long(t) * long(nh * hd) + long(h * hd + c0);
+        for (int i = 0; i < nc; i++) o[i] = acc[i] / sum;
+    }
+
+    // `ec_attn` for one token's queries q over n keys and values, sw numbers apart, from numbers ko and vo of z on. by: what a
+    // score of head h gets by distance (key - query + most), none with most 0; the query is at pos.
+    kernel void ec_one(device const float *q [[buffer(0)]], device const float *z [[buffer(1)]], device const float *by [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]],
+        constant int &hd [[buffer(7)]], constant int &sw [[buffer(8)]], constant int &ko [[buffer(9)]], constant int &vo [[buffer(10)]],
+        constant int &scb [[buffer(11)]], constant int &most [[buffer(12)]], constant int &pos [[buffer(13)]],
+        uint g [[thread_position_in_grid]]) \{
+        int h = int(g) % nh;
+        int c0 = int(g) / nh * EC_HC;
+        int kh = h / (nh / nkv);
+        float scale = as_type<float>(scb);
+        int nc = min(EC_HC, hd - c0);
+        float acc[EC_HC];
+        for (int i = 0; i < EC_HC; i++) acc[i] = 0.0f;
+        float m = -3.0e38f;
+        float sum = 0.0f;
+        for (int p = 0; p < n; p++) \{
+            device const float *k = z + long(p) * long(sw) + long(ko + kh * hd);
+            float s = 0.0f;
+            for (int i = 0; i < hd; i++) s += q[h * hd + i] * k[i];
+            s *= scale;
+            if (most > 0) s += by[long(h) * long(2 * most + 1) + long(most + p - pos)];
+            if (s > m + 16.0f) \{
+                float a = exp(m - s);
+                sum *= a;
+                for (int i = 0; i < EC_HC; i++) acc[i] *= a;
+                m = s;
+            }
+            float e = exp(s - m);
+            sum += e;
+            device const float *v = z + long(p) * long(sw) + long(vo + kh * hd + c0);
+            for (int i = 0; i < EC_HC; i++) if (i < nc) acc[i] += e * v[i];
+        }
+        for (int i = 0; i < nc; i++) out[h * hd + c0 + i] = acc[i] / sum;
+    }
+
+    // f = act(a) b, a and b the halves of a token's row, or act(a) where there is one.
+    kernel void ec_act(device const float4 *z [[buffer(0)]], device float4 *f [[buffer(1)]], constant int &ffn [[buffer(2)]],
+        constant int &act [[buffer(3)]], constant int &two [[buffer(4)]], uint g [[thread_position_in_grid]]) \{
+        int n4 = ffn / 4;
+        long t = long(int(g) / n4);
+        long c = long(int(g) % n4);
+        float4 v = z[t * long(two != 0 ? 2 * n4 : n4) + c];
+        float4 a = max(v, 0.0f);
+        // 1 + tanh(u) is 2 / (1 + exp(-2u)), which loses nothing where tanh is near -1
+        if (act == 0) a = v / (1.0f + exp(-1.5957691f * v * (1.0f + 0.044715f * v * v)));
+        if (act == 1) \{
+            float4 u = abs(v) * 0.70710678f;
+            float4 q = 1.0f / (1.0f + 0.3275911f * u);
+            float4 e = ((((1.061405429f * q - 1.453152027f) * q + 1.421413741f) * q - 0.284496736f) * q + 0.254829592f) * q * exp(-u * u);
+            a = max(v, 0.0f) - 0.5f * abs(v) * e;
+        }
+        if (act == 2) a = v / (1.0f + exp(-v));
+        if (two != 0) a = a * z[t * long(2 * n4) + c + long(n4)];
+        f[g] = a;
+    }
+"""
