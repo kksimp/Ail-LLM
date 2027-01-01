@@ -213,6 +213,8 @@ def main():
         return encoder(arch, out, vocab_from, seed)
     if arch in ("rwkv7", "arwkv7"):
         return rwkv7(arch, out, vocab_from, seed)
+    if arch == "gemma4":
+        return gemma4(out, vocab_from, seed)
     if arch == "rwkv6":
         return rwkv6(out, vocab_from, seed)
     if arch in ("nemotron_h", "falcon_mamba", "granitehybrid", "lfm2moe"):
@@ -666,9 +668,9 @@ class Tiny:
         for name, v in settings.items():
             self.w.add_key_value(f"{self.arch}.{name.replace('__', '.')}", v, kind(v))
 
-    def t(self, name, *shape, one=False):
+    def t(self, name, *shape, one=False, size=1.0):
         a = self.rng.standard_normal(shape)
-        a = (1.0 + 0.1 * a if one else a / np.sqrt(shape[-1])).astype(np.float32)
+        a = (size * (1.0 + 0.1 * a) if one else a / np.sqrt(shape[-1])).astype(np.float32)
         if "--experts" in sys.argv and "_exps" in name:
             from gguf import quants
             qt = getattr(gguf.GGMLQuantizationType, sys.argv[sys.argv.index("--experts") + 1])
@@ -791,6 +793,44 @@ def rwkv7(arch, out, vocab_from, seed):
             f.t(f"{p}.channel_mix_lerp_k.weight", 1, 1, dim)
             f.t(f"{p}.channel_mix_key.weight", ffn, dim)
             f.t(f"{p}.channel_mix_value.weight", dim, ffn)
+    f.end()
+
+
+def gemma4(out, vocab_from, seed):
+    """Gemma 4's small decoders: 6 layers, window, window, global, then a window and two global ones that share the caches of the
+    layers before, 64 wide, 4 heads of 64 (32 in the window layers) with 2 of keys (norms of 0.3: at 1 the scores of random heads
+    are so far apart that a rounding changes the text), a window of 24, per-layer inputs of 32."""
+    f = Tiny("gemma4", out, vocab_from, seed)
+    dim, nh, nkv, pl, nl, swa = 64, 4, 2, 32, 6, [True, True, False, True, False, False]
+    f.k(context_length=32768, embedding_length=dim, block_count=nl, attention__head_count=nh, attention__head_count_kv=nkv,
+        rope__freq_base=1000000.0, rope__freq_base_swa=10000.0, attention__layer_norm_rms_epsilon=1e-6, attention__key_length=64,
+        attention__value_length=64, attention__key_length_swa=32, attention__value_length_swa=32, final_logit_softcapping=30.0,
+        attention__sliding_window=24, attention__shared_kv_layers=3, embedding_length_per_layer_input=pl,
+        rope__dimension_count=64, rope__dimension_count_swa=32)
+    f.w.add_array("gemma4.feed_forward_length", [96] * 3 + [160] * 3)
+    f.w.add_array("gemma4.attention.sliding_window_pattern", swa)
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output_norm.weight", dim, one=True)
+    f.t("rope_freqs.weight", 32, one=True)
+    f.t("per_layer_token_embd.weight", f.vocab, nl * pl)
+    f.t("per_layer_model_proj.weight", nl * pl, dim)
+    f.t("per_layer_proj_norm.weight", pl, one=True)
+    for i, w in enumerate(swa):
+        p, hd, ffn = f"blk.{i}", 32 if w else 64, 96 if i < 3 else 160
+        for name in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm", "post_norm"):
+            f.t(f"{p}.{name}.weight", dim, one=True)
+        for name in ("attn_q_norm", "attn_k_norm"):
+            f.t(f"{p}.{name}.weight", hd, one=True, size=0.3)
+        f.t(f"{p}.layer_output_scale.weight", 1, one=True)
+        f.t(f"{p}.attn_q.weight", nh * hd, dim)
+        f.t(f"{p}.attn_k.weight", nkv * hd, dim)
+        f.t(f"{p}.attn_v.weight", nkv * hd, dim)
+        f.t(f"{p}.attn_output.weight", dim, nh * hd)
+        f.t(f"{p}.ffn_gate.weight", ffn, dim)
+        f.t(f"{p}.ffn_up.weight", ffn, dim)
+        f.t(f"{p}.ffn_down.weight", dim, ffn)
+        f.t(f"{p}.inp_gate.weight", pl, dim)
+        f.t(f"{p}.proj.weight", dim, pl)
     f.end()
 
 

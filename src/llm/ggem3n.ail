@@ -1,0 +1,448 @@
+use std.gpu
+
+# Gemma 3n's decoder (gemma3n.ail) on Gemma 4's plan (ggem.ail): the same attention, caches and per-layer inputs, with four
+# streams of the hidden state (AltUp) predicted before each layer and corrected after it, a small learned residual (LAuReL) and
+# activation sparsity in the first layers' MLPs. What the streams need is four small kernels a layer, each a token a threadgroup.
+#
+# A stream's tokens lie together: stream k of token t starts at (k * tmax + t) * dim, so a product reads any stream as it is.
+
+## A layer's own parts.
+struct G3nGpu
+    ## The router's rows times its input norm's weights, four numbers a column.
+    route gpu.Buffer
+    predict gpu.Buffer
+    correct gpu.Buffer
+    correct_scale gpu.Buffer
+    laurel_l KMat
+    laurel_r KMat
+    laurel_norm gpu.Buffer
+    sparse bool
+
+pub struct G3nDev
+    ps Map[str, gpu.Pipeline]
+    layers List[G3nGpu]
+    ## `altup_proj`'s matrices, one after the other, and `altup_unembd_proj`'s, each alone.
+    up KMat
+    unembd List[KMat]
+    xs gpu.Buffer
+    pred gpu.Buffer
+    ## LAuReL's narrow row and its output.
+    lo gpu.Buffer
+    lr gpu.Buffer
+
+G3N_KERNELS := ["open", "pred", "al", "cut", "corr", "pp", "last", "mean"]
+
+## The graph the plan runs: Gemma 4's, or Gemma 3n's layers in its form.
+fn gem_graph(m Model) G4?
+    if is_g4(m)
+        return m.g4
+    g := m.g3n else return none
+    if g.pl <= 0
+        return none
+    G4(
+        layers: [
+            G4Layer(
+                hd: m.cfg.hd,
+                inp_gate: gl.inp_gate,
+                proj: gl.proj,
+                post_norm: gl.post_norm,
+                out_scale: 1.0,
+            )
+            for gl in g.layers
+        ],
+        pl_embd: g.pl_embd,
+        pl_proj: g.pl_proj,
+        pl_norm: g.pl_norm,
+        pl: g.pl,
+        kv_from: KV_LAYERS,
+        inv_swa: m.inv_swa,
+        v_norm: true,
+    )
+
+## Why Gemma 3n's own parts of `m` cannot run, or "".
+fn g3n_gpu_why(m Model) str
+    if not is_g3n(m)
+        return ""
+    g := m.g3n else return "no Gemma 3n graph"
+    dim := m.cfg.dim
+    if m.cfg.n_layers <= KV_LAYERS
+        return "a Gemma 3n of {m.cfg.n_layers} layers"
+    if dim % 4 != 0
+        return "a width of {dim}"
+    for i, gl in g.layers.enumerate()
+        if gl.router.rows != ALTUP or gl.router.cols != dim or not gl.router.bias.is_empty()
+            return "a router of another shape"
+        if gl.router_norm.len() != dim
+            or gl.correct_scale.len() != dim
+            or gl.laurel_norm.len() != dim
+            return "a layer's AltUp or LAuReL norms have another shape"
+        if gl.post_norm.len() != dim
+            or m.layers[i].post1.len() != dim
+            or m.layers[i].post2.len() != dim
+            return "a layer lacks a norm"
+    for q in g3n_mats(g)
+        if not q.bias.is_empty()
+            return "a matrix has a bias"
+    ""
+
+## The matrices Gemma 3n has beside `gem_mats`.
+fn g3n_mats(g G3n) List[QLin]
+    mut qs := g.up.concat(g.unembd)
+    for gl in g.layers
+        qs.extend([gl.laurel_l, gl.laurel_r])
+    qs
+
+## Gemma 3n's parts on the device, for passes of `tm` tokens; none for Gemma 4.
+fn g3n_open(dev gpu.Device, m Model, kp KProd, tm int) G3nDev? ! Fail
+    if not is_g3n(m)
+        return none
+    g := m.g3n else return none
+    dim := m.cfg.dim
+    lib := dev.library(G3N_MSL) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in G3N_KERNELS
+        ps[e] = lib.pipeline(dev, "g3n_{e}") else err
+            return Fail(msg: "g3n_{e}: {err}")
+    mut layers := List[G3nGpu]()
+    for i, gl in g.layers.enumerate()
+        rows := [dequant_row(m.d, gl.router, m.bf, r) for r in 0..ALTUP]
+        route := [rows[j % ALTUP][j / ALTUP] * gl.router_norm[j / ALTUP] for j in 0..ALTUP * dim]
+        layers.push(G3nGpu(
+            route: fbuf(dev, route)?,
+            predict: fbuf(dev, gl.predict)?,
+            correct: fbuf(dev, gl.correct)?,
+            correct_scale: fbuf(dev, gl.correct_scale)?,
+            laurel_l: gem_small(dev, m, gl.laurel_l, kp)?,
+            laurel_r: gem_small(dev, m, gl.laurel_r, kp)?,
+            laurel_norm: fbuf(dev, gl.laurel_norm)?,
+            sparse: i < SPARSE_LAYERS,
+        ))
+    mut un := List[KMat]()
+    for q in g.unembd
+        un.push(kmat(dev, m, [q], true)?)
+    G3nDev(
+        ps: ps,
+        layers: layers,
+        up: kmat(dev, m, g.up, true)?,
+        unembd: un,
+        xs: hyb_zeros(dev, ALTUP * tm * dim)?,
+        pred: hyb_zeros(dev, ALTUP * tm * dim)?,
+        lo: hyb_zeros(dev, tm * (g.layers.map(|l| l.laurel_l.rows).max() else 1))?,
+        lr: hyb_zeros(dev, tm * dim)?,
+    )
+
+## A kernel of a token a threadgroup of 256.
+fn GemDev.g3n_job(self, n G3nDev, name str, bufs List[gpu.Buffer], consts List[int], nt int) gpu.Job
+    gpu.Job(
+        p: n.ps[name],
+        bufs: bufs,
+        consts: [self.dim, self.tmax * self.dim, fbits(self.eps)].concat(consts),
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## The streams of `nt` tokens from their embedding rows in `x`.
+fn GemDev.g3n_start(self, n G3nDev, nt int, mut js HybJobs)
+    js.add("altup in", self.kp.prod(
+        n.up,
+        self.x,
+        0,
+        self.raw,
+        (ALTUP - 1) * self.dim,
+        nt,
+        false,
+        false,
+    ))
+    js.add("altup in", [self.g3n_job(n, "open", [self.x, self.raw, n.xs], [], nt)])
+
+## As `GemDev.layer_jobs`.
+fn GemDev.g3n_layer(self, n G3nDev, li int, pos0 int, nt int, at int, stride int, mut js HybJobs)
+    l := self.layers[li]
+    gl := n.layers[li]
+    kp := self.kp
+    st := self.kv.at[l.src]
+    dim := self.dim
+    js.add("altup", [self.g3n_job(
+        n,
+        "pred",
+        [n.xs, gl.route, gl.predict, l.ln, n.pred, self.h],
+        [],
+        nt,
+    )])
+    js.add("att in", kp.prod(l.qkv, self.h, 0, self.raw, l.qkv.rows, nt, false, false))
+    js.add("laurel", kp.prod(gl.laurel_l, self.h, 0, n.lo, gl.laurel_l.rows, nt, false, false))
+    js.add("prep", [self.prep_job(l, li, st, pos0, nt)])
+    js.add("laurel", kp.prod(gl.laurel_r, n.lo, 0, n.lr, dim, nt, false, false))
+    js.add("attn", [self.att_job(l, st, pos0, nt)])
+    js.add("att out", kp.prod(l.o, self.o, 0, self.y, dim, nt, false, false))
+    js.add("join", [self.g3n_job(
+        n,
+        "al",
+        [self.y, l.post1 else self.lnf, n.pred, n.lr, gl.laurel_norm, l.ln2, self.x, self.h],
+        [],
+        nt,
+    )])
+    self.mlp_jobs(l, if gl.sparse then n.ps["cut"] else none, nt, mut js)
+    js.add("altup", [self.g3n_job(
+        n,
+        "corr",
+        [
+            self.y,
+            l.post2 else self.lnf,
+            self.x,
+            n.pred,
+            gl.route,
+            gl.correct,
+            gl.correct_scale,
+            n.xs,
+            self.h,
+        ],
+        [],
+        nt,
+    )])
+    ig := l.ig else return
+    back := l.proj else return
+    js.add("pl gate", kp.prod(ig, self.h, 0, self.ga, self.pl, nt, false, false))
+    js.add("glu", [self.gate_job(nt, at, stride)])
+    js.add("pl proj", kp.prod(back, self.ga, 0, self.y, dim, nt, false, true))
+    js.add("altup", [self.g3n_job(n, "pp", [self.y, l.post3 else self.lnf, n.xs], [], nt)])
+
+## The first token of each stream takes token `last`.
+fn GemDev.g3n_last(self, n G3nDev, last int) gpu.Job
+    gpu.Job(
+        p: n.ps["last"],
+        bufs: [n.xs],
+        consts: [self.dim, self.tmax * self.dim, last * self.dim],
+        n: ALTUP * self.dim,
+    )
+
+## The first token's hidden state from its streams, into `x`.
+fn GemDev.g3n_end(self, n G3nDev, mut js HybJobs)
+    dim := self.dim
+    mut ps := List[gpu.Job]()
+    for k, u in n.unembd.enumerate()
+        ps.extend(self.kp.prod_at(
+            u,
+            n.xs,
+            4 * (k + 1) * self.tmax * dim,
+            self.raw,
+            k * dim,
+            dim,
+            1,
+            false,
+            false,
+        ))
+    js.add("altup out", ps)
+    js.add("altup out", [self.g3n_job(n, "mean", [n.xs, self.raw, self.x], [], 1)])
+
+G3N_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // The sum over the threadgroup of 256 of what each lane adds (f4: four sums), in every lane.
+    #define G3_SUM(s, sh, sg) \\
+        sh[sg] = simd_sum(s); \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        s = sh[0]; \\
+        for (int k_ = 1; k_ < 8; k_++) s += sh[k_]; \\
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #define G3_ARGS uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]
+
+    // The router's four outputs through tanh, of which large ones are NaN in fast arithmetic.
+    static inline float4 g3_tanh(float4 v) \{ return tanh(clamp(v, float4(-15.0f), float4(15.0f))); }
+
+    // The streams: the embedding e, and its three projections a (one after the other) at its magnitude.
+    kernel void g3n_open(device const float *e [[buffer(0)]], device const float *a [[buffer(1)]], device float *xs [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &S [[buffer(4)]], constant int &epsb [[buffer(5)]], G3_ARGS) \{
+        threadgroup float4 sh[8];
+        long o = long(g) * long(n);
+        device const float *ar = a + 3 * o;
+        float4 s = float4(0.0f);
+        for (int i = int(t); i < n; i += 256) \{ float4 v = float4(e[o + i], ar[i], ar[n + i], ar[2 * n + i]); s += v * v; }
+        G3_SUM(s, sh, sg)
+        float top = sqrt(s.x);
+        float4 r = top * rsqrt(max(s, float4(1e-30f)));
+        for (int i = int(t); i < n; i += 256) \{
+            xs[o + i] = e[o + i];
+            xs[long(S) + o + i] = ar[i] * r.y;
+            xs[2 * long(S) + o + i] = ar[n + i] * r.z;
+            xs[3 * long(S) + o + i] = ar[2 * n + i] * r.w;
+        }
+    }
+
+    // Each stream plus what the router of the first predicts of all four, and the first of them normed by w.
+    kernel void g3n_pred(device const float *xs [[buffer(0)]], device const float4 *route [[buffer(1)]],
+        device const float4 *co [[buffer(2)]], device const float *w [[buffer(3)]], device float *pr [[buffer(4)]],
+        device float *h [[buffer(5)]], constant int &n [[buffer(6)]], constant int &S [[buffer(7)]], constant int &epsb [[buffer(8)]],
+        G3_ARGS) \{
+        threadgroup float4 sh[8];
+        threadgroup float ss[8];
+        long o = long(g) * long(n);
+        float4 d = float4(0.0f);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = xs[o + i]; s += v * v; d += v * route[i]; }
+        G3_SUM(d, sh, sg)
+        G3_SUM(s, ss, sg)
+        float eps = as_type<float>(epsb);
+        float4 md = g3_tanh(d * (rsqrt(s / float(n) + eps) / float(n)));
+        float4 c[4];
+        for (int j = 0; j < 4; j++) c[j] = float4(dot(co[4 * j], md), dot(co[4 * j + 1], md), dot(co[4 * j + 2], md), dot(co[4 * j + 3], md));
+        s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float4 v = float4(xs[o + i], xs[long(S) + o + i], xs[2 * long(S) + o + i], xs[3 * long(S) + o + i]);
+            float a = v.x + dot(c[0], v);
+            s += a * a;
+            pr[o + i] = a;
+            pr[long(S) + o + i] = v.y + dot(c[1], v);
+            pr[2 * long(S) + o + i] = v.z + dot(c[2], v);
+            pr[3 * long(S) + o + i] = v.w + dot(c[3], v);
+        }
+        G3_SUM(s, ss, sg)
+        float r = rsqrt(s / float(n) + eps);
+        for (int i = int(t); i < n; i += 256) h[o + i] = pr[o + i] * r * w[i];
+    }
+
+    // al = (the attention's output y normed by p1, the first stream, the layer's input h and LAuReL's lr normed by lw) over the
+    // root of two; h = al normed by w2.
+    kernel void g3n_al(device const float *y [[buffer(0)]], device const float *p1 [[buffer(1)]], device const float *pr [[buffer(2)]],
+        device const float *lr [[buffer(3)]], device const float *lw [[buffer(4)]], device const float *w2 [[buffer(5)]],
+        device float *al [[buffer(6)]], device float *h [[buffer(7)]], constant int &n [[buffer(8)]], constant int &S [[buffer(9)]],
+        constant int &epsb [[buffer(10)]], G3_ARGS) \{
+        threadgroup float2 sh[8];
+        threadgroup float ss[8];
+        long o = long(g) * long(n);
+        float2 d = float2(0.0f);
+        for (int i = int(t); i < n; i += 256) \{ float2 v = float2(y[o + i], lr[o + i]); d += v * v; }
+        G3_SUM(d, sh, sg)
+        float eps = as_type<float>(epsb);
+        float2 r = rsqrt(d / float(n) + eps);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float v = (y[o + i] * r.x * p1[i] + pr[o + i] + h[o + i] + lr[o + i] * r.y * lw[i]) * 0.70710678f;
+            al[o + i] = v;
+            s += v * v;
+        }
+        G3_SUM(s, ss, sg)
+        float q = rsqrt(s / float(n) + eps);
+        for (int i = int(t); i < n; i += 256) h[o + i] = al[o + i] * q * w2[i];
+    }
+
+    static inline float g3_gelu(float x) \{
+        if (x > 10.0f) return x;
+        if (x < -10.0f) return 0.0f;
+        return 0.5f * x * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x)));
+    }
+
+    // a = the GELU of what the gate a has above its mean and 1.645 standard deviations (of n - 1), times u.
+    kernel void g3n_cut(device float *a [[buffer(0)]], device const float *u [[buffer(1)]], constant int &n [[buffer(2)]], G3_ARGS) \{
+        threadgroup float ss[8];
+        long o = long(g) * long(n);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) s += a[o + i];
+        G3_SUM(s, ss, sg)
+        float mean = s / float(n);
+        s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = a[o + i] - mean; s += v * v; }
+        G3_SUM(s, ss, sg)
+        float cut = mean + sqrt(s / float(n - 1)) * 1.6448533535f;
+        for (int i = int(t); i < n; i += 256) a[o + i] = g3_gelu(max(a[o + i] - cut, 0.0f)) * u[o + i];
+    }
+
+    // The layer's output, al plus y normed by p2, corrects every predicted stream by what the router makes of it; h = the first
+    // one times cs, the per-layer input's gate's.
+    kernel void g3n_corr(device const float *y [[buffer(0)]], device const float *p2 [[buffer(1)]], device const float *al [[buffer(2)]],
+        device const float *pr [[buffer(3)]], device const float4 *route [[buffer(4)]], device const float4 *co [[buffer(5)]],
+        device const float *cs [[buffer(6)]], device float *xs [[buffer(7)]], device float *h [[buffer(8)]],
+        constant int &n [[buffer(9)]], constant int &S [[buffer(10)]], constant int &epsb [[buffer(11)]], G3_ARGS) \{
+        threadgroup float4 sh[8];
+        threadgroup float ss[8];
+        long o = long(g) * long(n);
+        float eps = as_type<float>(epsb);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = y[o + i]; s += v * v; }
+        G3_SUM(s, ss, sg)
+        float r = rsqrt(s / float(n) + eps);
+        float4 d = float4(0.0f);
+        s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float v = y[o + i] * r * p2[i] + al[o + i];
+            s += v * v;
+            d += v * route[i];
+        }
+        G3_SUM(d, sh, sg)
+        G3_SUM(s, ss, sg)
+        float4 md = g3_tanh(d * (rsqrt(s / float(n) + eps) / float(n)));
+        float4 c = 1.0f + float4(dot(co[0], md), dot(co[1], md), dot(co[2], md), dot(co[3], md));
+        for (int i = int(t); i < n; i += 256) \{
+            float a = pr[o + i];
+            float v = y[o + i] * r * p2[i] + al[o + i] - a;
+            a += v * c.x;
+            xs[o + i] = a;
+            h[o + i] = a * cs[i];
+            xs[long(S) + o + i] = pr[long(S) + o + i] + v * c.y;
+            xs[2 * long(S) + o + i] = pr[2 * long(S) + o + i] + v * c.z;
+            xs[3 * long(S) + o + i] = pr[3 * long(S) + o + i] + v * c.w;
+        }
+    }
+
+    // Every stream but the first takes y normed by w.
+    kernel void g3n_pp(device const float *y [[buffer(0)]], device const float *w [[buffer(1)]], device float *xs [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &S [[buffer(4)]], constant int &epsb [[buffer(5)]], G3_ARGS) \{
+        threadgroup float ss[8];
+        long o = long(g) * long(n);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = y[o + i]; s += v * v; }
+        G3_SUM(s, ss, sg)
+        float r = rsqrt(s / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) \{
+            float v = y[o + i] * r * w[i];
+            for (int k = 1; k < 4; k++) xs[long(k) * long(S) + o + i] += v;
+        }
+    }
+
+    kernel void g3n_last(device float *xs [[buffer(0)]], constant int &n [[buffer(1)]], constant int &S [[buffer(2)]],
+        constant int &from [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= 4 * n) return;
+        long o = long(int(i) / n) * long(S) + long(int(i) % n);
+        xs[o] = xs[o + long(from)];
+    }
+
+    // The mean of the first stream and the three rows u at its magnitude.
+    kernel void g3n_mean(device const float *xs [[buffer(0)]], device const float *u [[buffer(1)]], device float *x [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &S [[buffer(4)]], constant int &epsb [[buffer(5)]], G3_ARGS) \{
+        threadgroup float4 sh[8];
+        float4 s = float4(0.0f);
+        for (int i = int(t); i < n; i += 256) \{ float4 v = float4(xs[i], u[i], u[n + i], u[2 * n + i]); s += v * v; }
+        G3_SUM(s, sh, sg)
+        float top = sqrt(s.x);
+        float4 r = top * rsqrt(max(s, float4(1e-30f)));
+        for (int i = int(t); i < n; i += 256) x[i] = (xs[i] + u[i] * r.y + u[n + i] * r.z + u[2 * n + i] * r.w) * 0.25f;
+    }
+"""
+
+## Skipped where there is no GPU.
+@needs(fs) @test fn a_sparse_gate_is_cut_as_on_the_cpu()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    lib := dev.library(G3N_MSL) else err
+        assert(false, "{err}")
+        return
+    p := lib.pipeline(dev, "g3n_cut") else err
+        assert(false, "{err}")
+        return
+    n := 600
+    gate := q35_noise(2 * n, 3)
+    up := q35_noise(2 * n, 5)
+    a := fbuf(dev, gate)?
+    hyb_test_run(dev, [gpu.Job(p: p, bufs: [a, fbuf(dev, up)?], consts: [n], n: 512, tg: 256)])?
+    mut want := List[float]()
+    for t in 0..2
+        g := gaussian_topk(gate[t * n..(t + 1) * n])
+        want.extend([gelu_tanh(g[i]) * up[t * n + i] for i in 0..n])
+    far := q35_far(want, a.read_f32(2 * n))
+    assert(far < 1e-4, "{far}")
