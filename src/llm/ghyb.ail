@@ -84,6 +84,7 @@ pub struct HybDev
     mix HybMix?
     ## The experts' kernels and buffers.
     ex HybExperts?
+    zaya HybZayaDev?
     ## The latent attention's kernels, and the size of the rotation (YaRN's).
     mla GemAtt?
     rope_mag float
@@ -141,7 +142,7 @@ fn hyb_fail(err gpu.GpuError) Fail
 
 ## Whether `m` has layers that only this plan takes to the GPU whole.
 fn is_hyb(m Model) bool
-    if has_rwkv(m)
+    if has_rwkv(m) or is_zaya(m)
         return true
     m.rwkv == none
         and m.metis == none
@@ -156,6 +157,8 @@ fn hyb_why(m Model) str
     mla := m.layers.any(|l| has_mla(l))
     if not is_hyb(m)
         return "it runs RWKV, state-space, short-convolution, latent-attention, looped and gated-attention models only, not {c.arch}"
+    if z := m.zaya
+        return hyb_zaya_why(m, z)
     if std_own_graph(m) or step_only(m)
         return "the {c.arch} graph has parts of its own"
     if m.fold != none
@@ -327,6 +330,8 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     else
         for l in m.layers
             mats.extend(hyb_mats(l))
+    if z := m.zaya
+        mats.extend(z.layers.map(|l| l.r_in))
     kp := kprod_open(dev, mats, "HYB", more: hyb_router_fmts(m))?
     mut ps := hyb_kernels(dev, m)?
     if atts and mla == 0
@@ -449,7 +454,15 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             kv.at[li] = DevState(gdn: false, s0: hyb_zeros(dev, n)?, s1: hyb_zeros(dev, n)?)
         if hyb_att(l) or has_conv(l)
             y.o = kmat(dev, m, [l.o], apart)?
-        if hyb_mlp(l)
+        if is_zaya(m)
+            # The raw rows of the last two positions.
+            y.rec = DevState(
+                gdn: true,
+                s0: hyb_zeros(dev, 2 * l.q.rows + 2 * (l.k.rows + l.v.rows))?,
+                s1: hyb_zeros(dev, 1)?,
+            )
+            y.ln2 = fbuf(dev, l.ln2)?
+        elif hyb_mlp(l)
             if l.lone == 0
                 y.ln2 = fbuf(dev, l.ln2)?
             if e := hyb_moe(dev, m, l)?
@@ -481,6 +494,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         embb: if m.embd_norm_b.is_empty() then none else fbuf(dev, m.embd_norm_b)?,
         mix: mix,
         ex: hyb_experts(dev, moes, c.dim, tm)?,
+        zaya: hyb_zaya(dev, m, tm)?,
         mla: if mla > 0 then gem_att(dev, mla, c.n_heads, 0, tm)? else none,
         wins: if atts and m.layers.any(|l| l.swa) then gem_att(
             dev,
@@ -712,6 +726,9 @@ fn HybDev.join(self, nt int) gpu.Job
     self.each("add", [self.x, self.y], [fbits(self.res_scale)], nt * self.dim)
 
 fn HybDev.layer_jobs(self, li int, pos0 int, nt int, mut js HybJobs)
+    if z := self.zaya
+        self.zaya_layer(z, li, pos0, nt, mut js)
+        return
     l := self.layers[li]
     if w := l.rw
         js.add("norm", [self.norm_of(self.x, 0, l.ln, w.lnb, self.h, nt)])
@@ -910,30 +927,41 @@ fn HybDev.att_jobs(self, l HybLayer, qkv KMat, st DevState, pos0 int, nt int, mu
                 nt,
             )])
             return
+    js.add("attn", [self.att_main(st, pos0, nt)])
+
+## The attention of `nt` tokens' queries `qb` over every position of `st`, into `o2`.
+fn HybDev.att_main(self, st DevState, pos0 int, nt int) gpu.Job
     consts := [pos0, self.nh, self.nkv, self.hd, self.kv.maxn, fbits(self.att_scale)]
     bufs := [self.qb, st.s0, st.s1, self.qb, self.sc, self.o2]
     nq := self.nh / self.nkv
-    js.add("attn", [
-        if self.att > 0
-            and nt == 1 then gpu.Job(p: self.ps["attn"], bufs: bufs, consts: consts, n: self.nkv * 32 * self.att, tg: 32 * self.att) else gpu.Job(
-                p: self.ps["attn_pass"],
-                bufs: bufs,
-                consts: consts.concat([nt]),
-                n: if self.att > 0 then (nt * nq + 31)
-                    / 32
-                    * self.nkv
-                    * 128 else (nt * self.nh + 31)
-                    / 32
-                    * 32,
-                tg: if self.att > 0 then 128 else 32,
-            ),
-    ])
+    if self.att > 0 and nt == 1
+        return gpu.Job(
+            p: self.ps["attn"],
+            bufs: bufs,
+            consts: consts,
+            n: self.nkv * 32 * self.att,
+            tg: 32 * self.att,
+        )
+    gpu.Job(
+        p: self.ps["attn_pass"],
+        bufs: bufs,
+        consts: consts.concat([nt]),
+        n: if self.att > 0 then (nt * nq + 31)
+            / 32
+            * self.nkv
+            * 128 else (nt * self.nh + 31)
+            / 32
+            * 32,
+        tg: if self.att > 0 then 128 else 32,
+    )
 
 ## The jobs of `nt` tokens at positions `pos0` on, their embedding rows in `x`; with `head` the last one's logits and argmax.
 fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
     mut js := HybJobs(js: [], ns: [])
     if e := self.emb
         js.add("norm", [self.norm_of(self.x, 0, e, self.embb, self.x, nt)])
+    if z := self.zaya
+        js.add("add", [self.zaya_res(z, self.x, z.in_s, z.zeros, z.in_b, nt)])
     for li in 0..self.layers.len()
         self.layer_jobs(li, pos0, nt, mut js)
     if head

@@ -941,6 +941,7 @@ correctness only), greedy tokens against the CPU's exact mode after a prompt of 
 | Mamba 130M | `mamba` | Q4_K_M | yes, both |
 | RWKV-v7 World 191M | `rwkv7` | Q4_K_M | yes, both |
 | Granite 4.0 H Tiny (64 experts) | `granitehybrid` | Q4_K_M | yes, both |
+| ZAYA1 8B (16 experts) | `zaya1` | Q4_K_M | yes, both (16 tokens) |
 | RWKV 6 World 1.6B | `rwkv6` | Q4_K_M | yes, both |
 | ARWKV R1 1.5B | `arwkv7` | Q4_K_M | yes, both |
 | Mamba-2 130M | `mamba2` | Q8_0 | yes, both |

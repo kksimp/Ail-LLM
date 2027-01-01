@@ -2616,7 +2616,7 @@ Where a pass costs more than it brings, the self-check turns the blocks off.
 
 `--gpu-token hyb` (`stdf` and `stdh` mean the same for these models) runs whole tokens and prompts of up to 256 tokens a pass
 on the GPU (`src/llm/ghyb.ail`, `src/llm/ghyb_rwkv.ail`, `src/llm/ghyb_rwkv6.ail`): Mamba, Falcon Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2,
-Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, and the latent attention of DeepSeek 2 and 3, GigaChat 3 and MiniCPM3 (`src/llm/ghyb_mla.ail`), LFM3, Spark-X 2.5, Nanbeige's repeated layers and K2-Horizon's dense files, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2, DeepSeek). What a layer has follows from the file. The recurrent states are in single precision and read and
+Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, and the latent attention of DeepSeek 2 and 3, GigaChat 3 and MiniCPM3 (`src/llm/ghyb_mla.ail`), LFM3, Spark-X 2.5, Nanbeige's repeated layers and K2-Horizon's dense files, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2, DeepSeek), and ZAYA1 (`src/llm/ghyb_zaya.ail`). What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, biased
