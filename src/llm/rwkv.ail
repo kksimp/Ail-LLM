@@ -475,7 +475,8 @@ pub fn rwkv_reach(c Cache, n int) int
 ## `truncate` of an RWKV cache: back to `rwkv_reach(c, n)` positions.
 fn rwkv_truncate(mut c Cache, n int)
     k := rwkv_reach(c, n)
-    c.rwkv_cp = c.rwkv_cp[0..k / RWKV_EVERY]
+    # A one-shot run keeps no checkpoints (`rwkv_one_shot`).
+    c.rwkv_cp = c.rwkv_cp[0..(k / RWKV_EVERY).min(c.rwkv_cp.len())]
     if k == 0
         c.rwkv = []
         c.rwkv_at = 0
@@ -506,7 +507,13 @@ fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[f
         grec_rwkv_pass(g, c, nt) else err
             unreachable("--gpu-layers: {err.msg}")
     mut xs := [embed_at(m, toks[t], c.pos + t) for t in 0..nt]
-    keep := if long and m.grec == none then rwkv_kept(c.pos, nt) else [true for _t in 0..nt]
+    one := rwkv_one_shot(m, c)
+    keep := if long and one
+        [t + 1 == nt for t in 0..nt]
+    elif long and m.grec == none
+        rwkv_kept(c.pos, nt)
+    else
+        [true for _t in 0..nt]
     mut vf := List[List[float]]()
     # Each token's states in a cell of its own, which the cache then holds:
     # no copy of every layer's wkv matrices a token.
@@ -613,19 +620,33 @@ fn rwkv_run(m Model, r Rwkv, mut c Cache, toks List[int], long bool) List[List[f
     mut skipped := false
     for t in 0..nt
         if g := m.grec
-            rwkv_push(mut c, grec_rwkv_state(g, states[t].layers, t))
+            rwkv_push(mut c, grec_rwkv_state(g, states[t].layers, t), true)
         elif keep[t] and (t + RWKV_KEEP + 1 >= nt)
             if skipped
                 c.rwkv = []
                 skipped = false
-            rwkv_push(mut c, states[t])
+            rwkv_push(mut c, states[t], not one)
         else
             # As `rwkv_push` past the window: only a checkpoint is kept.
             c.pos += 1
-            if c.pos % RWKV_EVERY == 0
+            if c.pos % RWKV_EVERY == 0 and not one
                 c.rwkv_cp.push(states[t])
             skipped = true
+    # A one-shot run is cut back only within its last pass: that pass's states
+    # and the one before it.
+    if one and c.rwkv.len() > nt + 1
+        drop := c.rwkv.len() - nt - 1
+        c.rwkv = c.rwkv[drop..]
+        c.rwkv_at += drop
     xs
+
+## Whether `c` is a one-shot run's (`ssm_no_marks`): nothing cuts back into its
+## prompt, so a long run keeps its last state alone (RWKV 7 1.5B's nine states
+## and a checkpoint were 250 MB), and no checkpoints are kept. A cut it can't
+## reach goes back to the start (`rwkv_reach`), the same numbers. The GPU's
+## states stay as they are: they are slots of a pool.
+fn rwkv_one_shot(m Model, c Cache) bool
+    c.ss_cap == 0 and m.grec == none
 
 ## Which of the next `nt` tokens fed at position `pos` keep their states in
 ## a long run: the last `RWKV_KEEP + 1` (the cache's window) and those after
@@ -718,8 +739,9 @@ LORA_MAX := 1048576
 fn rwkv_norm(r Rwkv, x List[float], w List[float], b List[float], eps float) List[float]
     if r.mlp then rms(x, w, eps) else layer_norm(x, w, b, eps)
 
-## Records the state after one more position.
-fn rwkv_push(mut c Cache, st ref RwkvState)
+## Records the state after one more position; `cp`: as a checkpoint too where
+## one falls.
+fn rwkv_push(mut c Cache, st ref RwkvState, cp bool)
     c.rwkv.push(st)
     if c.rwkv.len() > RWKV_KEEP + 1
         drop := c.rwkv.len() - RWKV_KEEP - 1
@@ -728,7 +750,7 @@ fn rwkv_push(mut c Cache, st ref RwkvState)
     if c.rwkv.len() == 1
         c.rwkv_at = c.pos + 1
     c.pos += 1
-    if c.pos % RWKV_EVERY == 0
+    if cp and c.pos % RWKV_EVERY == 0
         c.rwkv_cp.push(st)
 
 ## Each head's group norm (eps 64e-5, llama.cpp's) then weight and bias.
@@ -1926,11 +1948,11 @@ fn wkv6_row(
 fn rwkv_test_cache(pos int) Cache
     mut c := Cache(kv: [], w: 0, pos: 0, f16: false, i8: false, act8: false, act16: false)
     for _p in 0..pos
-        rwkv_push(mut c, ref RwkvState(layers: [RwkvLayerState(
-            att: [(c.pos + 1).to_float()],
-            ffn: [],
-            s: [],
-        )]))
+        rwkv_push(
+            mut c,
+            ref RwkvState(layers: [RwkvLayerState(att: [(c.pos + 1).to_float()], ffn: [], s: [])]),
+            true,
+        )
     c
 
 @test fn rwkv_truncate_goes_back_as_far_as_kept()
@@ -1952,8 +1974,19 @@ fn rwkv_test_cache(pos int) Cache
     assert_eq(a.pos, 0)
     assert(a.rwkv.is_empty())
     # After the start the next push is position 1 again.
-    rwkv_push(mut a, ref RwkvState(layers: []))
+    rwkv_push(mut a, ref RwkvState(layers: []), true)
     assert_eq(a.rwkv_at, 1)
+
+@test fn rwkv_truncate_without_checkpoints_goes_to_the_start()
+    mut c := rwkv_test_cache(2 * RWKV_EVERY + 40)
+    c.rwkv_cp = []
+    assert_eq(rwkv_reach(c, 2 * RWKV_EVERY + 39), 2 * RWKV_EVERY + 39)
+    mut a := sealed(c)
+    truncate(mut a, 2 * RWKV_EVERY + 39)
+    assert_eq(a.pos, 2 * RWKV_EVERY + 39)
+    truncate(mut a, RWKV_EVERY + 100)
+    assert_eq(a.pos, 0)
+    assert(a.rwkv.is_empty())
 
 @test fn rwkv_truncate_falls_back_to_checkpoints()
     mut c := rwkv_test_cache(2 * RWKV_EVERY + 40)
@@ -1970,10 +2003,10 @@ fn rwkv_test_cache(pos int) Cache
     assert_eq(st.layers[0].att[0], RWKV_EVERY.to_float())
     # Fed on from the checkpoint, the cache keeps its states as before.
     for _p in 0..RWKV_EVERY + 3
-        rwkv_push(mut a, ref RwkvState(layers: [RwkvLayerState(
-            att: [(a.pos + 1).to_float()],
-            ffn: [],
-            s: [],
-        )]))
+        rwkv_push(
+            mut a,
+            ref RwkvState(layers: [RwkvLayerState(att: [(a.pos + 1).to_float()], ffn: [], s: [])]),
+            true,
+        )
     assert_eq(a.rwkv_cp.len(), 2)
     assert_eq(rwkv_reach(a, 2 * RWKV_EVERY + 1), 2 * RWKV_EVERY + 1)
