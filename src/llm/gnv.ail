@@ -51,6 +51,8 @@ pub struct NvDev
     x gpu.Buffer
     raw gpu.Buffer
     att gpu.Buffer
+    ## The attention's parts joined, where its threadgroups take `qg` query heads each (`nv_attg`): `gp` parts of 32 `sgs` threads.
+    atj gpu.Buffer
     mid gpu.Buffer
     logits gpu.Buffer
     part gpu.Buffer
@@ -59,6 +61,9 @@ pub struct NvDev
     ffn int
     nh int
     nkv int
+    qg int
+    gp int
+    sgs int
     hd int
     act int
     eps float
@@ -92,8 +97,9 @@ NV_ATT := 16
 ## The most greedy steps in one run.
 NV_STEPS := 8
 
-## The most tokens of a prompt pass (`AIL_LLM_NV_PASS`).
-NV_PASS := 512
+## The most tokens of a prompt pass (`AIL_LLM_NV_PASS`): 7 strips of 64 by the 24 of a 1,536-wide matrix are 168 tiles, at
+## most 4 a processor on a card of 46; 512 tokens leave 8 tiles that all the others wait for.
+NV_PASS := 448
 
 ## Whether the plan is taken: on CUDA and Vulkan; `AIL_LLM_NV=0` never.
 fn nv_on(dev gpu.Device) bool
@@ -173,11 +179,21 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
     vs := if c.hd % 128 == 0 then 4 elif c.hd % 64 == 0 then 2 else 1
     vt := if vs == 1 then "" else "{vs}"
     qk := not m.layers[0].qn.is_empty()
-    ps.m["attn"] = dev.pipeline(
-        "#define NV_SG {NV_ATT}\n#define NV_PP {nv_parts(c.n_heads)}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}",
-        "nv_attn",
-    ) else err
-        return Fail(msg: "nv_attn: {err}")
+    qg := nv_share(c.n_heads, c.n_kv, c.hd)
+    gp := (46 * qg / c.n_heads).max(1)
+    sgs := if qg * c.hd > 512 then 12 else NV_ATT
+    at := "#define NV_PP {nv_parts(c.n_heads)}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n"
+    if qg > 1
+        src := "{at}#define NV_SG {sgs}\n#define NV_QG {qg}\n#define NV_GP {gp}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}\n{GNV_ATTG_MSL}"
+        for k in ["attg", "join"]
+            ps.m[k] = dev.pipeline(src, "nv_{k}") else err
+                return Fail(msg: "nv_{k}: {err}")
+    else
+        ps.m["attn"] = dev.pipeline(
+            "{at}#define NV_SG {NV_ATT}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}",
+            "nv_attn",
+        ) else err
+            return Fail(msg: "nv_attn: {err}")
     zero := dev.buffer(16) else err
         return nv_fail(err)
     mut most := 32 * 1024 * 1024
@@ -226,7 +242,8 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
         st: nv_buf(dev, 4 * (128 + NV_STEPS))?,
         x: nv_own(dev, 4 * c.dim)?,
         raw: nv_own(dev, 4 * (c.n_heads + 2 * c.n_kv) * c.hd)?,
-        att: nv_own(dev, 4 * nv_parts(c.n_heads) * c.n_heads * (c.hd + 2))?,
+        att: nv_own(dev, 4 * nv_parts(c.n_heads).max(gp) * c.n_heads * (c.hd + 2))?,
+        atj: nv_own(dev, 4 * c.n_heads * c.hd)?,
         mid: nv_own(dev, 4 * ffn)?,
         logits: nv_own(dev, 4 * (m.head.rows + 3))?,
         part: nv_own(dev, 8 * 64)?,
@@ -235,6 +252,9 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
         ffn: ffn,
         nh: c.n_heads,
         nkv: c.n_kv,
+        qg: qg,
+        gp: gp,
+        sgs: sgs,
         hd: c.hd,
         act: std_act(m),
         eps: c.eps,
@@ -261,7 +281,7 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
 fn NvDev.warm(self) ! Fail
     mut js := self.step_jobs(self.embed != none, true)
     if p := self.pass
-        for nt in [32, 64, 128, 512]
+        for nt in [32, 64, 128, NV_PASS]
             js.extend(self.pass_jobs(p, self.embed != none, 0, nt, true)?)
     self.dev.make_ready([gpu.Ready(p: j.p, tg: j.tg) for j in js]) else err
         return nv_fail(err)
@@ -292,7 +312,7 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
             for a in [l.qkv, l.o, l.gu, l.down]
                 glu := nv_glu(a)
                 for p in a.parts
-                    for nt in [32, 64, 128, 512]
+                    for nt in [32, 64, 128, NV_PASS]
                         gt, gr, k := d.shape(p.fmt, p.rows, nt, glu)
                         z := (p.fmt, gt, gr, k, glu)
                         if not sizes.contains(z)
@@ -418,6 +438,17 @@ fn nv_mv_name(a NvMat, norm bool, out int) str
 fn nv_parts(nh int) int
     ((47 + nh) / nh).min(4)
 
+## The query heads of one threadgroup of a step: as many of a key head's as the registers of a card's thread hold, 1 for a
+## threadgroup a head (`AIL_LLM_NV_QG` sets the most).
+fn nv_share(nh int, nkv int, hd int) int
+    per := nh / nkv
+    most := ((env.get("AIL_LLM_NV_QG") else "").to_int() else 768 / hd).max(1)
+    mut g := 1
+    for z in 2..=per.min(most)
+        if per % z == 0
+            g = z
+    g
+
 ## Compiles the kernels `a` takes, in each of its uses.
 fn NvDev.need(self, a NvMat) ! Fail
     gu := a.parts.len() == 2
@@ -428,7 +459,9 @@ fn NvDev.need(self, a NvMat) ! Fail
             k := nv_mv_name(a, norm, out)
             if self.ps.m.contains(k)
                 continue
-            mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n"
+            # CUDA takes 4 bits faster without the loads ahead, 6 bits with them (tools/nvbench r4).
+            pre := (env.get("AIL_LLM_NV_PRE") else "").to_int() else (if not self.dev.cuda() or a.parts.any(|p| p.fmt != 4) then 1 else 0)
+            mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n#define NV_PRE {pre}\n"
             for f in [4, 6, 8]
                 src = "{src}#define NV_F{f} {if a.parts.any(|p| p.fmt == f) then 1 else 0}\n"
             self.ps.m[k] = self.dev.pipeline(
@@ -482,14 +515,27 @@ fn NvDev.step_jobs(self, embed bool, head bool) List[gpu.Job]
             ))
     for l in self.layers
         js.push(self.mv(l.qkv, self.x, l.ln1, self.raw, 0))
+        shared := self.qg > 1
         js.push(gpu.Job(
-            p: self.ps.m["attn"],
+            p: self.ps.m[(if shared then "attg" else "attn")],
             bufs: [self.raw, l.kc, l.vc, self.rope, self.st, l.qkn, self.att],
             consts: [self.nh, self.nkv, fbits(self.scale), fbits(self.eps)],
-            n: nv_parts(self.nh) * self.nh * 32 * NV_ATT,
-            tg: 32 * NV_ATT,
+            n: (if shared then self.gp * self.nh / self.qg else nv_parts(self.nh) * self.nh)
+                * 32
+                * self.sgs,
+            tg: 32 * self.sgs,
         ))
-        js.push(self.mv(l.o, self.att, none, self.x, 3))
+        if shared
+            js.push(gpu.Job(
+                p: self.ps.m["join"],
+                bufs: [self.att, self.atj],
+                consts: [self.nh],
+                n: self.nh * self.hd / 4,
+                tg: 32,
+            ))
+            js.push(self.mv(l.o, self.atj, none, self.x, 1))
+        else
+            js.push(self.mv(l.o, self.att, none, self.x, 3))
         js.push(self.mv(l.gu, self.x, l.ln2, self.mid, 2))
         js.push(self.mv(l.down, self.mid, none, self.x, 1))
     if head
@@ -562,7 +608,10 @@ fn NvDev.tile(self, f int, gt int, gr int, k int, glu bool) gpu.Pipeline ! Fail
     name := "gemm {f} {gt} {gr} {k} {glu}"
     if p := self.ps.m.get(name)
         return p
-    p := self.dev.pipeline(nv_tile_msl(self.ps.coop, self.half_sums(), f, gt, gr, k, glu), "nv_gemm") else err
+    p := self.dev.pipeline(
+        nv_tile_msl(self.ps.coop, self.half_sums(), f, gt, gr, k, glu),
+        "nv_gemm",
+    ) else err
         return Fail(msg: "nv_gemm: {err}")
     self.ps.m[name] = p
     p
@@ -650,8 +699,8 @@ fn NvDev.pass_jobs(self, p NvPass, embed bool, pos0 int, nt int, head bool) List
             p: self.ps.m["pass att"],
             bufs: [p.q, l.kc, l.vc, p.att],
             consts: [self.nh, self.nkv, pos0, nt],
-            n: (nt + 31) / 32 * self.nh * 64,
-            tg: 64,
+            n: (nt + 31) / 32 * self.nh * 128,
+            tg: 128,
         ))
         self.gemm(l.o, p.att, p.x, nt, true, 1.0, mut js)?
         js.push(self.rms(p.x, l.ln2, p.h, nt))

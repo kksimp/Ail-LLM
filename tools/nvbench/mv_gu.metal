@@ -82,8 +82,19 @@
             float4 x2 = y2; \
             float4 x3 = y3;
     #endif
-    // A unit's numbers, normed, and their sum; those of the lane's next unit are on their way from memory meanwhile (NV_NEXT,
-    // as its weights are), so that a walk of few units waits for memory once.
+    // A unit's numbers, normed, and their sum. With NV_PRE those of the lane's next unit are on their way from memory
+    // meanwhile (NV_NEXT, as its weights are), so that a walk of few units waits for memory once; NV_NORM is before it, since
+    // it reads the norm's weights of this unit.
+    #ifndef NV_PRE
+    #define NV_PRE 1
+    #endif
+    #if NV_PRE
+    #define NV_LATER(x) x
+    #define NV_HERE(x)
+    #else
+    #define NV_LATER(x)
+    #define NV_HERE(x) x
+    #endif
     #define NV_Y \
         float4 y0; \
         float4 y1; \
@@ -95,8 +106,8 @@
         float4 h3;
     #define NV_X(u) \
             NV_READ(u) \
-            NV_NEXT((u + 32u)) \
             NV_NORM \
+            NV_LATER(NV_NEXT((u + 32u))) \
             float4 c4 = (x0 + x1) + (x2 + x3); \
             float c = (c4.x + c4.y) + (c4.z + c4.w);
 
@@ -125,16 +136,18 @@
                 ns = sg[u >> 1]; \
                 nt = uint(tg[u >> 1]); \
             }
-        NV_LOAD4(lane)
-        NV_NEXT(lane)
+        NV_LATER(NV_LOAD4(lane))
+        NV_LATER(NV_NEXT(lane))
         for (uint u = lane; u < nh; u += 32u) {
+            NV_HERE(NV_LOAD4(u))
+            NV_HERE(NV_NEXT(u))
             uint4 a = na;
             uint4 b = nb4;
             ushort4 dh = nd;
             ushort4 mh = nm;
             uint s = ns;
             uint m = (s >> 24) | (nt << 8);
-            NV_LOAD4((u + 32u))
+            NV_LATER(NV_LOAD4((u + 32u)))
             NV_X(u)
             float c16 = c * -0.0625f;
             for (int r = 0; r < 4; r++) {
@@ -185,15 +198,17 @@
                 ns = sg[u]; \
                 nd = dg[u >> 4]; \
             }
-        NV_LOAD6(lane)
-        NV_NEXT(lane)
+        NV_LATER(NV_LOAD6(lane))
+        NV_LATER(NV_NEXT(lane))
         for (uint u = lane; u < nh; u += 32u) {
+            NV_HERE(NV_LOAD6(u))
+            NV_HERE(NV_NEXT(u))
             uint4 a = na;
             uint4 b = nb;
             uint4 d = nc;
             uint s = ns;
             ushort4 dh = nd;
-            NV_LOAD6((u + 32u))
+            NV_LATER(NV_LOAD6((u + 32u)))
             NV_X(u)
             c = c * -1.5f;
             for (int r = 0; r < 4; r++) {
@@ -238,13 +253,15 @@
                 for (int r = 0; r < 4; r++) nv[r] = wg[u * 4u + uint(r)]; \
                 nd = dg[u >> 1]; \
             }
-        NV_LOAD8(lane)
-        NV_NEXT(lane)
+        NV_LATER(NV_LOAD8(lane))
+        NV_LATER(NV_NEXT(lane))
         for (uint u = lane; u < nh; u += 32u) {
+            NV_HERE(NV_LOAD8(u))
+            NV_HERE(NV_NEXT(u))
             ushort4 dh = nd;
             uint4 cv[4];
             for (int r = 0; r < 4; r++) cv[r] = nv[r];
-            NV_LOAD8((u + 32u))
+            NV_LATER(NV_LOAD8((u + 32u)))
             NV_X(u)
             c = c * -1.5f;
             for (int r = 0; r < 4; r++) {
