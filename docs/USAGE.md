@@ -261,10 +261,11 @@ before it goes to the device.
 its greedy tokens against the CPU's exact path check the mapping on any machine.
 In these two forms the load check stops once its CPU side has taken 5 seconds (one position
 at least; the load line says how many it compared), so a file larger than free memory does
-not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form. A GGUF file of
-more than 2 GiB is checked through one layer of each kind (matrix formats, rotation, norms) and the
+not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form. A GGUF file is
+checked for two positions through one layer of each kind (matrix formats, rotation, norms) and the
 head, which are all the kernels a token runs, so the CPU reads a few layers and not the whole file;
-`AIL_LLM_GPU_CHECK=all` checks every layer, `cut` the few for any file.
+`AIL_LLM_GPU_CHECK=all` checks every layer, for six positions. A file already in the system's page cache
+is not read through before a GPU run (`AIL_LLM_PREFAULT=1` reads it).
 
 `AIL_LLM_LOAD_LOG=1` prints how long each part of a model's start took: the file, the matrices, the
 kernels and caches, the load check, the tokenizer.
