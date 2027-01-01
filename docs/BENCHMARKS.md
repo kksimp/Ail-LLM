@@ -8,7 +8,7 @@ speed, lower for load time and memory.
 
 - [At a glance](#at-a-glance)
 - [1.5B model](#15b-model): [against mlx-lm](#15b-against-mlx-lm-mlx-4-bit-file),
-  [against llama.cpp](#15b-against-llamacpp-q4_k_m-gguf-file), [ail-llm's CPU modes](#15b-ail-llms-cpu-modes),
+  [against llama.cpp](#15b-against-llamacpp-q4_k_m-gguf-file), [0.5B in Q8_0](#05b-against-llamacpp-q8_0-gguf-file), [ail-llm's CPU modes](#15b-ail-llms-cpu-modes),
   [long prompts, KV cache forms (cloud)](#15b-long-prompts-kv-cache-forms-cloud)
 - [7B model](#7b-model): [against mlx-lm](#7b-against-mlx-lm-mlx-4-bit-file),
   [against llama.cpp](#7b-against-llamacpp-q4_k_m-gguf-file)
@@ -25,7 +25,8 @@ GPU, generating text (decode):
 | model | file | ail-llm | other engine |
 |---|---|---|---|
 | 1.5B | MLX 4-bit | **85.0 to 90.1** | mlx-lm 80.6 to 85.8 |
-| 1.5B | Q4_K_M GGUF | 64.4 to 77.4 | llama.cpp 70.5 to 74.5 |
+| 0.5B | Q8_0 GGUF | **125 to 154** | llama.cpp 93 to 123 |
+| 1.5B | Q4_K_M GGUF | 66.4 to 79.2 | llama.cpp 68.8 to 74.5 |
 | 7B | MLX 4-bit | **21.7 to 22.4** | mlx-lm 18.5 to 21.5 |
 | 7B | Q4_K_M GGUF | 19.9 to 20.1 | llama.cpp 19.8 to 19.9 |
 
@@ -34,13 +35,15 @@ GPU, reading the prompt:
 | model | file | ail-llm | other engine |
 |---|---|---|---|
 | 1.5B | MLX 4-bit | **517 to 771** | mlx-lm 454 to 713 |
-| 1.5B | Q4_K_M GGUF | 424 to 664 | **llama.cpp 641 to 880** |
+| 0.5B | Q8_0 GGUF | 1,442 to 2,729 | **llama.cpp 2,270 to 3,191** |
+| 1.5B | Q4_K_M GGUF | 449 to 755 | **llama.cpp 643 to 880** |
 | 7B | MLX 4-bit | 77 to 82 | **mlx-lm 88 to 90** |
 | 7B | Q4_K_M GGUF | 82 to 85 | llama.cpp 52 to 117 |
 
-The 1.5B ranges go over prompts of 75, 425 and 800 tokens on the MLX file and 75, 800 and 2,000 on the GGUF file. ail-llm
-generates faster than mlx-lm on both MLX files and level with llama.cpp on both GGUF files, except after 2,000 tokens, where it is 9% behind. It reads prompts faster than mlx-lm on the 1.5B MLX file; the other engines are ahead on the 1.5B GGUF file
-and the 7B MLX file, and on the 7B GGUF file the two ranges overlap.
+The 1.5B ranges go over prompts of 75, 425 and 800 tokens on the MLX file and 75, 200, 800 and 2,350 on the GGUF files. ail-llm
+generates faster than mlx-lm on both MLX files and than llama.cpp on the 0.5B Q8_0 file. On the 1.5B Q4_K_M file it is 5% ahead of
+llama.cpp after a short prompt and 3.5% behind after 2,350 tokens; the 7B is level. It reads prompts faster than mlx-lm on the 1.5B MLX
+file; the other engines are ahead on the GGUF files of the 0.5B and 1.5B and on the 7B MLX file, and on the 7B GGUF file the two ranges overlap.
 
 ## 1.5B model
 
@@ -70,17 +73,20 @@ second, warm pass. The 4,000-token rows are from 2026-12-10, two runs each. Foot
 
 | GPU | ail-llm | llama.cpp |
 |---|---|---|
-| prompt, 75 tokens | 424 | **641** |
-| prompt, 800 tokens | 664 | **880** |
-| prompt, 2,000 tokens | 659 | **833** |
-| decode after 75 tokens | **77.4** | 74.5 |
-| decode after 800 tokens | 73.1 | 73.2 |
-| decode after 2,000 tokens | 64.4 | **70.5** |
-| peak resident memory | 1.26 to 1.27 GB | 1.21 to 1.33 GB |
+| prompt, 75 tokens | 449 | **643** |
+| prompt, 200 tokens | 619 | **791** |
+| prompt, 800 tokens | 750 | **880** |
+| prompt, 2,350 tokens | 755 | **817** |
+| decode after 75 tokens | **77.5** | 74.5 |
+| decode after 200 tokens | **79.2** | 74.4 |
+| decode after 800 tokens | 71.4 | 72.4 |
+| decode after 2,350 tokens | 66.4 | **68.8** |
+| memory owned, prompt of 75 tokens | 153 MB | **116 MB** |
+| memory owned, prompt of 2,350 tokens | 254 MB | 253 MB |
 
-Measured 2026-12-26, medians of two runs in turn after a warm-up, 128 tokens; llama.cpp build 12359 with flash attention.
-Of the resident memory, 0.39 to 0.40 GB is ail-llm's own (three runs on 2026-12-31); the rest is the mapped model file,
-which macOS can take back. Until that day all of it counted as ail-llm's own, 1.33 GB. A second start loads in 0.38 s.
+Measured 2027-01-01 with the changes up to #855, medians of five rounds in turn; llama.cpp build 12359 with flash attention.
+A start with the file in memory loads in 0.10 s, llama.cpp's in 0.16 (five rounds, the same day). Version 0.1.0 took 0.41 s
+and owned 0.41 GB.
 
 | CPU only | ail-llm, `--act 8` | llama.cpp |
 |---|---|---|
@@ -90,6 +96,22 @@ which macOS can take back. Until that day all of it counted as ail-llm's own, 1.
 
 The CPU rows are from 2026-12-26, medians or ranges of three rounds in turn with 4 threads each. The two are level at decode: the
 difference is within the spread between rounds.
+
+### 0.5B against llama.cpp (Q8_0 GGUF file)
+
+Qwen2.5-Coder-0.5B-Instruct, measured the same way.
+
+| GPU | ail-llm | llama.cpp |
+|---|---|---|
+| prompt, 75 tokens | 1,442 | **2,270** |
+| prompt, 800 tokens | 2,685 | **3,191** |
+| prompt, 2,350 tokens | 2,729 | **2,809** |
+| decode after 75 tokens | **149.5** | 122.8 |
+| decode after 800 tokens | **129.6** | 115.1 |
+| decode after 2,350 tokens | **125.0** | 92.7 |
+| memory owned, prompt of 75 tokens | 125 MB | **111 MB** |
+
+llama.cpp's last decode row scattered from 87 to 118 between rounds. Just before these changes ail-llm wrote at 59 to 65 tok/s on this file.
 
 ### 1.5B, ail-llm's CPU modes
 
@@ -262,13 +284,11 @@ pull request 32766 (98738892). ail-llm owns 0.35 to 0.53 GB; the 3.4 GB file is 
 
 ## Where it is behind
 
-- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 424 to 664 tok/s on the Q4_K_M file, where llama.cpp
-  reads 641 to 880. Short prompts
-  are slowest, since a short checked pass still costs about 33 ms
-  ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
-- **GGUF decode on the GPU after long prompts.** Level with llama.cpp up to 800 tokens, 64.4 against 70.5 tok/s after 2,000.
+- **GGUF prompts on the GPU.** ail-llm reads a 1.5B prompt at 449 to 755 tok/s on the Q4_K_M file, where llama.cpp
+  reads 643 to 880. Short prompts are furthest behind: 30% at 75 tokens, 7.5% at 2,350.
+- **GGUF decode on the GPU after long prompts.** On the 1.5B Q4_K_M file 1% behind llama.cpp after 800 tokens and 3.5% after 2,350.
 - **An 8B model on 8 GB.** Llama 3.1 8B Q4_K_M generates 17.75 tok/s on the GPU, llama.cpp 17.7. Loading takes 21.6 s, so a
-  prompt of 300 tokens and 32 generated take 27.0 s against 8.4 s, and ail-llm owns 1.54 GB against 0.27 GB. One run each, 2026-12-31.
+  prompt of 300 tokens and 32 generated take 27.0 s against 8.4 s, and ail-llm owns 1.54 GB against 0.27 GB. One run each, 2026-12-31, before #840 shortened the start; not timed again.
 - **Starting a 7B model.** 26 to 28 s on the GGUF file and 42 to 47 s to load the aligned MLX file,
   against 5 to 17 s for the other engines. The MLX file's stacked matrices are still copied to the
   device ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
@@ -348,6 +368,15 @@ on Windows runs well behind CUDA on the same card
 ([kksimp/ail#2319](https://github.com/kksimp/ail/issues/2319)), and both are about 5x behind
 llama.cpp ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 
+Songs and voices on the RTX 3070 (CUDA under WSL2, quiet card, 2027-01-01), seconds, medians:
+
+| task | ail-llm | other engine |
+|---|---|---|
+| plan a 3 min song | **13.2** | acestep.cpp 14.2 |
+| music VAE, decode 180 s | **3.6** | acestep.cpp 6.0 |
+| music VAE, encode 180 s | **3.3** | acestep.cpp 5.5 |
+| vocoder, 10 s clip | **0.30** | PyTorch 0.74 |
+
 Speech recognition on the RTX 3070 (`whisper`, large-v3-turbo, no fallback, 2026-12-22), seconds, against openai-whisper
 on CUDA:
 
@@ -387,6 +416,7 @@ ail-llm's on 2026-12-03, two runs each, in fresh processes.
 |---|---|---|
 | 1.5B MLX 4-bit | [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct) with the AIL LoRA of [ail-train](https://github.com/kksimp/ail-train) (PC run 1) merged, converted with `mlx_lm.convert` to 4 bits, group size 64, bf16 scales | an MLX model directory (not published) |
 | 1.5B Q4_K_M | [Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF), the public base model, no training | `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` from Qwen's GGUF repository, 1,117,320,768 bytes |
+| 0.5B Q8_0 | [Qwen2.5-Coder-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF), the public base model | `qwen2.5-coder-0.5b-instruct-q8_0.gguf`, 675,710,848 bytes |
 | 7B MLX 4-bit | [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct) with ail-train's AIL LoRA (PC run 1, final) merged, 4 bits, group size 64 | MLX directory, 4,284,346,792 bytes (not published) |
 | 7B Q4_K_M | Qwen2.5-Coder-7B-Instruct with ail-train's AIL LoRA (PC run 3, final) merged | `model-Q4_K_M.gguf`, 4,683,073,536 bytes (not published) |
 
