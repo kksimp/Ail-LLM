@@ -44,14 +44,14 @@ and has to be asked for.
 ## Speed
 
 Tokens per second on the GPU of an Apple M2 (8 GB). Each engine runs the same model file. The 1.5B ranges go over
-prompts of 75, 425 and 800 tokens for mlx-lm and of 75 to 2,350 for llama.cpp, both engines in one session.
+prompts of 75 to 2,350 tokens, both engines in one session.
 
 Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 
 | model | measure | ail-llm | mlx-lm |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | decode | **85.0 to 90.1** | 80.6 to 85.8 |
-| Qwen2.5-Coder-1.5B | prompt | **517 to 771** | 454 to 713 |
+| Qwen2.5-Coder-1.5B | decode | 76.6 to 94.1 | 76.9 to 87.4 |
+| Qwen2.5-Coder-1.5B | prompt | **595 to 807** | 457 to 710 |
 | Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
 | Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
 
@@ -79,7 +79,7 @@ Peak memory on the GPU:
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | MLX 4-bit | **1.34 to 1.35 GB** owned | mlx-lm 1.31 to 1.73 GB owned |
+| Qwen2.5-Coder-1.5B | MLX 4-bit | **1.10 to 1.13 GB** owned | mlx-lm 1.31 to 1.95 GB owned |
 | Qwen2.5-Coder-1.5B | Q4_K_M GGUF | 0.15 to 0.25 GB owned | **llama.cpp 0.12 to 0.25 GB** owned |
 | Qwen2.5-Coder-7B | MLX 4-bit | **3.05 GB** owned (0.64 GB in the memory mode) | mlx-lm 4.77 GB owned |
 | Qwen2.5-Coder-7B | Q4_K_M GGUF | **0.27 GB** owned | llama.cpp 0.33 GB owned |
