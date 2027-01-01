@@ -1,5 +1,9 @@
 # Research round, 2026-11-28: any model, fastest, smallest
 
+> **History.** This is a working document of November 2026, kept as it was written. Much of it has been built or overtaken
+> since. What ail-llm does today is in the [README](../README.md) and [USAGE.md](USAGE.md); measured speeds are in
+> [BENCHMARKS.md](BENCHMARKS.md).
+
 Five research lanes (CPU kernels, memory, exact shortcuts, GPU, any model) worked from the
 owner's direction: run any model better than other runners do, tokens per second first,
 memory second, no tricks tied to one model, opt-in modes welcome, shortcuts wanted when the

@@ -1,5 +1,9 @@
 # ail-llm: roadmap
 
+> **History.** This is a working document of November 2026, kept as it was written. Much of it has been built or overtaken
+> since. What ail-llm does today is in the [README](../README.md) and [USAGE.md](USAGE.md); measured speeds are in
+> [BENCHMARKS.md](BENCHMARKS.md).
+
 Date: 2026-11-28. Status: proposal from the planning lane; nothing here is built yet.
 
 Goal: run our coder model in pure AIL as far as it can go, then reach the breadth of
