@@ -1,0 +1,464 @@
+use std.env
+use std.gpu
+use std.gpu.kquant
+use std.time
+
+# `--gpu-token stdh` and `stdf` on CUDA and Vulkan for the dense families whose matrices are all Q4_K, Q6_K or Q8_0: a
+# plan of our own in place of std.gpu.token's. What a model needs of it is the plan `std_plan` makes (gstd_dense.ail), from
+# the file's metadata; what it does not run stays with std.gpu.token (`nv_why`).
+#
+# A step is five dispatches a layer: the input's norm with q, k and v; rotation, cache writes and attention; the output with
+# the residual; the norm with gate, up and the activation; down with the residual. The token, the position and the embedding
+# are on the device, so greedy steps follow each other without the host (`NvDev.steps`). The weights are repacked at the load
+# (gnv_msl.ail), in the file's size.
+
+## A matrix of a stack: its format (`std_fmt`), its rows and the byte its groups of four rows start at.
+struct NvPart
+    fmt int
+    rows int
+    off int
+
+struct NvMat
+    w gpu.Buffer
+    parts List[NvPart]
+    rows int
+    cols int
+    bias gpu.Buffer
+    has_bias bool
+
+struct NvLayer
+    ln1 gpu.Buffer
+    ln2 gpu.Buffer
+    ## The weights of q's norm and k's, a head each.
+    qkn gpu.Buffer
+    qkv NvMat
+    o NvMat
+    gu NvMat
+    down NvMat
+    kc gpu.Buffer
+    vc gpu.Buffer
+
+pub struct NvDev
+    dev gpu.Device
+    ps ref NvPipes
+    layers List[NvLayer]
+    embed NvMat?
+    head NvMat
+    lnf gpu.Buffer
+    rope gpu.Buffer
+    ## The position, the count of tokens made, the token to read at 64, the tokens made from 128 on.
+    st gpu.Buffer
+    x gpu.Buffer
+    raw gpu.Buffer
+    att gpu.Buffer
+    mid gpu.Buffer
+    logits gpu.Buffer
+    part gpu.Buffer
+    none gpu.Buffer
+    dim int
+    ffn int
+    nh int
+    nkv int
+    hd int
+    act int
+    eps float
+    scale float
+    emb_scale float
+    maxn int
+    upload_ms int
+
+struct NvPipes
+    m Map[str, gpu.Pipeline]
+
+## SIMD groups of an attention threadgroup.
+NV_ATT := 32
+
+## The most greedy steps in one run.
+NV_STEPS := 8
+
+## Whether the plan is taken: on CUDA and Vulkan; `AIL_LLM_NV=0` never.
+fn nv_on(dev gpu.Device) bool
+    dev.spirv() and dev.msl_simd() and (env.get("AIL_LLM_NV") else "") != "0"
+
+fn nv_fail(err gpu.GpuError) Fail
+    Fail(msg: "{err}")
+
+## Why the plan cannot run `m`, or "".
+fn nv_why(m Model) str
+    c := m.cfg
+    if not std_kq(m)
+        return "its weights are not GGUF's"
+    p := std_plan(m) else err
+        return err.msg
+    if p.swa > 0 or p.alt.any(|a| a)
+        return "attention windows and layers of two rotations"
+    if p.res_scale != 1.0 or c.att_softcap != 0.0 or c.norm_ln or c.parallel or c.alibi != 0.0 or c.final_softcap != 0.0
+        return "residual scales, soft caps, LayerNorms, parallel blocks and ALiBi"
+    if c.ban_to > c.ban_from or not c.ban_ids.is_empty()
+        return "tokens the model never gives"
+    if c.hd % 32 != 0 or c.hd > 256 or c.dim % 256 != 0
+        return "heads of {c.hd} for {c.dim} features"
+    for l in m.layers
+        if has_moe(l) or not l.gated or not l.post1.is_empty() or not l.post2.is_empty() or l.ln1.is_empty() or l.ln2.is_empty()
+            return "experts, plain MLPs and norms after the sublayers"
+        if l.q.rows != c.n_heads * c.hd or l.k.rows != c.n_kv * c.hd or l.up.rows != l.gate.rows
+            return "its layers' shapes"
+        if not l.qn.is_empty() and (l.qn.len() != c.hd or l.kn.len() != c.hd)
+            return "q and k norms over all heads"
+        if l.qn.is_empty() != m.layers[0].qn.is_empty()
+            return "q and k norms in some layers"
+        for q in nv_mats(l)
+            if why := nonempty(nv_mat_why(q))
+                return why
+    nv_mat_why(m.head)
+
+fn nv_mats(l Layer) List[QLin]
+    [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+
+fn nv_mat_why(q QLin) str
+    f := std_fmt(q.fmt)
+    if not [4, 6, 8].contains(f) or q.cols % (if f == 8 then 32 else 256) != 0
+        return "a matrix of {q.cols} columns in {fmt_name(q.fmt)}"
+    ""
+
+## The bytes of a repacked matrix.
+fn nv_size(fmt int, rows int, cols int) int
+    (rows + 3) / 4 * 4 * kquant.row_bytes(fmt, cols)
+
+fn nv_open(m Model, maxn int) NvDev ! Fail
+    if why := nonempty(nv_why(m))
+        return Fail(msg: why)
+    c := m.cfg
+    t0 := time.now_ms()
+    dev := gpu.open() else err
+        return nv_fail(err)
+    if not nv_on(dev)
+        return Fail(msg: "{dev.name()} keeps std.gpu.token's plan")
+    plan := std_plan(m)?
+    ps := ref NvPipes(m: Map[str, gpu.Pipeline]())
+    pk := dev.library("{GNV_HEAD_MSL}\n{GNV_PACK_MSL}\n{GNV_AT_MSL}\n{GNV_MAX_MSL}") else err
+        return nv_fail(err)
+    for k in ["pack4", "pack6", "pack8", "embed", "max1", "max2"]
+        ps.m[k] = pk.pipeline(dev, "nv_{k}") else err
+            return Fail(msg: "nv_{k}: {err}")
+    vs := if c.hd % 128 == 0 then 4 elif c.hd % 64 == 0 then 2 else 1
+    vt := if vs == 1 then "" else "{vs}"
+    qk := not m.layers[0].qn.is_empty()
+    ps.m["attn"] = dev.pipeline(
+        "#define NV_SG {NV_ATT}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}",
+        "nv_attn",
+    ) else err
+        return Fail(msg: "nv_attn: {err}")
+    zero := dev.buffer(16) else err
+        return nv_fail(err)
+    mut most := 32 * 1024 * 1024
+    for l in m.layers
+        for q in nv_mats(l)
+            most = most.max(nv_size(std_fmt(q.fmt), q.rows, q.cols))
+    stage := dev.buffer(most) else err
+        return nv_fail(err)
+    perm := dev.buffer(4 * c.hd) else err
+        return nv_fail(err)
+    perm.write_i32(plan.perm)
+    up := NvUp(dev: dev, ps: ps, stage: stage, most: most, perm: perm, none: zero)
+    ph := if std_plan_same(plan) then 0 else c.hd
+    wn := 2 * c.n_kv * c.hd * maxn
+    mut layers := List[NvLayer]()
+    for l in m.layers
+        layers.push(NvLayer(
+            ln1: fbuf(dev, l.ln1)?,
+            ln2: fbuf(dev, l.ln2)?,
+            qkn: if qk then fbuf(dev, std_norm_w(plan, l.qn, 1).concat(std_norm_w(plan, l.kn, 1)))? else zero,
+            qkv: up.mat(m, [l.q, l.k, l.v], [ph, ph, 0])?,
+            o: up.mat(m, [l.o], [0])?,
+            gu: up.mat(m, [l.gate, l.up], [0, 0])?,
+            down: up.mat(m, [l.down], [0])?,
+            kc: nv_buf(dev, wn)?,
+            vc: nv_buf(dev, wn)?,
+        ))
+    head := up.mat(m, [m.head], [0])?
+    # The tied embedding is the head's own copy; a row the kernel cannot make (`embed_at`) comes from the host.
+    embed := up.embed(m, head)?
+    stage.release()
+    mut ffn := 1
+    for l in m.layers
+        ffn = ffn.max(l.up.rows)
+    d := NvDev(
+        dev: dev,
+        ps: ps,
+        layers: layers,
+        embed: embed,
+        head: head,
+        lnf: fbuf(dev, m.norm)?,
+        rope: nv_rope(dev, m, plan, maxn)?,
+        st: nv_buf(dev, 4 * (128 + NV_STEPS))?,
+        x: nv_buf(dev, 4 * c.dim)?,
+        raw: nv_buf(dev, 4 * (c.n_heads + 2 * c.n_kv) * c.hd)?,
+        att: nv_buf(dev, 4 * c.n_heads * c.hd)?,
+        mid: nv_buf(dev, 4 * ffn)?,
+        logits: nv_buf(dev, 4 * (m.head.rows + 3))?,
+        part: nv_buf(dev, 8 * 64)?,
+        none: zero,
+        dim: c.dim,
+        ffn: ffn,
+        nh: c.n_heads,
+        nkv: c.n_kv,
+        hd: c.hd,
+        act: std_act(m),
+        eps: c.eps,
+        scale: if plan.att_scale > 0.0 then plan.att_scale else 1.0 / c.hd.to_float().sqrt(),
+        emb_scale: c.emb_scale,
+        maxn: maxn,
+        upload_ms: 0,
+    )
+    for l in layers
+        for a in [l.qkv, l.o, l.gu, l.down]
+            d.need(a)?
+    d.need(head)?
+    mut out := d
+    out.upload_ms = time.now_ms() - t0
+    out
+
+fn nv_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
+    dev.buffer(n.max(16)) else err
+        return nv_fail(err)
+
+## Each position's NV_HF cosines and sines, by the host's double precision.
+fn nv_rope(dev gpu.Device, m Model, p StdPlan, maxn int) gpu.Buffer ! Fail
+    tab := if p.freqs.is_empty() then std_table(m.inv_freq, m.cfg.hd) else p.freqs
+    b := nv_buf(dev, 4 * maxn * m.cfg.hd)?
+    mut xs := List[float]()
+    for t in 0..maxn
+        for f in tab
+            xs.push((t.to_float() * f).cos())
+        for f in tab
+            xs.push((t.to_float() * f).sin())
+    b.write_f32(xs)
+    b
+
+## Whether an embedding row is the matrix's row times `emb_scale`.
+fn nv_plain_embed(m Model) bool
+    m.fold == none and m.pos.is_empty() and m.embd_norm.is_empty()
+
+# ---- Uploads ----
+
+struct NvUp
+    dev gpu.Device
+    ps ref NvPipes
+    ## What the file's rows are copied to before a kernel repacks them, `most` bytes at a time.
+    stage gpu.Buffer
+    most int
+    perm gpu.Buffer
+    none gpu.Buffer
+
+## The matrices `qs`, repacked and stacked, with `ph[i]` the rows after which matrix i's order of rows repeats (0: the file's).
+fn NvUp.mat(self, m Model, qs List[QLin], ph List[int]) NvMat ! Fail
+    mut parts := List[NvPart]()
+    mut at := 0
+    mut rows := 0
+    mut bias := List[float]()
+    for q in qs
+        f := std_fmt(q.fmt)
+        parts.push(NvPart(fmt: f, rows: q.rows, off: at))
+        at += (nv_size(f, q.rows, q.cols) + 255) / 256 * 256
+        rows += (q.rows + 3) / 4 * 4
+        if not q.bias.is_empty()
+            while bias.len() < rows
+                bias.push(0.0)
+            b0 := rows - (q.rows + 3) / 4 * 4
+            for i, b in q.bias.enumerate()
+                bias[b0 + i] = b
+    w := nv_buf(self.dev, at)?
+    for i, q in qs.enumerate()
+        self.pack(m, q, ph[i], w, parts[i])?
+    while not bias.is_empty() and bias.len() < rows
+        bias.push(0.0)
+    NvMat(
+        w: w,
+        parts: parts,
+        rows: rows,
+        cols: qs[0].cols,
+        bias: if bias.is_empty() then self.none else fbuf(self.dev, bias)?,
+        has_bias: not bias.is_empty(),
+    )
+
+## The embedding, or none where the kernel cannot make its rows.
+fn NvUp.embed(self, m Model, head NvMat) NvMat? ! Fail
+    if nv_mat_why(m.embed) != "" or not nv_plain_embed(m)
+        return none
+    if m.embed.woff == m.head.woff
+        return head
+    self.mat(m, [m.embed], [0])?
+
+fn NvUp.pack(self, m Model, q QLin, ph int, w gpu.Buffer, p NvPart) ! Fail
+    rb := kquant.row_bytes(p.fmt, q.cols)
+    ng := (q.rows + 3) / 4
+    # whole heads at a time where the rows of a head change places
+    unit := if ph == 0 then 1 else (ph / 4).max(1)
+    each := (self.most / (4 * rb) / unit).max(1) * unit
+    mut g0 := 0
+    while g0 < ng
+        n := each.min(ng - g0)
+        have := (4 * n).min(q.rows - 4 * g0)
+        self.stage.put_range(0, m.d, q.woff + 4 * g0 * rb, have * rb)
+        self.dev.run_all([gpu.Job(
+            p: self.ps.m["pack{p.fmt}"],
+            bufs: [self.stage, self.perm, w],
+            consts: [q.cols, ng, g0, p.off, ph],
+            n: n * (q.cols / 16),
+        )]) else err
+            return nv_fail(err)
+        if m.d_map
+            fs.drop(m.d, q.woff + 4 * g0 * rb, have * rb)
+        g0 += n
+
+# ---- A step ----
+
+## The product kernel's name for an input (1: normed), an output (`NV_OUT`) and the matrices' formats.
+fn nv_mv_name(a NvMat, norm bool, out int) str
+    mut fs := 0
+    for f in [4, 6, 8]
+        if a.parts.any(|p| p.fmt == f)
+            fs += f.max(1)
+    "mv {if norm then 1 else 0} {out} {fs}"
+
+## Compiles the kernels `a` takes, in each of its uses.
+fn NvDev.need(self, a NvMat) ! Fail
+    gu := a.parts.len() == 2
+    for norm in [false, true]
+        for out in (if gu then [2] else [0, 1])
+            if norm == (out == 1)
+                continue
+            k := nv_mv_name(a, norm, out)
+            if self.ps.m.contains(k)
+                continue
+            mut src := "#define NV_IN {if norm then 1 else 0}\n#define NV_OUT {out}\n"
+            for f in [4, 6, 8]
+                src = "{src}#define NV_F{f} {if a.parts.any(|p| p.fmt == f) then 1 else 0}\n"
+            self.ps.m[k] = self.dev.pipeline("{src}{GNV_HEAD_MSL}\n{GNV_MV_MSL}", "nv_mv") else err
+                return Fail(msg: "nv_mv: {err}")
+
+## 1.0's bits, given to the kernels as a constant.
+NV_ONE := 1065353216
+
+fn NvDev.mv(self, a NvMat, x gpu.Buffer, norm gpu.Buffer?, out gpu.Buffer, mode int) gpu.Job
+    mut consts := [a.cols, NV_ONE, fbits(self.eps), if a.has_bias then 1 else 0, self.act]
+    mut groups := 0
+    for i in 0..3
+        if i < a.parts.len()
+            p := a.parts[i]
+            consts.extend([p.fmt, p.off, (p.rows + 3) / 4])
+            if mode != 2 or i == 0
+                groups += (p.rows + 3) / 4
+        else
+            consts.extend([0, 0, 0])
+    normed := norm != none
+    gpu.Job(
+        p: self.ps.m[nv_mv_name(a, normed, mode)],
+        bufs: [a.w, x, norm else self.none, a.bias, out],
+        consts: consts,
+        n: (groups + 3) / 4 * 128,
+        tg: 128,
+    )
+
+## The jobs of one token: the one at st[64] at position st[0]. With `embed` its row is made here, else it is in `x`.
+fn NvDev.step_jobs(self, embed bool, head bool) List[gpu.Job]
+    mut js := List[gpu.Job]()
+    if embed
+        if e := self.embed
+            js.push(gpu.Job(
+                p: self.ps.m["embed"],
+                bufs: [e.w, self.st, self.x],
+                consts: [e.parts[0].fmt, (e.rows + 3) / 4, self.dim, fbits(self.emb_scale)],
+                n: self.dim,
+                offs: [0, 256],
+            ))
+    for l in self.layers
+        js.push(self.mv(l.qkv, self.x, l.ln1, self.raw, 0))
+        js.push(gpu.Job(
+            p: self.ps.m["attn"],
+            bufs: [self.raw, l.kc, l.vc, self.rope, self.st, l.qkn, self.att],
+            consts: [self.nh, self.nkv, fbits(self.scale), fbits(self.eps)],
+            n: self.nh * 32 * NV_ATT,
+            tg: 32 * NV_ATT,
+        ))
+        js.push(self.mv(l.o, self.att, none, self.x, 1))
+        js.push(self.mv(l.gu, self.x, l.ln2, self.mid, 2))
+        js.push(self.mv(l.down, self.mid, none, self.x, 1))
+    if head
+        js.push(self.mv(self.head, self.x, self.lnf, self.logits, 0))
+        js.push(gpu.Job(
+            p: self.ps.m["max1"],
+            bufs: [self.logits, self.part],
+            consts: [self.head.parts[0].rows],
+            n: 64 * 256,
+            tg: 256,
+        ))
+        js.push(gpu.Job(
+            p: self.ps.m["max2"],
+            bufs: [self.part, self.st],
+            consts: [],
+            n: 64,
+            tg: 64,
+        ))
+    js
+
+## Reads token `tok` at `pos` and goes on greedily: the `k` tokens after it, of which the last is not read.
+fn NvDev.steps(self, m Model, tok int, pos int, k int) List[int] ! Fail
+    if pos + k > self.maxn
+        return Fail(msg: "past the {self.maxn} positions of the cache (--gpu-ctx)")
+    on := self.embed != none
+    n := if on then k.max(1).min(NV_STEPS) else 1
+    self.start(m, tok, pos)
+    mut js := List[gpu.Job]()
+    for _ in 0..n
+        js.extend(self.step_jobs(on, true))
+    self.dev.run_all(js) else err
+        return nv_fail(err)
+    self.st.read_i32(128 + n)[128..]
+
+fn NvDev.start(self, m Model, tok int, pos int)
+    mut st := [0 for _ in 0..65]
+    st[0] = pos
+    st[64] = tok
+    self.st.write_i32(st)
+    if self.embed == none
+        self.x.write_f32(embed_at(m, tok, pos))
+
+## The tokens `toks` from `pos0` on, `TokOut` as `want` says.
+fn nv_read(m Model, d NvDev, toks List[int], pos0 int, want int) TokOut ! Fail
+    t0 := time.mono_ns()
+    mut tok := -1
+    for i, t in toks.enumerate()
+        head := want > 0 and i == toks.len() - 1
+        if pos0 + i >= d.maxn
+            return Fail(msg: "past the {d.maxn} positions of the cache (--gpu-ctx)")
+        d.start(m, t, pos0 + i)
+        d.dev.run_all(d.step_jobs(d.embed != none, head)) else err
+            return nv_fail(err)
+        if head
+            tok = d.st.read_i32(129)[128]
+    t1 := time.mono_ns()
+    ls := match want
+        2 => cap_logits(m, d.logits.read_f32(d.head.parts[0].rows))
+        1 => only_logit(d.head.parts[0].rows, tok)
+        _ => []
+    TokOut(logits: ls, tok: tok, t: TTimes(up: 0, gpu: t1 - t0, read: time.mono_ns() - t1))
+
+## `--gpu-token stdh` by this plan where it runs `m`; why not, with "" where the device keeps std.gpu.token.
+fn use_nv_token(mut m Model, name str, ctx int) str?
+    if (env.get("AIL_LLM_NV") else "") == "0" or nv_why(m) != ""
+        return none
+    d := nv_open(m, ctx) else err
+        if (env.get("AIL_LLM_NV") else "") == "1"
+            io.eprint("--gpu-token {name}: our own plan is not used: {err.msg}")
+        return none
+    m.dtok = DTok(
+        var: TokVar(name: "nv", fused: false, planes: 3),
+        g: none,
+        sd: none,
+        nv: d,
+        st: ref TokState(ids: [], kv: new_k32(m)),
+        maxn: ctx,
+    )
+    "--gpu-token {name} on {d.dev.name()}: {d.layers.len()} layers repacked in {d.upload_ms} ms, up to {if d.embed == none then 1 else NV_STEPS} steps a run, a cache of {ctx} positions; greedy tokens match the CPU's on the checked prompts, not its bits"
