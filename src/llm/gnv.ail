@@ -65,16 +65,35 @@ pub struct NvDev
     scale float
     emb_scale float
     maxn int
+    ## Prompts in passes on tensor cores; none: a token at a time.
+    pass NvPass?
     upload_ms int
 
 struct NvPipes
     m Map[str, gpu.Pipeline]
+    coop int = 0
+
+## The buffers of a prompt pass of up to `t` tokens.
+struct NvPass
+    t int
+    toks gpu.Buffer
+    ## The residuals; the normed ones, in half precision as every input of a product here.
+    x gpu.Buffer
+    h gpu.Buffer
+    raw gpu.Buffer
+    q gpu.Buffer
+    att gpu.Buffer
+    gu gpu.Buffer
+    mid gpu.Buffer
 
 ## SIMD groups of an attention threadgroup.
 NV_ATT := 32
 
 ## The most greedy steps in one run.
 NV_STEPS := 8
+
+## The most tokens of a prompt pass (`AIL_LLM_NV_PASS`).
+NV_PASS := 512
 
 ## Whether the plan is taken: on CUDA and Vulkan; `AIL_LLM_NV=0` never.
 fn nv_on(dev gpu.Device) bool
@@ -183,7 +202,7 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
     mut ffn := 1
     for l in m.layers
         ffn = ffn.max(l.up.rows)
-    d := NvDev(
+    mut d := NvDev(
         dev: dev,
         ps: ps,
         layers: layers,
@@ -209,8 +228,13 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
         scale: if plan.att_scale > 0.0 then plan.att_scale else 1.0 / c.hd.to_float().sqrt(),
         emb_scale: c.emb_scale,
         maxn: maxn,
+        pass: none,
         upload_ms: 0,
     )
+    if c.hd <= 128
+        d.pass = nv_pass(d, if dev.coop_matrix() then 1 else 0, qk)?
+    elif dev.coop_matrix()
+        return Fail(msg: "heads of {c.hd} in a prompt pass")
     for l in layers
         for a in [l.qkv, l.o, l.gu, l.down]
             d.need(a)?
@@ -222,6 +246,40 @@ fn nv_open(m Model, maxn int) NvDev ! Fail
 fn nv_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
     dev.buffer(n.max(16)) else err
         return nv_fail(err)
+
+## A prompt pass's buffers and the kernels every pass takes; `coop` 0 sums without tensor cores.
+fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
+    dev := d.dev
+    t := ((env.get("AIL_LLM_NV_PASS") else "").to_int() else NV_PASS).max(32).min(d.maxn.max(32))
+    lib := dev.library("#define NV_COOP {coop}\n#define NV_HD {d.hd}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}") else err
+        return nv_fail(err)
+    for k in ["rms", "act", "put", "att"]
+        d.ps.m["pass {k}"] = lib.pipeline(dev, "nv_{k}") else err
+            return Fail(msg: "nv_{k}: {err}")
+    d.ps.coop = coop
+    if coop == 1
+        # All a prompt can take, at the load: the driver keeps them, but the first start makes them.
+        mut fs := List[int]()
+        for l in d.layers
+            for a in [l.qkv, l.o, l.gu, l.down]
+                for p in a.parts
+                    if not fs.contains(p.fmt)
+                        fs.push(p.fmt)
+        sizes := [(f, gt, gr) for f in fs for gt in [32, 64, 128] for gr in [64, 128]]
+        dev.translate([(nv_tile_msl(coop, z.0, z.1, z.2), "nv_gemm") for z in sizes])
+        for z in sizes
+            _ := d.tile(z.0, z.1, z.2)?
+    NvPass(
+        t: t,
+        toks: nv_buf(dev, 4 * t)?,
+        x: nv_buf(dev, 4 * t * d.dim)?,
+        h: nv_buf(dev, 2 * t * d.dim)?,
+        raw: nv_buf(dev, 4 * t * (d.nh + 2 * d.nkv) * d.hd)?,
+        q: nv_buf(dev, 2 * t * d.nh * d.hd)?,
+        att: nv_buf(dev, 2 * t * d.nh * d.hd)?,
+        gu: nv_buf(dev, 8 * t * d.ffn)?,
+        mid: nv_buf(dev, 2 * t * d.ffn)?,
+    )
 
 ## Each position's NV_HF cosines and sines, by the host's double precision.
 fn nv_rope(dev gpu.Device, m Model, p StdPlan, maxn int) gpu.Buffer ! Fail
@@ -251,7 +309,7 @@ struct NvUp
     perm gpu.Buffer
     none gpu.Buffer
 
-## The matrices `qs`, repacked and stacked, with `ph[i]` the rows after which matrix i's order of rows repeats (0: the file's).
+## The matrices `qs`, repacked and stacked (each from a whole group of four rows on), with `ph[i]` the rows after which matrix i's order of rows repeats (0: the file's).
 fn NvUp.mat(self, m Model, qs List[QLin], ph List[int]) NvMat ! Fail
     mut parts := List[NvPart]()
     mut at := 0
@@ -386,22 +444,22 @@ fn NvDev.step_jobs(self, embed bool, head bool) List[gpu.Job]
         js.push(self.mv(l.gu, self.x, l.ln2, self.mid, 2))
         js.push(self.mv(l.down, self.mid, none, self.x, 1))
     if head
-        js.push(self.mv(self.head, self.x, self.lnf, self.logits, 0))
-        js.push(gpu.Job(
+        js.extend(self.head_jobs())
+    js
+
+## The logits of the residual in `x`, the largest one's token and the step's end.
+fn NvDev.head_jobs(self) List[gpu.Job]
+    [
+        self.mv(self.head, self.x, self.lnf, self.logits, 0),
+        gpu.Job(
             p: self.ps.m["max1"],
             bufs: [self.logits, self.part],
             consts: [self.head.parts[0].rows],
             n: 64 * 256,
             tg: 256,
-        ))
-        js.push(gpu.Job(
-            p: self.ps.m["max2"],
-            bufs: [self.part, self.st],
-            consts: [],
-            n: 64,
-            tg: 64,
-        ))
-    js
+        ),
+        gpu.Job(p: self.ps.m["max2"], bufs: [self.part, self.st], consts: [], n: 64, tg: 64),
+    ]
 
 ## Reads token `tok` at `pos` and goes on greedily: the `k` tokens after it, of which the last is not read.
 fn NvDev.steps(self, m Model, tok int, pos int, k int) List[int] ! Fail
@@ -425,14 +483,146 @@ fn NvDev.start(self, m Model, tok int, pos int)
     if self.embed == none
         self.x.write_f32(embed_at(m, tok, pos))
 
+# ---- A prompt pass ----
+
+fn nv_tile_msl(coop int, f int, gt int, gr int) str
+    "#define NV_COOP {coop}\n#define NV_F {f}\n#define NV_GT {gt}\n#define NV_GR {gr}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_GEMM_MSL}"
+
+## A pass's product kernel for format `f` and tiles of `gt` tokens by `gr` rows.
+fn NvDev.tile(self, f int, gt int, gr int) gpu.Pipeline ! Fail
+    k := "gemm {f} {gt} {gr}"
+    if p := self.ps.m.get(k)
+        return p
+    p := self.dev.pipeline(nv_tile_msl(self.ps.coop, f, gt, gr), "nv_gemm") else err
+        return Fail(msg: "nv_gemm: {err}")
+    self.ps.m[k] = p
+    p
+
+## `out[t][at ..] (+)= mul a x[t]` for `nt` tokens, a job a matrix of the stack.
+fn NvDev.gemm(
+    self,
+    a NvMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    nt int,
+    add bool,
+    mul float,
+    mut js List[gpu.Job],
+) ! Fail
+    gt := if nt <= 32 then 32 elif nt <= 64 then 64 else 128
+    mut at := 0
+    for p in a.parts
+        # Narrow tiles where wide ones would leave most of the card without work.
+        gr := if p.rows * nt <= 2048 * 512 then 64 else 128
+        js.push(gpu.Job(
+            p: self.tile(p.fmt, gt, gr)?,
+            bufs: [a.w, x, out, a.bias],
+            consts: [
+                a.cols,
+                p.rows,
+                nt,
+                NV_ONE,
+                if add then 1 else 0,
+                a.rows,
+                at,
+                if a.has_bias then 1 else 0,
+                fbits(mul),
+            ],
+            n: (p.rows + gr - 1) / gr * ((nt + gt - 1) / gt) * 2 * gr,
+            tg: 2 * gr,
+            offs: [p.off],
+        ))
+        at += (p.rows + 3) / 4 * 4
+
+## The jobs of `nt` tokens in `p.toks` from position `pos0` on; with `head` the last one's logits and the greedy token after it.
+fn NvDev.pass_jobs(self, p NvPass, embed bool, pos0 int, nt int, head bool) List[gpu.Job] ! Fail
+    mut js := List[gpu.Job]()
+    eps := fbits(self.eps)
+    if embed
+        if e := self.embed
+            js.push(gpu.Job(
+                p: self.ps.m["embed"],
+                bufs: [e.w, p.toks, p.x],
+                consts: [e.parts[0].fmt, (e.rows + 3) / 4, self.dim, fbits(self.emb_scale)],
+                n: nt * self.dim,
+            ))
+    for l in self.layers
+        js.push(self.rms(p.x, l.ln1, p.h, nt))
+        self.gemm(l.qkv, p.h, p.raw, nt, false, 1.0, mut js)?
+        js.push(gpu.Job(
+            p: self.ps.m["pass put"],
+            bufs: [p.raw, p.q, l.kc, l.vc, self.rope, l.qkn],
+            consts: [self.nh, self.nkv, pos0, fbits(self.scale), eps],
+            n: nt * (self.nh + self.nkv) * 32,
+            tg: 32,
+        ))
+        js.push(gpu.Job(
+            p: self.ps.m["pass att"],
+            bufs: [p.q, l.kc, l.vc, p.att],
+            consts: [self.nh, self.nkv, pos0, nt],
+            n: (nt + 31) / 32 * self.nh * 128,
+            tg: 128,
+        ))
+        self.gemm(l.o, p.att, p.x, nt, true, 1.0, mut js)?
+        js.push(self.rms(p.x, l.ln2, p.h, nt))
+        self.gemm(l.gu, p.h, p.gu, nt, false, 1.0, mut js)?
+        ffn := l.gu.rows / 2
+        js.push(gpu.Job(
+            p: self.ps.m["pass act"],
+            bufs: [p.gu, p.mid],
+            consts: [ffn, self.act],
+            n: nt * ffn / 4,
+        ))
+        # nv_act leaves a sixteenth: half precision holds the largest products then
+        self.gemm(l.down, p.mid, p.x, nt, true, 16.0, mut js)?
+    if head
+        mut h := self.head_jobs()
+        h[0].bufs[1] = p.x
+        h[0].offs = [0, 4 * (nt - 1) * self.dim]
+        js.extend(h)
+    js
+
+fn NvDev.rms(self, x gpu.Buffer, w gpu.Buffer, y gpu.Buffer, nt int) gpu.Job
+    gpu.Job(
+        p: self.ps.m["pass rms"],
+        bufs: [x, w, y],
+        consts: [self.dim, fbits(self.eps)],
+        n: nt * 128,
+        tg: 128,
+    )
+
+## The tokens `toks` from `pos0` on in passes; the greedy token after them with `head`, else -1.
+fn NvDev.read_passes(self, m Model, p NvPass, toks List[int], pos0 int, head bool) int ! Fail
+    mut i := 0
+    while i < toks.len()
+        nt := p.t.min(toks.len() - i)
+        last := i + nt == toks.len()
+        mut st := [0 for _ in 0..65]
+        st[0] = pos0 + i + nt - 1
+        self.st.write_i32(st)
+        on := self.embed != none
+        if on
+            p.toks.write_i32(toks[i..i + nt])
+        else
+            p.x.write_f32([v for j in 0..nt for v in embed_at(m, toks[i + j], pos0 + i + j)])
+        self.dev.run_all(self.pass_jobs(p, on, pos0 + i, nt, last and head)?) else err
+            return nv_fail(err)
+        i += nt
+    if head then self.st.read_i32(129)[128] else -1
+
 ## The tokens `toks` from `pos0` on, `TokOut` as `want` says.
 fn nv_read(m Model, d NvDev, toks List[int], pos0 int, want int) TokOut ! Fail
     t0 := time.mono_ns()
+    if pos0 + toks.len() > d.maxn
+        return Fail(msg: "past the {d.maxn} positions of the cache (--gpu-ctx)")
     mut tok := -1
-    for i, t in toks.enumerate()
-        head := want > 0 and i == toks.len() - 1
-        if pos0 + i >= d.maxn
-            return Fail(msg: "past the {d.maxn} positions of the cache (--gpu-ctx)")
+    mut left := toks
+    if p := d.pass
+        if toks.len() > 1
+            tok = d.read_passes(m, p, toks, pos0, want > 0)?
+            left = []
+    for i, t in left.enumerate()
+        head := want > 0 and i == left.len() - 1
         d.start(m, t, pos0 + i)
         d.dev.run_all(d.step_jobs(d.embed != none, head)) else err
             return nv_fail(err)
