@@ -29,6 +29,11 @@ struct NvMat
 struct NvLayer
     ln1 gpu.Buffer
     ln2 gpu.Buffer
+    ## The norms of what the sublayers add (`NvDev.post`), else not used.
+    post1 gpu.Buffer
+    post2 gpu.Buffer
+    ## The layer turns by the second table and, with a window, looks at its last positions only.
+    alt bool
     ## The weights of q's norm and k's, a head each.
     qkn gpu.Buffer
     qkv NvMat
@@ -46,6 +51,13 @@ pub struct NvDev
     head NvMat
     lnf gpu.Buffer
     rope gpu.Buffer
+    ## The second rotation, of the layers `NvLayer.alt`, and their window (0: none).
+    rope2 gpu.Buffer
+    swa int
+    ## The sublayers' outputs have norms of their own; they are made in `y` then.
+    post bool
+    res_scale float
+    y gpu.Buffer
     ## The position, the count of tokens made, the token to read at 64, the tokens made from 128 on.
     st gpu.Buffer
     x gpu.Buffer
@@ -91,6 +103,8 @@ struct NvPass
     x gpu.Buffer
     h gpu.Buffer
     raw gpu.Buffer
+    ## A sublayer's output before the norm of its own.
+    y gpu.Buffer
     q gpu.Buffer
     att gpu.Buffer
     gu gpu.Buffer
@@ -129,27 +143,24 @@ fn nv_why(m Model) str
         return "its weights are not GGUF's"
     p := std_plan(m) else err
         return err.msg
-    if p.swa > 0 or p.alt.any(|a| a)
-        return "attention windows and layers of two rotations"
-    if p.res_scale != 1.0
-        or c.att_softcap != 0.0
-        or c.norm_ln
-        or c.parallel
-        or c.alibi != 0.0
-        or c.final_softcap != 0.0
-        return "residual scales, soft caps, LayerNorms, parallel blocks and ALiBi"
+    if p.swa > 0 and c.swa_chunked
+        return "attention windows in chunks"
+    if c.att_softcap != 0.0 or c.norm_ln or c.parallel or c.alibi != 0.0
+        return "soft caps on the scores, LayerNorms, parallel blocks and ALiBi"
     if c.ban_to > c.ban_from or not c.ban_ids.is_empty()
         return "tokens the model never gives"
-    if c.hd % 32 != 0 or c.hd > 256 or c.dim % 256 != 0
+    if c.hd % 32 != 0 or c.hd > 256 or c.dim % 32 != 0
         return "heads of {c.hd} for {c.dim} features"
     for l in m.layers
         if has_moe(l)
             or not l.gated
-            or not l.post1.is_empty()
-            or not l.post2.is_empty()
             or l.ln1.is_empty()
             or l.ln2.is_empty()
-            return "experts, plain MLPs and norms after the sublayers"
+            or l.post1.is_empty() != m.layers[0].post1.is_empty()
+            or l.post2.is_empty() != l.post1.is_empty()
+            return "experts, plain MLPs and sublayers without a norm before them"
+        if p.res_scale != 1.0 and not (l.o.bias.is_empty() and l.down.bias.is_empty())
+            return "a scale of residuals with biases"
         if l.q.rows != c.n_heads * c.hd or l.k.rows != c.n_kv * c.hd or l.up.rows != l.gate.rows
             return "its layers' shapes"
         if not l.qn.is_empty() and (l.qn.len() != c.hd or l.kn.len() != c.hd)
@@ -280,17 +291,22 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
     gp := (46 * qg / c.n_heads).max(1)
     sgs := if qg * c.hd > 512 then 12 else NV_ATT
     at := "#define NV_PP {nv_parts(c.n_heads)}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n"
+    windows := if plan.swa > 0 then [0, plan.swa] else [0]
     if qg > 1
         src := "{at}#define NV_SG {sgs}\n#define NV_QG {qg}\n#define NV_GP {gp}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}\n{GNV_ATTG_MSL}"
-        for k in ["attg", "join"]
-            ps.m[k] = dev.pipeline(src, "nv_{k}") else err
-                return Fail(msg: "nv_{k}: {err}")
+        for w in windows
+            k := if w > 0 then "attg win" else "attg"
+            ps.m[k] = dev.pipeline("#define NV_WIN {w}\n{src}", "nv_attg") else err
+                return Fail(msg: "nv_attg: {err}")
+        ps.m["join"] = dev.pipeline("#define NV_WIN 0\n{src}", "nv_join") else err
+            return Fail(msg: "nv_join: {err}")
     else
-        ps.m["attn"] = dev.pipeline(
-            "{at}#define NV_SG {NV_ATT}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}",
-            "nv_attn",
-        ) else err
-            return Fail(msg: "nv_attn: {err}")
+        for w in windows
+            ps.m[(if w > 0 then "attn win" else "attn")] = dev.pipeline(
+                "#define NV_WIN {w}\n{at}#define NV_SG {NV_ATT}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}",
+                "nv_attn",
+            ) else err
+                return Fail(msg: "nv_attn: {err}")
     zero := dev.buffer(16) else err
         return nv_fail(err)
     mut most := 32 * 1024 * 1024
@@ -306,10 +322,14 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
     ph := if std_plan_same(plan) then 0 else c.hd
     wn := 2 * c.n_kv * c.hd * maxn
     mut layers := List[NvLayer]()
-    for l in m.layers
+    post := not m.layers[0].post1.is_empty()
+    for li, l in m.layers.enumerate()
         layers.push(NvLayer(
             ln1: fbuf(dev, l.ln1)?,
             ln2: fbuf(dev, l.ln2)?,
+            post1: if post then fbuf(dev, l.post1)? else zero,
+            post2: if post then fbuf(dev, l.post2)? else zero,
+            alt: plan.alt[li],
             qkn: if qk then fbuf(
                 dev,
                 std_norm_w(plan, l.qn, 1).concat(std_norm_w(plan, l.kn, 1)),
@@ -335,7 +355,12 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
         embed: embed,
         head: head,
         lnf: fbuf(dev, m.norm)?,
-        rope: nv_rope(dev, m, plan, maxn)?,
+        rope: nv_rope(dev, m, plan.freqs, maxn)?,
+        rope2: if plan.freqs_swa.is_empty() then zero else nv_rope(dev, m, plan.freqs_swa, maxn)?,
+        swa: plan.swa,
+        post: post,
+        res_scale: plan.res_scale,
+        y: if post then nv_own(dev, 4 * (c.dim + 3))? else zero,
         st: nv_buf(dev, 4 * (128 + NV_STEPS))?,
         x: nv_own(dev, 4 * c.dim)?,
         raw: nv_own(dev, 4 * (c.n_heads + 2 * c.n_kv) * c.hd)?,
@@ -361,10 +386,14 @@ fn nv_open(m Model, maxn int, passes bool = true) NvDev ! Fail
         pass: none,
         upload_ms: 0,
     )
-    if passes and c.hd <= 128
+    if passes
         d.pass = nv_pass(d, if dev.coop_matrix() then 1 else 0, qk)?
-    elif passes and dev.coop_matrix()
-        return Fail(msg: "heads of {c.hd} in a prompt pass")
+    if post
+        ps.m["post"] = dev.pipeline(
+            "#define NV_WIN 0\n#define NV_COOP 0\n#define NV_HD {c.hd}\n#define NV_QKN 0\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}",
+            "nv_post",
+        ) else err
+            return Fail(msg: "nv_post: {err}")
     for l in layers
         for a in [l.qkv, l.o, l.gu, l.down]
             d.need(a)?
@@ -409,11 +438,15 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
     ah := if d.nh / d.nkv % 2
         == 0 then ((env.get("AIL_LLM_NV_AH") else "").to_int() else NV_AH) else 1
     asg := (env.get("AIL_LLM_NV_ASG") else "").to_int() else NV_ASG
-    lib := dev.library("#define NV_COOP {coop}\n#define NV_ASG {asg}\n#define NV_AH {ah}\n#define NV_HD {d.hd}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}") else err
+    src := "#define NV_COOP {coop}\n#define NV_ASG {asg}\n#define NV_AH {ah}\n#define NV_HD {d.hd}\n#define NV_QKN {if qk then 1 else 0}\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}"
+    lib := dev.library("#define NV_WIN 0\n{src}") else err
         return nv_fail(err)
     for k in ["rms", "act", "put", "att", "sum"]
         d.ps.m["pass {k}"] = lib.pipeline(dev, "nv_{k}") else err
             return Fail(msg: "nv_{k}: {err}")
+    if d.swa > 0
+        d.ps.m["pass att win"] = dev.pipeline("#define NV_WIN {d.swa}\n{src}", "nv_att") else err
+            return Fail(msg: "nv_att: {err}")
     d.ps.coop = coop
     if coop == 1
         # All a prompt can take, at the load: the driver keeps them, but the first start makes them.
@@ -440,6 +473,7 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
         x: nv_own(dev, 4 * t * d.dim)?,
         h: nv_own(dev, 2 * tt * d.dim)?,
         raw: nv_own(dev, 4 * t * (d.nh + 2 * d.nkv) * d.hd)?,
+        y: if d.post then nv_own(dev, 4 * t * d.dim)? else d.none,
         q: nv_own(dev, 2 * t * d.nh * d.hd)?,
         att: nv_own(dev, 2 * tt * d.nh * d.hd)?,
         # gate and up apart, for the layers that do not join them in their product
@@ -449,8 +483,8 @@ fn nv_pass(d NvDev, coop int, qk bool) NvPass ! Fail
     )
 
 ## Each position's NV_HF cosines and sines, by the host's double precision.
-fn nv_rope(dev gpu.Device, m Model, p StdPlan, maxn int) gpu.Buffer ! Fail
-    tab := if p.freqs.is_empty() then std_table(m.inv_freq, m.cfg.hd) else p.freqs
+fn nv_rope(dev gpu.Device, m Model, freqs List[float], maxn int) gpu.Buffer ! Fail
+    tab := if freqs.is_empty() then std_table(m.inv_freq, m.cfg.hd) else freqs
     b := nv_buf(dev, 4 * maxn * m.cfg.hd)?
     mut xs := List[float]()
     for t in 0..maxn
@@ -600,7 +634,10 @@ fn NvDev.need(self, a NvMat) ! Fail
     gu := a.parts.len() == 2
     for norm in [false, true]
         for out in (if gu then [2] else [0, 1])
-            if norm == (out == 1)
+            # a product whose input has no norm is added to the residual, but for one with a norm after it
+            if norm == (out == 1) and not (self.post and not norm)
+                continue
+            if out == 2 and not norm
                 continue
             k := nv_mv_name(a, norm, out)
             if self.ps.m.contains(k)
@@ -615,7 +652,7 @@ fn NvDev.need(self, a NvMat) ! Fail
                 "nv_mv",
             ) else err
                 return Fail(msg: "nv_mv: {err}")
-            if out == 1
+            if out < 2 and not norm
                 self.ps.m["{k} parts"] = self.dev.pipeline(
                     "{src}#define NV_PP {nv_parts(self.nh)}\n#define NV_PU {self.hd / 16}\n{GNV_HEAD_MSL}\n{nv_mv_msl(a)}",
                     "nv_mv",
@@ -638,7 +675,13 @@ fn nv_rows8(a NvMat) bool
 NV_ONE := 1065353216
 
 fn NvDev.mv(self, a NvMat, x gpu.Buffer, norm gpu.Buffer?, out gpu.Buffer, mode int) gpu.Job
-    mut consts := [a.cols, NV_ONE, fbits(self.eps), if a.has_bias then 1 else 0, self.act]
+    mut consts := [
+        a.cols,
+        NV_ONE,
+        fbits(if mode == 1 or mode == 3 then self.res_scale else self.eps),
+        if a.has_bias then 1 else 0,
+        self.act,
+    ]
     mut groups := 0
     for i in 0..3
         if i < a.parts.len()
@@ -649,8 +692,12 @@ fn NvDev.mv(self, a NvMat, x gpu.Buffer, norm gpu.Buffer?, out gpu.Buffer, mode 
         else
             consts.extend([0, 0, 0])
     normed := norm != none
-    # mode 3: added to out, of an x in the attention's parts
-    name := if mode == 3 then "{nv_mv_name(a, false, 1)} parts" else nv_mv_name(a, normed, mode)
+    # modes 3 and 4: added to out and not, of an x in the attention's parts
+    name := if mode > 2 then "{nv_mv_name(a, false, 4 - mode)} parts" else nv_mv_name(
+        a,
+        normed,
+        mode,
+    )
     gpu.Job(
         p: self.ps.m[name],
         bufs: [a.w, x, norm else self.none, a.bias, out],
@@ -675,8 +722,16 @@ fn NvDev.step_jobs(self, embed bool, head bool) List[gpu.Job]
         js.push(self.mv(l.qkv, self.x, l.ln1, self.raw, 0))
         shared := self.qg > 1
         js.push(gpu.Job(
-            p: self.ps.m[(if shared then "attg" else "attn")],
-            bufs: [self.raw, l.kc, l.vc, self.rope, self.st, l.qkn, self.att],
+            p: self.ps.m["{if shared then "attg" else "attn"}{if l.alt and self.swa > 0 then " win" else ""}"],
+            bufs: [
+                self.raw,
+                l.kc,
+                l.vc,
+                if l.alt then self.rope2 else self.rope,
+                self.st,
+                l.qkn,
+                self.att,
+            ],
             consts: [self.nh, self.nkv, fbits(self.scale), fbits(self.eps)],
             n: (if shared then self.gp * self.nh / self.qg else nv_parts(self.nh) * self.nh)
                 * 32
@@ -691,14 +746,31 @@ fn NvDev.step_jobs(self, embed bool, head bool) List[gpu.Job]
                 n: self.nh * self.hd / 4,
                 tg: 32,
             ))
-            js.push(self.mv(l.o, self.atj, none, self.x, 1))
+        x := if shared then self.atj else self.att
+        if self.post
+            js.push(self.mv(l.o, x, none, self.y, if shared then 0 else 4))
+            js.push(self.add(self.y, l.post1, self.x, 1))
         else
-            js.push(self.mv(l.o, self.att, none, self.x, 3))
+            js.push(self.mv(l.o, x, none, self.x, if shared then 1 else 3))
         js.push(self.mv(l.gu, self.x, l.ln2, self.mid, 2))
-        js.push(self.mv(l.down, self.mid, none, self.x, 1))
+        if self.post
+            js.push(self.mv(l.down, self.mid, none, self.y, 0))
+            js.push(self.add(self.y, l.post2, self.x, 1))
+        else
+            js.push(self.mv(l.down, self.mid, none, self.x, 1))
     if head
         js.extend(self.head_jobs())
     js
+
+## `x += norm(y)`, scaled as residuals are, for `nt` tokens.
+fn NvDev.add(self, y gpu.Buffer, norm gpu.Buffer, x gpu.Buffer, nt int) gpu.Job
+    gpu.Job(
+        p: self.ps.m["post"],
+        bufs: [y, norm, x],
+        consts: [self.dim, fbits(self.eps), fbits(self.res_scale)],
+        n: nt * 128,
+        tg: 128,
+    )
 
 ## The logits of the residual in `x`, the largest one's token and the step's end.
 fn NvDev.head_jobs(self) List[gpu.Job]
@@ -820,7 +892,7 @@ fn NvDev.gemm(
             np = sb.0
             to = sb.1
             stride = p.rows
-        cs := (a.cols / 256 + np - 1) / np * 256
+        cs := ((a.cols + 255) / 256 + np - 1) / np * 256
         np = (a.cols + cs - 1) / cs
         js.push(gpu.Job(
             p: self.tile(p.fmt, gt, gr, k, false)?,
@@ -919,19 +991,23 @@ fn NvDev.pass_jobs(
         self.gemm(l.qkv, p.h, p.raw, nt, false, 1.0, mut js)?
         js.push(gpu.Job(
             p: self.ps.m["pass put"],
-            bufs: [p.raw, p.q, l.kc, l.vc, self.rope, l.qkn],
+            bufs: [p.raw, p.q, l.kc, l.vc, if l.alt then self.rope2 else self.rope, l.qkn],
             consts: [self.nh, self.nkv, pos0, fbits(self.scale), eps],
             n: nt * (self.nh + self.nkv) * 32,
             tg: 32,
         ))
         js.push(gpu.Job(
-            p: self.ps.m["pass att"],
+            p: self.ps.m[(if l.alt and self.swa > 0 then "pass att win" else "pass att")],
             bufs: [p.q, l.kc, l.vc, p.att],
             consts: [self.nh, self.nkv, pos0, nt],
             n: (nt + 16 * p.asg / p.ah - 1) / (16 * p.asg / p.ah) * (self.nh / p.ah) * 32 * p.asg,
             tg: 32 * p.asg,
         ))
-        self.gemm(l.o, p.att, p.x, nt, true, 1.0, mut js)?
+        if self.post
+            self.gemm(l.o, p.att, p.y, nt, false, 1.0, mut js)?
+            js.push(self.add(p.y, l.post1, p.x, nt))
+        else
+            self.gemm(l.o, p.att, p.x, nt, true, self.res_scale, mut js)?
         js.push(self.rms(p.x, l.ln2, p.h, nt))
         ffn := l.gu.rows / 2
         if nv_glu(l.gu)
@@ -945,7 +1021,11 @@ fn NvDev.pass_jobs(
                 n: nt * ffn / 4,
             ))
         # nv_act leaves a sixteenth: half precision holds the largest products then
-        self.gemm(l.down, p.mid, p.x, nt, true, 16.0, mut js)?
+        if self.post
+            self.gemm(l.down, p.mid, p.y, nt, false, 16.0, mut js)?
+            js.push(self.add(p.y, l.post2, p.x, nt))
+        else
+            self.gemm(l.down, p.mid, p.x, nt, true, 16.0 * self.res_scale, mut js)?
     if head
         mut h := self.head_jobs()
         h[0].bufs[1] = p.x

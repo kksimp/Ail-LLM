@@ -880,7 +880,8 @@ GNV_MV_END_MSL := """
         nv_lanes(m == 0 ? f0 : (m == 1 ? f1 : f2), two, w + long(m == 0 ? o0 : (m == 1 ? o1 : o2)), gr, nm, nh, x4, g4,
             one, lane, p, ss);
     #endif
-        float k = 1.0f;
+        // added to out: times the residual's scale, which comes in the epsilon's place
+        float k = NV_OUT == 1 ? as_type<float>(epsb) : 1.0f;
     #if NV_IN
         k = rsqrt(simd_sum(ss) / float(cols) + as_type<float>(epsb));
     #endif
@@ -1017,6 +1018,13 @@ GNV_ATTN_MSL := """
             sum = 0.0f;
             for (int i = 0; i < NV_VN; i++) o[i] = NV_FV(0.0f);
         }
+    #if NV_WIN
+        // a window: the walk is of the last NV_WIN positions, this one among them
+        int lo = max(pos - NV_WIN + 1, 0);
+        kb += long(lo) * long(w);
+        vb += long(lo) * long(w);
+        pos -= lo;
+    #endif
         // the next step's keys and this step's values are on their way while this step's scores are made
         NV_HV k[4 * NV_VN];
         int go = NV_SG * NV_PP * 4;
@@ -1201,6 +1209,13 @@ GNV_ATTG_MSL := """
                 sum[z] = 1.0f;
             }
         }
+    #if NV_WIN
+        // a window: the walk is of the last NV_WIN positions, this one among them
+        int lo = max(pos - NV_WIN + 1, 0);
+        kb += long(lo) * long(w);
+        vb += long(lo) * long(w);
+        pos -= lo;
+    #endif
         // the next step's keys and this step's values are on their way while this step's scores are made
         NV_HV kn[4 * NV_VN];
         int go = NV_SG * NV_GP * 4;
@@ -1766,6 +1781,22 @@ GNV_PASS_MSL := """
         for (int i = int(tid); i < n4; i += 128) y[o + i] = half4(x[o + i] * w[i] * k);
     }
 
+    // x += scale times the RMSNorm of y, a token a threadgroup: a sublayer's output with a norm of its own.
+    kernel void nv_post(device const float4 *y [[buffer(0)]], device const float4 *w [[buffer(1)]], device float4 *x [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &scaleb [[buffer(5)]], uint tid [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float sh[4];
+        int n4 = n / 4;
+        long o = long(g) * long(n4);
+        float s = 0.0f;
+        for (int i = int(tid); i < n4; i += 128) s += dot(y[o + i], y[o + i]);
+        s = simd_sum(s);
+        if (lane == 0u) sh[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k = as_type<float>(scaleb) * rsqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(n) + as_type<float>(epsb));
+        for (int i = int(tid); i < n4; i += 128) x[o + i] = x[o + i] + y[o + i] * w[i] * k;
+    }
+
     // The sums of a product's `np` pieces of columns, 4 `n` numbers each: to out, or added to it.
     kernel void nv_sum(device const float4 *part [[buffer(0)]], device float4 *out [[buffer(1)]], constant int &n [[buffer(2)]],
         constant int &np [[buffer(3)]], constant int &add [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
@@ -1848,6 +1879,11 @@ GNV_PASS_MSL := """
     #define NV_AW (32 * NV_ASG / NV_AC)
     #define NV_AR ((NV_AK + NV_AW - 1) / NV_AW)
     #define NV_AU ((64 + NV_AW - 1) / NV_AW)
+    #if NV_WIN
+    #define NV_IN_WIN && yp + j > mine - NV_WIN
+    #else
+    #define NV_IN_WIN
+    #endif
     kernel void nv_att(device const half *qb [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
         device half *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &pos0 [[buffer(6)]],
         constant int &ntok [[buffer(7)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -1865,6 +1901,11 @@ GNV_PASS_MSL := """
         threadgroup float tf[NV_ASG * 16];
         int nhg = nh / NV_AH;
         int ts = NV_ASG / NV_AH;
+    #if NV_WIN
+        int from = max(pos0 + int(g) / nhg * (16 * ts) - NV_WIN + 1, 0) / NV_AK * NV_AK;
+    #else
+        int from = 0;
+    #endif
         int h0 = int(g) % nhg * NV_AH;
         int t0 = int(g) / nhg * (16 * ts);
         int kh = h0 / (nh / nkv);
@@ -1906,11 +1947,11 @@ GNV_PASS_MSL := """
         NV_ACCS(o, NV_HS)
         uint4 kn[NV_AR];
         uint4 vn[NV_AR];
-        for (int p0 = -2 * NV_AK; p0 < last; p0 += NV_AK) \{
+        for (int p0 = from - 2 * NV_AK; p0 < last; p0 += NV_AK) \{
             threadgroup_barrier(mem_flags::mem_threadgroup);
             int odd = (p0 / NV_AK) & 1;
             int pa = p0 + NV_AK;
-            if (pa >= 0 && pa < last) \{
+            if (pa >= from && pa < last) \{
                 int z = (1 - odd) * NV_AB + row * NV_HD + col;
                 for (int i = 0; i < NV_AR; i++)
                     if (row < NV_AW && row + i * NV_AW < NV_AK) \{
@@ -1926,7 +1967,7 @@ GNV_PASS_MSL := """
                     vn[i] = *(device const uint4 *)(vb + a);
                 }
             }
-            if (p0 < 0) continue;
+            if (p0 < from) continue;
             int kz = odd * NV_AB;
             int vz = (2 + odd) * NV_AB;
             for (int c = 0; c < NV_AK; c += 16) \{
@@ -1945,7 +1986,7 @@ GNV_PASS_MSL := """
             int yo = (st + tok) * NV_AK + ln / 16 * NV_AY;
             int yp = p0 + ln / 16 * NV_AY;
             for (int j = 0; j < NV_AY; j++) \{
-                y[j] = yp + j <= mine && yp + j < last ? ss[yo + j] : -1e30f;
+                y[j] = yp + j <= mine && yp + j < last NV_IN_WIN ? ss[yo + j] : -1e30f;
                 n = max(n, y[j]);
             }
             n = max(n, simd_shuffle_xor(n, 16u));
