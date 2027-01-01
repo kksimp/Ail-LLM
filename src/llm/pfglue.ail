@@ -712,18 +712,14 @@ fn glue_ffn_part(
     mid := gmid(dn.fmt)
     if nr <= tile
         return glue_ffn_tile(d, cfg, l, a, b, gg, pack, j0, j1)
-    nj := j1 - j0
-    # Run `j`'s activations at `off[j]`, token-major (`t * nr + r`).
-    mut off := List[int]()
-    mut tot := 0
-    for j in j0..j1
-        off.push(tot)
-        tot += nr * gg.n[j]
-    mut o := [0.0 for _i in 0..tot]
+    # Run `j`'s activations, token-major (`t * nr + r`), a list a run so the packing takes it whole.
+    mut os := [[0.0 for _i in 0..nr * gg.n[j]] for j in j0..j1]
     # The lists kept from tile to tile: the floats a block allocates are what
-    # sets how often the collector stops every thread.
+    # sets how often the collector stops every thread, and lists this long
+    # come from the allocator under one lock for all threads.
     mut g := List[float]()
     mut u := List[float]()
+    mut s := List[float]()
     g.reserve(tile.min(nr) * 16)
     u.reserve(tile.min(nr) * 16)
     mut c := a
@@ -731,39 +727,58 @@ fn glue_ffn_part(
         e := b.min(c + tile)
         nc := e - c
         for j in j0..j1
-            n := gg.n[j]
-            g.clear()
-            u.clear()
-            krows_n(mut u, d, l.up, c, e, gg, j)
-            mut s := List[float]()
-            if l.gated
-                krows_n(mut g, d, l.gate, c, e, gg, j)
-                s = act_mul(cfg, g, u, 0, g.len())
-            else
-                # A plain MLP: up's bias, then `act_plain`, number by number
-                # as the passes' `mlp_split` (row `c + i / n` of a row's
-                # tokens).
-                if not l.up.bias.is_empty()
-                    glue_add_rows(mut u, l.up.bias, c, nc, n)
-                s = act_plain(cfg, l, u, 0, u.len())
-            for t in 0..n
-                mut i := t
-                mut at := off[j - j0] + t * nr + c - a
-                for _r in 0..nc
-                    o[at] = s[i]
-                    at += 1
-                    i += n
+            glue_ffn_act(mut s, mut g, mut u, d, cfg, l, c, e, gg, j)
+            glue_ffn_put(mut os[j - j0], c - a, nr, s, gg.n[j], nc)
         c = e
     mut out := List[GRun]()
     for j in j0..j1
-        oj := o[off[j - j0]..off[j - j0] + nr * gg.n[j]]
         if not pack
-            out.push(GRun(b: b"", s: oj))
+            out.push(GRun(b: b"", s: os[j - j0]))
             continue
         mut sc := List[float]()
-        bb := sc.pack_i8_rows_block(oj, agroup(dn), mid, gg.n[j])
+        bb := sc.pack_i8_rows_block(os[j - j0], agroup(dn), mid, gg.n[j])
         out.push(GRun(b: bb, s: sc))
     out
+
+## Rows `a..b` of the MLP's activations for run `j` of `gg` into `s`, a row's tokens side by side. `g` and `u` are room for
+## gate's and up's products.
+fn glue_ffn_act(
+    mut s List[float],
+    mut g List[float],
+    mut u List[float],
+    d bytes,
+    cfg Config,
+    l Layer,
+    a int,
+    b int,
+    gg GBlock,
+    j int,
+)
+    u.clear()
+    krows_n(mut u, d, l.up, a, b, gg, j)
+    if l.gated
+        g.clear()
+        krows_n(mut g, d, l.gate, a, b, gg, j)
+        if cfg.act == ACT_SILU and cfg.act32
+            silu_into32(mut s, g, u)
+        else
+            s = act_mul(cfg, g, u, 0, g.len())
+        return
+    # A plain MLP: up's bias, then `act_plain`, number by number as the
+    # passes' `mlp_split` (row `a + i / n` of a row's `n` tokens).
+    if not l.up.bias.is_empty()
+        glue_add_rows(mut u, l.up.bias, a, b - a, gg.n[j])
+    s = act_plain(cfg, l, u, 0, u.len())
+
+## A run's activations `s` (`nc` rows of its `n` tokens) token-major into `o`: token `t`'s from `at + t * nr`.
+fn glue_ffn_put(mut o List[float], at int, nr int, s List[float], n int, nc int)
+    for t in 0..n
+        mut i := t
+        mut q := at + t * nr
+        for _r in 0..nc
+            o[q] = s[i]
+            q += 1
+            i += n
 
 ## Rows `a..b` of `act_mul(gate, up)` for each run of `gg` in one go
 ## (`glue_ffn_part` of a task no larger than its tile).
@@ -785,6 +800,7 @@ fn glue_ffn_tile(
     # sets how often the collector stops every thread.
     mut g := List[float]()
     mut u := List[float]()
+    mut s := List[float]()
     mut o := List[float]()
     g.reserve(nr * 16)
     u.reserve(nr * 16)
@@ -792,19 +808,7 @@ fn glue_ffn_tile(
     mut out := List[GRun]()
     for j in j0..j1
         n := gg.n[j]
-        g.clear()
-        u.clear()
-        krows_n(mut u, d, l.up, a, b, gg, j)
-        mut s := List[float]()
-        if l.gated
-            krows_n(mut g, d, l.gate, a, b, gg, j)
-            s = act_mul(cfg, g, u, 0, g.len())
-        else
-            # A plain MLP: up's bias, then `act_plain`, number by number as
-            # the passes' `mlp_split` (row `a + i / n` of a row's tokens).
-            if not l.up.bias.is_empty()
-                glue_add_rows(mut u, l.up.bias, a, nr, n)
-            s = act_plain(cfg, l, u, 0, u.len())
+        glue_ffn_act(mut s, mut g, mut u, d, cfg, l, a, b, gg, j)
         o.clear()
         for t in 0..n
             mut i := t
@@ -1020,14 +1024,16 @@ fn glue_layer(
     ]
     t0 = tmark(mut tm, TM_ATT, t0)
     qw := cfg.n_heads / cfg.n_kv * cfg.hd
-    go := if fo then glue_att_tiles(tiles, nt, qb, cfg.n_kv, qw, l.o) else glue_att_pack(
-        heads,
-        nt,
-        nk,
-        l.o,
-        l.sub1,
-        cfg.eps,
-    )
+    go := [
+        if fo then glue_att_tiles(tiles, nt, qb, cfg.n_kv, qw, l.o) else glue_att_pack(
+            heads,
+            nt,
+            nk,
+            l.o,
+            l.sub1,
+            cfg.eps,
+        ),
+    ]
     glue_out(m, l.o, go, l.post1, mut x, nt)
     t0 = tmark(mut tm, TM_O, t0)
     fl := glue_ffn_in(l)
@@ -1057,21 +1063,22 @@ fn glue_layer(
         glue_ffn_pack(parts, j, gg.n[j], l.down, l.sub2, cfg.eps) par
         for j in 0..gg.runs.len()
     ]
-    gd := gblock_join(rs, nt, l.down.cols, l.down)
+    gd := [gblock_join(rs, nt, l.down.cols, l.down)]
     t0 = tmark(mut tm, TM_FFN, t0)
     glue_out(m, l.down, gd, l.post2, mut x, nt)
     _t := tmark(mut tm, TM_DOWN, t0)
 
-## `x += mm * gb` token by token; where the layer norms the product (`w`) or
-## the model scales it (`Config.residual_scale`), each token's product goes
+## `x += mm * gb[0]` token by token (the block comes in a list, as
+## `glue_products` takes it: put in one here, its scales would be copied);
+## where the layer norms the product (`w`) or the model scales it (`Config.residual_scale`), each token's product goes
 ## through `post_norm_in` first, as in `layer_fwd_multi`.
-fn glue_out(m Model, mm QLin, gb GBlock, w List[float], mut x List[float], nt int)
+fn glue_out(m Model, mm QLin, gb List[GBlock], w List[float], mut x List[float], nt int)
     dim := m.cfg.dim
     if w.is_empty() and m.cfg.residual_scale == 1.0
-        glue_products(m.d, [mm], [gb], [0], mut x, dim, [0], true)
+        glue_products(m.d, [mm], gb, [0], mut x, dim, [0], true)
         return
     mut o := [0.0 for _i in 0..nt * dim]
-    glue_products(m.d, [mm], [gb], [0], mut o, dim, [0], false)
+    glue_products(m.d, [mm], gb, [0], mut o, dim, [0], false)
     par for t in 0..nt
         mut y := o[t * dim..(t + 1) * dim]
         post_norm_in(m, mut y, w)
