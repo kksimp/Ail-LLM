@@ -311,24 +311,21 @@ pull request 32766 (98738892). ail-llm owns 0.35 to 0.53 GB; the 3.4 GB file is 
 
 ## Windows
 
-Kaleb's desktop PC: Ryzen 9 5900X (12 cores, 24 threads), RTX 3070, Windows. The GPU tables: AIL seed
-12.05a (code 04f4f2a21), llama.cpp b12973, Qwen2.5-Coder-1.5B, 96 tokens, greedy, median of 3
-cold runs. llama.cpp runs the Q4_K_M GGUF file; ail-llm runs that file and the MLX 4-bit copy.
-ail-llm's GPU rows use `--gpu-token stdh` (`AIL_GPU=cuda` or `AIL_GPU=vulkan`).
+Kaleb's desktop PC: Ryzen 9 5900X (12 cores, 24 threads), RTX 3070, Windows. Everything is greedy.
 
-GPU, generating text (decode):
+GPU, Qwen2.5-Coder-1.5B Q4_K_M, tok/s (2027-01-01, `--gpu-token stdh` on the plan of `src/llm/gnv.ail`, driver 621.47,
+llama.cpp b13880 in the same minutes; ours the mean of two runs, llama.cpp's the median of three):
 
-| file | ail-llm CUDA | ail-llm Vulkan | llama.cpp CUDA | llama.cpp Vulkan |
+| | ail-llm CUDA | llama.cpp CUDA | ail-llm Vulkan | llama.cpp Vulkan |
 |---|---|---|---|---|
-| Q4_K_M GGUF | 48.1 | 36.6 | 246.8 | **281.5** |
-| MLX 4-bit | 87.4 | 50.6 | | |
+| read 820 tokens | 11,972 | **12,014** | **10,250** | 9,475 |
+| read 2,952 tokens | 10,619 | **12,139** | 9,556 | **10,305** |
+| write 128 after 21 | **297** | 287 | 278 | **293** |
+| write 128 after 820 | **291** | 282 | 275 | **283** |
+| write 128 after 2,952 | **278** | 269 | 263 | **266** |
 
-GPU, reading the prompt (tok/s):
-
-| prompt | ail-llm CUDA (GGUF) | llama.cpp CUDA |
-|---|---|---|
-| 21 tokens | 363 | **2,826** |
-| 824 tokens | 499 | **7,190** |
+Shorter prompts take ail-llm 6.9 ms for 21 tokens, 12.4 ms for 74 and 17.2 ms for 162 on CUDA (llama.cpp: 6.6 ms for 21). The
+tokens are the processor's (`--act exact`) for the first 32 of five prompts on both.
 
 CPU, reading the prompt with `--act 8` (tok/s, medians of 5 runs taken in turn, 2026-12-20 and 22):
 
@@ -359,14 +356,11 @@ On this machine llama.cpp generates faster at 12 threads on all eight. Small dow
 differences of 1 to 2% as level. With one thread, timed the day before, ail-llm leads on BLOOM (33.3 against 29.1) and GPT-2
 (155.8 against 111.8).
 
-The commits are in [REFERENCE.md](REFERENCE.md). These runs compared speed only. The GPU tables above are from
-2026-12-05 and have not been timed again.
+The commits are in [REFERENCE.md](REFERENCE.md). These runs compared speed only.
 
 Every GPU run gives the same tokens as the CPU run here, and `.\run.ps1 samebits` gives the
-same bits as macOS and Linux. On the GPU, Vulkan
-on Windows runs well behind CUDA on the same card
-([kksimp/ail#2319](https://github.com/kksimp/ail/issues/2319)), and both are about 5x behind
-llama.cpp ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
+same bits as macOS and Linux. An MLX 4-bit directory still runs on `std.gpu.token`'s plan, which is several times slower on
+this card (87 tok/s on CUDA on 2026-12-05).
 
 Songs and voices on the RTX 3070 (CUDA under WSL2, quiet card, 2027-01-01), seconds, medians:
 

@@ -121,7 +121,7 @@ case "$cmd" in
         root="$(dirname "$ail")"
         chat=build/ail-llm-chat
         if [ ! -x "$chat" ] || [ -n "$(find src/chat src/chat_main.ail -newer "$chat" 2>/dev/null | head -1)" ] || [ .ail-version -nt "$chat" ]; then
-            env -u AIL_ACCEL "$ail" build src/chat_main.ail -o "$chat" >&2
+            env -u AIL_ACCEL "$ail" build --gc default src/chat_main.ail -o "$chat" >&2
         fi
         case "$(uname -s)" in
             Darwin) "$root/tools/app-host/macos/run.sh" >&2 ;;

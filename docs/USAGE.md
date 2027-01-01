@@ -88,9 +88,9 @@ A prompt on the command line and `serve` start each model with the fastest setti
 
 | Machine | Model | Runs as |
 |---|---|---|
-| Mac | Qwen 3.5 | `--gpu-token q35` |
+| Mac | Qwen 3.5, an MLX directory | `--gpu-token q35` |
 | Mac | Dory 2.0 | `--gpu-token dory` |
-| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H, MiniCPM3, LFM3, Spark-X 2.5, Nanbeige 4, K2-Horizon without gates | the CPU until the GPU's times are in; `--gpu-token hyb` or `AIL_LLM_AUTO_HYB=1` runs them on the GPU |
+| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H, MiniCPM3, LFM3, Spark-X 2.5, Nanbeige 4, K2-Horizon without gates, GGUF files of Qwen 3.5, its experts and Qwen3-Next | the CPU until the GPU's times are in; `--gpu-token hyb` or `AIL_LLM_AUTO_HYB=1` runs them on the GPU |
 | Mac | Gemma 4 without experts (E2B, E4B), Gemma 3n | the same, with `--gpu-token gem` |
 | Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | mixtures of experts | the CPU, which generates more than twice as fast as the GPU forms ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
@@ -2624,11 +2624,30 @@ tokens (`rt.vec_rows4q8t_*`, x86-64), a Q8_0 product of 2 tokens costs about 1.7
 token's instead of 4. Compare plain and drafted runs with `tools/draftbench/mtp/mtpbench.py`.
 Where a pass costs more than it brings, the self-check turns the blocks off.
 
+## Language models on an NVIDIA card
+
+On CUDA and on Vulkan `--gpu-token stdh` and `stdf` run a GGUF model on a plan of their own (`src/llm/gnv.ail`, kernels in
+`src/llm/gnv_msl.ail`) where it takes the model, else on `std.gpu.token`'s. The load turns the matrices on the card into rows
+of four, up to 8 greedy tokens are made in one run without the host, and a prompt is read on the tensor cores in passes of up
+to 1,536 tokens.
+
+- It takes models with RMSNorm and a gated feed-forward (Llama, Mistral, Qwen 2 and 3, SmolLM, Gemma 3 with its windows and
+  later norms, Granite, MiniCPM), and matrices in Q2_K to Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4, F16 and BF16.
+  It does not take experts, LayerNorms, soft caps on the attention's scores (Gemma 2), q and k norms over all heads (OLMo 2),
+  IQ1 to IQ3 or MLX directories. `AIL_LLM_NV=1` says why a model is not taken, `AIL_LLM_NV=0` turns the plan off.
+- The cache starts with room for 4,096 positions (`AIL_LLM_GPU_START`) and grows with the text, up to what `--gpu-ctx`'s
+  default allows. Where the card has no memory left the generation goes on on the CPU.
+- The numbers are not the CPU's bits; the greedy tokens were the CPU's on the checked prompts.
+- For measuring: `AIL_LLM_NV_TIME=1` prints the time of each run, `=2` also that of each kind of job in a prompt's passes;
+  `AIL_LLM_NV_PASS` is the longest pass, `AIL_LLM_NV_HALF` the columns summed in half precision before they join the full sums
+  (0: none), `AIL_LLM_NV_SPLIT` the least width of a matrix's column pieces in short passes (0: none), `AIL_LLM_NV_ASG`, `_AH`
+  and `_QG` the attention's threadgroups, `AIL_LLM_NV_WARM=0` leaves out the first runs at the load.
+
 ## Recurrent and hybrid models on the GPU
 
 `--gpu-token hyb` (`stdf` and `stdh` mean the same for these models) runs whole tokens and prompts of up to 256 tokens a pass
 on the GPU (`src/llm/ghyb.ail`, `src/llm/ghyb_rwkv.ail`, `src/llm/ghyb_rwkv6.ail`): Mamba, Falcon Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2,
-Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, and the latent attention of DeepSeek 2 and 3, GigaChat 3 and MiniCPM3 (`src/llm/ghyb_mla.ail`), LFM3, Spark-X 2.5, Nanbeige's repeated layers and K2-Horizon's dense files, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2, DeepSeek), and ZAYA1 (`src/llm/ghyb_zaya.ail`). What a layer has follows from the file. The recurrent states are in single precision and read and
+Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, and the latent attention of DeepSeek 2 and 3, GigaChat 3 and MiniCPM3 (`src/llm/ghyb_mla.ail`), LFM3, Spark-X 2.5, Nanbeige's repeated layers and K2-Horizon's dense files, with experts too (`src/llm/ghyb_moe.ail`: Granite 4.0 H, LFM2, DeepSeek), ZAYA1 (`src/llm/ghyb_zaya.ail`), and GGUF files of Qwen 3.5, Qwen 3.5 MoE and Qwen3-Next (`src/llm/ghyb_gdn.ail`: gated delta nets, gated attention, the shared expert's gate). What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, biased
@@ -2637,6 +2656,7 @@ of 32, 64, 128 or 256 numbers.
 
 `AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
 a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the matrices that read the same input into one.
+On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`); `AIL_LLM_HYB_AHEAD=0` turns that off.
 
 ## Gemma 4 on the GPU
 
@@ -2647,7 +2667,7 @@ CPU. Gemma 3n (`src/llm/ggem3n.ail`) runs on the same plan, with its four stream
 per-layer embeddings stays in the file and is read a row a token by the CPU. Cache, `--prefix-file` and kept
 starts are `--gpu-token hyb`'s. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-gemma-4)). The mixture of experts (26B A4B) stays on the CPU, which says why. It
-needs SIMD groups of 32 lanes. `AIL_LLM_GEM_PROF`, `_PASS`, `_TILES` and `_STACK` are the `AIL_LLM_HYB_` switches above.
+needs SIMD groups of 32 lanes. `AIL_LLM_GEM_PROF`, `_PASS`, `_TILES`, `_STACK` and `_AHEAD` are the `AIL_LLM_HYB_` switches above.
 
 ## Loop counts (Dory 2.0)
 
@@ -4231,9 +4251,11 @@ src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed att
 src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/gdory.ail      Dory 2.0's whole-token GPU plan (`--gpu-token dory`)
-src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (`--gpu-token hyb`); RWKV in ghyb_rwkv.ail and ghyb_rwkv6.ail, latent attention in ghyb_mla.ail, experts in ghyb_moe.ail
+src/llm/gnv.ail        the whole-token plan for NVIDIA cards on CUDA and Vulkan (`--gpu-token stdh`); its kernels in gnv_msl.ail
+src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (`--gpu-token hyb`); RWKV in ghyb_rwkv.ail and ghyb_rwkv6.ail, latent attention in ghyb_mla.ail, experts in ghyb_moe.ail, delta nets in ghyb_gdn.ail
 src/llm/ggem.ail       the whole-token GPU plan of Gemma 4 (`--gpu-token gem`)
 src/llm/gkprod.ail     the matrix products of gdory.ail's, ghyb.ail's and ggem.ail's plans, in the file's GGUF blocks
+src/llm/gahead.ail     the next token's step of ghyb.ail's and ggem.ail's plans encoded while one runs (Metal)
 src/llm/gown.ail       what gq35.ail's, gdory.ail's, ghyb.ail's and ggem.ail's plans have in common: states, caches, prompts' starts
 src/llm/dory2.ail      Dory 2.0: Gated DeltaProducts, attention and MLPs, the middle layers looped under a condition (`dory2`)
 src/llm/hrm.ail        HRM-Text: a low and a high stack run in cycles, a cache slot a pass (`hrm_text`)
