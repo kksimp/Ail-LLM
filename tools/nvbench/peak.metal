@@ -38,6 +38,29 @@
     #define NV_GETC(c, i, p, o, s) \
         for (int z = 0; z < 8; z++) c[(i) * 8 + z] = p[(o) + (int(lane) + 32 * z) / 16 * s + (int(lane) + 32 * z) % 16];
     #endif
+    // A tile in threadgroup memory: written 16 bytes at a time, read as halves by the cores.
+    #if NV_COOP
+    #define NV_TILE uint4
+    #define NV_TN 8
+    #define NV_ST8(a, i, v) a[(i) / 8] = v;
+    #define NV_TGETA(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 0);
+    #define NV_TGETB(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 1);
+    #define NV_TGETBV(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 0);
+    #else
+    #define NV_TILE half
+    #define NV_TN 1
+    #define NV_ST8(a, i, v) { \
+            uint4 t8 = v; \
+            for (int z8 = 0; z8 < 4; z8++) { \
+                half2 h8 = as_type<half2>(t8[z8]); \
+                a[(i) + 2 * z8] = h8.x; \
+                a[(i) + 2 * z8 + 1] = h8.y; \
+            } \
+        }
+    #define NV_TGETA(m, a, o, s) m = o;
+    #define NV_TGETB(m, a, o, s) m = o;
+    #define NV_TGETBV(m, a, o, s) m = o;
+    #endif
 #ifndef PK_H
 #define PK_H 1
 #endif
