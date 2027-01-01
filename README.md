@@ -10,9 +10,9 @@ AIL's own kernels, and for some models on Metal kernels kept in the AIL source.
 
 ## What it does
 
-- **Chat window.** AIL Chat runs a model on your own computer, for Windows, Linux and macOS
+- **Chat window.** Chat with a model on your own computer, on Windows, Linux and macOS
   ([docs/CHAT.md](docs/CHAT.md)).
-- **Command line and server.** `serve` answers `/v1/chat/completions` and `/v1/completions`, so programs that speak the
+- **Server and command line.** In the same app: a switch in the window, or `serve` in a terminal, answers `/v1/chat/completions` and `/v1/completions`, so programs that speak the
   OpenAI API can use it, with tools and JSON answers.
 - **Models.** GGUF files and MLX model directories, for most of the model families llama.cpp runs
   ([the list](docs/ARCHITECTURES.md)).
@@ -23,7 +23,7 @@ AIL's own kernels, and for some models on Metal kernels kept in the AIL source.
 
 ## Quick start
 
-**Download** AIL Chat or the command line for Windows x64, Linux x64 or macOS arm64 from the
+**Download** ail-llm for Windows x64, Linux x64 or macOS arm64 from the
 [releases page](https://github.com/kksimp/Ail-LLM/releases). [docs/INSTALL.md](docs/INSTALL.md) has the first steps and
 a small model to begin with.
 
