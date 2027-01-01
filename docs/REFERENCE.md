@@ -413,6 +413,20 @@ against 95.4, 96.1, 86.7; decode 51.5, 49.5, 47.9 against 49.4, 47.4, 47.6. Load
 prompt of 74 tokens 97.9, decode 43.0 to 44.0, and with `--q6 fast` 101.8 to 106.8 and 44.8 to 48.0; llama.cpp 75.0 to
 80.9 (53 tokens) and 48.2 to 48.6.
 
+The round of 2027-01-01 (#838 to #850 with #840, #849, #855 and AIL ba703637; quiet, 5 rounds in turn, medians; llama.cpp build
+12359; before is #838), tok/s:
+
+| file | prompt tokens | prompt: before, now, llama.cpp | writing: before, now, llama.cpp |
+|---|---|---|---|
+| 1.5B Q4_K_M | 75 | 370, 449, 643 | 78.1, 77.5, 74.5 |
+| 1.5B Q4_K_M | 130 | 496, 539, 719 | 82.5, 81.2, 74.3 |
+| 1.5B Q4_K_M | 200 | 594, 619, 791 | 79.6, 79.2, 74.4 |
+| 1.5B Q4_K_M | 800 | 760, 750, 880 | 71.5, 71.4, 72.4 |
+| 1.5B Q4_K_M | 2,350 | 755, 755, 817 | 65.3, 66.4, 68.8 |
+| 0.5B Q8_0 | 75 | 1,172, 1,442, 2,270 | 61.2, 149.5, 122.8 |
+| 0.5B Q8_0 | 800 | 2,388, 2,685, 3,191 | 58.9, 129.6, 115.1 |
+| 0.5B Q8_0 | 2,350 | 2,605, 2,729, 2,809 | 58.8, 125.0, 92.7 |
+
 ## Mac (M2, 8 GB), the other engines
 
 `./run.sh bench MODEL_DIR 96`, 161-token prompt, median of 3 cold runs, 2026-11-29.
