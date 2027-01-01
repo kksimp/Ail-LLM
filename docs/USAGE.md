@@ -1,7 +1,55 @@
 # Using ail-llm
 
-The full reference for the command line, the opt-in modes, GGUF files, drafts, memo files,
-`serve` and the source layout. The [README](../README.md) has the overview and the measured numbers.
+The full reference: every command and option, with what was measured for each. To get started, read
+[INSTALL.md](INSTALL.md) for the downloads or the [README](../README.md) for a checkout; the chat window has its own page,
+[CHAT.md](CHAT.md). In a download, `./ail-llm` (`.\ail-llm.exe` on Windows) takes the arguments shown here after `./run.sh`,
+but for the scripts of a checkout (`chat`, `check`, `trace`, `samebits` and the other checks and benchmarks).
+
+## Contents
+
+- **Start here:** [Run](#run),
+  [What runs when you name no mode](#what-runs-when-you-name-no-mode),
+  [GGUF files](#gguf-files),
+  [Serve](#serve),
+  [What a build can do (`features`)](#what-a-build-can-do-features)
+- **Speed, memory and exactness:** [8-bit activations (`--act 8`)](#8-bit-activations---act-8),
+  [16-bit activations (`--act 16`)](#16-bit-activations-an-opt-in-mode---act-16),
+  [llama.cpp's rounding (`--act llama`)](#llamacpps-rounding-an-opt-in-mode---act-llama),
+  [Fast Q6_K products (`--q6 fast`)](#fast-q6_k-products-an-opt-in-mode---q6-fast),
+  [The KV cache is half precision](#the-kv-cache-is-half-precision),
+  [An 8-bit KV cache (`--kv i8`)](#an-8-bit-kv-cache-an-opt-in-mode---kv-i8),
+  [Same bits on every machine](#same-bits-on-every-machine),
+  [Scoring a text (`perplexity`)](#scoring-a-text-perplexity),
+  [Task shape knobs (timing only, same bits)](#task-shape-knobs-timing-only-same-bits)
+- **Reusing and guessing work:** [Prefix caches in files](#prefix-caches-in-files),
+  [Memo files](#memo-files),
+  [Drafts](#drafts),
+  [A helper model drafts (`--helper MODEL_DIR`)](#a-helper-model-drafts-an-opt-in-mode---helper-model_dir)
+- **Kinds of models:** [Mixtures of experts on the CPU](#mixtures-of-experts-on-the-cpu),
+  [State-space models (Mamba and its hybrids)](#state-space-models-mamba-and-its-hybrids),
+  [Encoder-decoder models (T5)](#encoder-decoder-models-t5),
+  [Embeddings](#embeddings),
+  [Reranking](#reranking-rerank),
+  [Decision models (`decide`)](#decision-models-decide),
+  [Diffusion models (`diffuse`)](#diffusion-models-diffuse),
+  [Loop counts (Dory 2.0)](#loop-counts-dory-20)
+- **Writing AIL code:** [The checker gate (`--gate`)](#the-checker-gate-an-opt-in-mode---gate),
+  [Checker-guided decoding (`--check-guided`)](#checker-guided-decoding-an-opt-in-mode---check-guided)
+- **Speech, music, voice and pictures (experimental):** [Speech recognition (`whisper`)](#speech-recognition-whisper),
+  [Word alignment (`fa-serve`)](#word-alignment-fa-serve),
+  [The music renderer (`ace-synth`)](#the-music-renderer-ace-synth),
+  [The music DiT (`ace-dit`)](#the-music-dit-ace-dit),
+  [The music VAE (`ace vae`)](#the-music-vae-ace-vae),
+  [Source separation (`demucs`)](#source-separation-demucs),
+  [Dereverberation (`dereverb`)](#dereverberation-dereverb),
+  [Voice conversion (`seedvc`)](#voice-conversion-seedvc),
+  [Sound tags (`clap`)](#sound-tags-clap),
+  [Text to image (`flux`)](#text-to-image-flux),
+  [Picture upscaling (`esrgan`)](#picture-upscaling-esrgan),
+  [PyTorch checkpoints (`pt2st`)](#pytorch-checkpoints-pt2st)
+- **Working on ail-llm:** [Checking the audio and picture commands (`tools/media/accept/accept.sh`)](#checking-the-audio-and-picture-commands-toolsmediaacceptacceptsh),
+  [Making a release](#making-a-release),
+  [Layout](#layout)
 
 ## Run
 
@@ -169,10 +217,7 @@ taken for a newer one is not cut back to: the engine feeds those tokens again in
 states a cache may go back to over many tokens (Mamba's marks, RWKV's checkpoints every 256
 positions) are read back to the CPU before their slot is reused. `python3 tools/trace.py
 build/ail-llm MODEL --serve-arg --gpu-layers --serve-arg exact` checks the engine's reuse with it
-against fresh CPU runs. On Vulkan at the pinned AIL, each GPU submit leaks a few small
-allocations (kksimp/ail#2478), so a long `serve` on Linux can reach `vm.max_map_count` and stop
-with `trap[run.limit.2]: out of memory`, while its RSS is still small. Until AIL fixes this,
-raise the limit (`sysctl vm.max_map_count=1048576`) for long runs.
+against fresh CPU runs.
 
 `--gpu-token f32` (also for `serve`) runs a whole decode token on the GPU as one plan: every
 layer, the final norm, the head and the argmax in one `run_all` on AIL's f32 profile (AIL's
@@ -198,7 +243,7 @@ read back) beside the CPU's exact token, then a prompt of 16, 64 and 128 tokens 
 and prompt tokens a second). See [notes/gpu-token.md](../notes/gpu-token.md).
 
 `--gpu-token std` and `--gpu-token std1` run the same kind of token through AIL's standard
-module `std.gpu.token` (AIL pull request 1986; this branch needs an AIL with it) instead of
+module `std.gpu.token` instead of
 ail-llm's own plan: `std` three digits, `std1` one digit with the rounding correction of AIL's
 std.gpu.44. Their numbers are those of `f32-fused` and `f32` (the same CPU reference); bfloat16
 scales are read as they are. The load check compares six positions' logits bit for bit and
@@ -1156,9 +1201,10 @@ itself does. Hence `kf16` was the default until AIL's `q8_0` kernels made the ha
 form fast (2026-12-12, tables above); it stays the default for heads that `q8_0` does not fit.
 Its cost over a longer text, beside llama.cpp's own 8-bit cache: [QUALITY.md](QUALITY.md).
 
-## 8-bit activations, an opt-in mode (`--act 8`)
+## 8-bit activations (`--act 8`)
 
-By default the inputs of every 4-bit layer (and 8-bit MLX one) are rounded to 22-bit integers, which keeps the
+GGUF files start in this mode on the CPU ([what runs when](#what-runs-when-you-name-no-mode)); an MLX directory takes it
+when asked. In the exact mode (`--act exact`), called the default below, the inputs of every 4-bit layer (and 8-bit MLX one) are rounded to 22-bit integers, which keeps the
 output on the reference's numbers. `--act 8` (also `serve ... --act 8`) rounds each group
 of 64 inputs to `i8` by its largest magnitude instead. One token is then one lane of AIL's
 `block_u4i8` kernel instead of three, in decode and in prefill. That covers every layer's
@@ -1596,8 +1642,9 @@ rows (cloud x86, 4 threads, 1.5B Q5_0: 16 against 7.4 tok/s), and the GPU option
 those formats. `AIL_LLM_WIDEN=0` keeps them in place in exact mode too (less memory). Widening copies the whole
 file into memory, so it is done only when the matrices to widen hold at least a sixteenth of
 the tensor bytes. The other
-I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
-tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
+I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 run as they are stored. A type this build
+doesn't know is refused at load with the tensor's name and type; `tokenize`, `template` and
+`gguf` still read such a file.
 
 On the 4-core x86 cloud box (2026-12-12, AIL 418e40c5, nothing else running), Qwen2.5 1.5B
 Instruct quantized from its F16 file by `llama-quantize` (no importance matrix; the head is
@@ -2760,8 +2807,7 @@ completes again, then gets those tokens with no model work. The work goes one pa
 (one token, or three of the accepted text); a task accepts the connections and the engine
 looks for a waiting request after every pass, so a request waits at most one pass.
 Everything computed ahead is what the request would compute itself (`tools/ahead.py` checks
-it and times it). Over standard input `--ahead` is accepted but does nothing: it waits on an
-AIL fix (a task blocked in `io.read_line` stalls the garbage collector).
+it and times it). Over standard input `--ahead` is accepted but does nothing.
 
 `--http` decodes concurrent requests together. Between passes the engine takes every request
 waiting and feeds its prompt (the first one takes the active cache with the prefix logic and
@@ -2819,6 +2865,8 @@ do.
 With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
+A request whose body is larger than 4 MiB is answered with status 413 before it is parsed;
+`--max-body MIB` (1 to 16) sets another limit, for embedding, decision and T5 models too.
 
 `POST /v1/chat/completions` takes OpenAI's chat request (`messages`, `tools`, `max_tokens` or
 `max_completion_tokens`, 4096 without either, and the members above) and answers with the message
@@ -2848,7 +2896,8 @@ binds the whole text. The model picks as always and picks again only when the fo
 token, so a bound answer decodes about as fast as a free one, with drafts, sampling and shared
 passes. An answer cut off by `max_tokens` is not whole JSON. What a schema says beyond the list
 above (the bounds of a `number`, `multipleOf`, `uniqueItems`, a `pattern` with a look-ahead) is not
-enforced, as in llama.cpp.
+enforced, as in llama.cpp. A grammar, a schema or the tools a call is asked of may have 256 KiB of
+text.
 
 These routes answer as llama.cpp's server does (`tools/apicheck.py BIN LLAMA_SERVER MODEL.gguf`
 compares the two), all but the last at once, also while a prompt is being read:
@@ -2869,7 +2918,7 @@ llama-server's routes, answers and errors:
 | `POST /v1/embeddings` | `input`: a text, token ids, or a list of either; `encoding_format`: `float` or `base64` | `data[].embedding`, `usage` |
 | `POST /embedding`, `/embeddings` | `input` or `content`, `embd_normalize` | `[{index, embedding: [[..]]}]` |
 | `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` | `query`, `documents` (or `texts`), `top_n` | `results[].index`, `relevance_score`, best first |
-| `GET /health`, `GET /v1/models`, `POST /tokenize`, `/detokenize` | as below | as below |
+| `GET /health`, `GET /v1/models`, `POST /tokenize`, `/detokenize` | as above | as above |
 
 The texts of all waiting requests go through the model together, up to 16,384 tokens a pass.
 One request may ask for 4,194,304 tokens and for vectors of 33,554,432 numbers together (32,768
@@ -2881,10 +2930,11 @@ with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes 
 The server takes the command line's model flags, at startup, for every request:
 
 ```
-ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
-    [--bf16-fold kernel|ail] [--full-head] [--stepwise]
+ail-llm serve MODEL_DIR [--http ADDR [--max-body MIB]] [--prefix FILE]... [--kv f64|i8] [--act 8|16|exact]
+    [--q6 fast] [--bf16-fold kernel|ail] [--full-head] [--stepwise]
+    [--loops N] [--loop-kv per_loop|last_loop] [--gate | --check-guided]
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
-    [--gpu-token f32|f32-fused|f32-plain|std|std1|stdf|stdh [--gpu-ctx N]]
+    [--gpu-token auto|off|f32|f32-fused|f32-plain|std|std1|stdf|stdh|q35|dory [--gpu-ctx N] [--prefix-dir DIR]]
     [--memo FILE | --memo-trust FILE] [--draft-file FILE]... [--allow-draft-files] [--ahead N]
     [--helper MODEL_DIR|mtp [--helper-k K] [--helper-p P] [--helper-threads N]
         [--helper-act 8|exact] [--helper-head N] [--threads N] [--helper-force]]
@@ -2904,6 +2954,11 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   decodes alone (over standard input, always; with `--http`, shared passes draft from
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
+- Over standard input, the line `{"listen": "127.0.0.1:8080"}` also opens the HTTP server, on the same loaded model, and
+  `{"listen": ""}` closes it. Each is answered by `{"listening": ADDR}`, with an empty ADDR and `"why"` when the address
+  can't be used. Lines and HTTP requests then decode together, as several HTTP requests do; what runs one at a time
+  (`--gpu-token`, a gated or guided line) waits for the others to end. On a loopback address, requests from web pages of other
+  sites (`Origin`, `Host`) get status 403. The chat window's *Let other apps use it* is this.
 
 ## The music renderer (`ace-synth`)
 
@@ -4004,16 +4059,26 @@ commands, copies and deletes no model, and stops with under 10 GB free or with D
 
 ## Making a release
 
-`ail-llm --version` prints `VERSION` of src/main.ail. `tools/release/package.sh` builds the downloads for Windows x64,
-Linux x64 and macOS arm64 from one commit into `build/release`, with [INSTALL.md](INSTALL.md) as their guide, the
-licences and `SHA256SUMS`; it publishes nothing. `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1` on Windows)
-unpacks one on its own system and tries it as a user would: a greedy answer twice and the HTTP server.
+`ail-llm --version` prints `VERSION` of src/main.ail. There is one download for each system.
+
+1. `tools/release/engines.sh` builds the program of Windows x64, Linux x64 and macOS arm64 from one commit, into
+   `build/engines`.
+2. On each system, `tools/release/app.sh ENGINE` (`app.ps1` on Windows, `sign-macos.sh` for a signed Mac app) makes the
+   download around it in `build/release`: the window, the program and the licences, and on Windows and Linux
+   [INSTALL.md](INSTALL.md) as the guide.
+3. There, `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1`) unpacks it and tries the program in it: a greedy answer
+   twice and the HTTP server.
+4. `sha256sum ail-llm-* > SHA256SUMS` over the three. Nothing here publishes.
 
 ## Layout
+
+The main files. Every source file says in its first lines what it is for; the chat window's (`src/chat`) are listed in
+[CHAT.md](CHAT.md#how-it-fits-together).
 
 ```
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
+src/serve/serve_open.ail the HTTP server opened beside standard input (`{"listen": ADDR}`)
 src/serve/serve_chat.ail /v1/chat/completions
 src/serve/serve_shape.ail response_format, grammar and tool_choice of a request
 src/serve/serve_api.ail /health, /v1/models, /tokenize, /detokenize and /apply-template
@@ -4154,6 +4219,9 @@ tools/guide/           checker-guided decoding measured: 10 AIL-writing prompts,
 docs/RESEARCH.md       research round: any format in one kernel, memory, exact shortcuts, GPU plan, order of work
 docs/QUALITY.md        what each format and mode costs in quality, beside llama.cpp, and how to repeat it
 docs/USAGE.md          this file
+docs/INSTALL.md        the guide that comes with the downloads
+docs/CHAT.md           the chat window
+docs/ARCHITECTURES.md  which model families run, and how each was checked
 docs/BENCHMARKS.md     the measured tables: machine, models, commands
 docs/REFERENCE.md      every timed run: machine, commit, AIL commit, prompt, current against reference
 ```
