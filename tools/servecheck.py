@@ -175,14 +175,15 @@ def check_mappings(s):
 
 def check_refusals(s):
     bad = []
-    for name, ids in (("a token past the vocabulary", [1, 99999999]), ("a negative token", [1, -1]),
-                      ("two million tokens", [1] * 2000000)):
+    for name, ids, want in (("a token past the vocabulary", [1, 99999999], 400), ("a negative token", [1, -1], 400),
+                            ("a million tokens", [1] * 1000000, 400),
+                            ("a body past --max-body", [1] * 2000000, 413)):
         t = time.time()
         try:
             got = s.post({"ids": ids, "max_tokens": 2})
         except (OSError, http.client.HTTPException) as e:
             return bad + [f"{name}: the server gave no answer, {e!r}"]
-        if got[0] != 400 or time.time() - t > 20:
+        if got[0] != want or time.time() - t > 20:
             bad.append(f"{name}: status {got[0]} after {time.time() - t:.1f} s")
     return bad
 
