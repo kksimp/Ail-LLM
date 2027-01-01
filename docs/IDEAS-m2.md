@@ -1,5 +1,9 @@
 # Past llama.cpp on the 8 GB M2: budget, floors, ranked ideas (2026-11-30)
 
+> **History.** This is a working document of November 2026, kept as it was written. Much of it has been built or overtaken
+> since. What ail-llm does today is in the [README](../README.md) and [USAGE.md](USAGE.md); measured speeds are in
+> [BENCHMARKS.md](BENCHMARKS.md).
+
 Research lane `m2`. The question: what takes decode on the M2 from 23 tok/s exact and 32.6
 tok/s with `--act 8` past llama.cpp's 47.2 tok/s on the same CPU (its GPU 74.6, mlx-lm's
 GPU 83), with today's bits or as an opt-in mode whose quality is checked.

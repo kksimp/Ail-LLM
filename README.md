@@ -1,12 +1,45 @@
 # ail-llm
 
-A local language-model runner written in [AIL](https://github.com/kksimp/ail): it loads an
-MLX-quantized model, tokenizes, runs the transformer and generates text, with no Python
-and no ML framework. It is a proof of concept for AIL as a systems language and a race
+A local language-model runner written in [AIL](https://github.com/kksimp/ail): it runs GGUF
+files and MLX models on your own computer, with no Python and no ML framework. It is a proof of concept for AIL as a systems language and a race
 against the usual Python-fronted stacks on start-up time, first-token latency, memory and
 tokens per second.
 
-**Fast, efficient, and the runner is written entirely in AIL.** No C, no Python, no hand-written GPU shaders.
+**Fast, efficient, and the runner is written entirely in AIL.** No C and no Python. The GPU runs on
+AIL's own kernels, and for some models on Metal kernels kept in the AIL source.
+
+## What it does
+
+- **Chat window.** Chat with a model on your own computer, on Windows, Linux and macOS
+  ([docs/CHAT.md](docs/CHAT.md)).
+- **Server and command line.** In the same app: a switch in the window, or `serve` in a terminal, answers `/v1/chat/completions` and `/v1/completions`, so programs that speak the
+  OpenAI API can use it, with tools and JSON answers.
+- **Models.** GGUF files and MLX model directories, for most of the model families llama.cpp runs
+  ([the list](docs/ARCHITECTURES.md)).
+- **More than chat.** Embeddings and reranking, and experimental speech, music, voice and picture commands
+  ([docs/USAGE.md](docs/USAGE.md)).
+
+![The chat window on a Mac, in a demo conversation](docs/chat-shots/mac-chat.png)
+
+## Quick start
+
+**Download** ail-llm for Windows x64, Linux x64 or macOS arm64 from the
+[releases page](https://github.com/kksimp/Ail-LLM/releases). [docs/INSTALL.md](docs/INSTALL.md) has the first steps and
+a small model to begin with.
+
+**Or build it** from a checkout. `run.sh` fetches the AIL version pinned in `.ail-version` and builds on first use:
+
+```sh
+./run.sh chat                                                  # the chat window
+./run.sh model.gguf "Write a haiku about rain" --chat          # one answer
+./run.sh serve model.gguf --http 127.0.0.1:8080                # a server for other programs
+```
+
+An MLX model directory can stand in place of `model.gguf`. On Windows use `.\run.ps1` from PowerShell with the same arguments.
+
+With no other options it picks the fastest settings whose answers are as good: the GPU on a Mac for most models, the CPU
+elsewhere ([what runs when](docs/USAGE.md#what-runs-when-you-name-no-mode)). The GPU on Windows and Linux is experimental
+and has to be asked for.
 
 ## Speed
 
@@ -82,41 +115,23 @@ CPU numbers and how to reproduce: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
   of its speed; short prompts are slowest ([kksimp/ail#2144](https://github.com/kksimp/ail/issues/2144)).
 - **GGUF decode on the GPU after long prompts:** 64 tok/s after 2,000 tokens against 70 to 71 in llama.cpp.
 - **Starting a 7B model:** 26 to 28 s on the GGUF file and 42 to 47 s on the MLX file after
-  `./run.sh align`, against 5 to 17 s ([kksimp/ail#2145](https://github.com/kksimp/ail/issues/2145)).
-- **CPU decode on GGUF files:** about half llama.cpp's speed in the exact mode.
+  `./run.sh align`, against 5 to 17 s.
+- **The exact CPU mode on GGUF files** (`--act exact`, not the default): a little over half llama.cpp's decode speed.
 - **Breadth on the GPU:** most of llama.cpp's architectures run from GGUF files on the CPU
   ([docs/ARCHITECTURES.md](docs/ARCHITECTURES.md)); the fast whole-token GPU path covers fewer. Windows runs
   with the same bits as macOS and Linux, on the CPU and on CUDA or Vulkan (`--gpu-token stdh`), at about a
   fifth of llama.cpp's GPU speed so far ([kksimp/ail#2166](https://github.com/kksimp/ail/issues/2166)).
 
-## Quick start
-
-**Downloads** for Windows x64, Linux x64 and macOS arm64 are on the
-[releases page](https://github.com/kksimp/Ail-LLM/releases); [docs/INSTALL.md](docs/INSTALL.md) is the guide that comes
-with them. From a source checkout:
-
-```sh
-./run.sh MODEL_DIR "Write hello world in AIL" --chat                    # the GPU on a Mac, else the CPU
-./run.sh model.gguf "Write hello world in AIL" --chat                   # a GGUF file
-./run.sh serve MODEL_DIR --http 127.0.0.1:8080                          # HTTP server
-./run.sh chat                                                           # chat window (docs/CHAT.md)
-```
-
-On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 model.gguf "Write hello world in AIL" --chat`.
-
-`run.sh` (and `run.ps1`) builds ail-llm with the AIL version pinned in `.ail-version` on first use.
-`MODEL_DIR` is an MLX model directory. Every command and option: [docs/USAGE.md](docs/USAGE.md).
-
 ## How it works
 
-- **Weights stay quantized.** The model file is memory-mapped and read in place, never unpacked.
-- **CPU:** AIL's integer kernels over the performance cores. Token for token the same as a
-  NumPy reference, and the same bits on every machine.
+- **Weights stay quantized.** The model file is memory-mapped, and most formats are read in place.
+- **CPU:** AIL's integer kernels over the performance cores. GGUF files start with 8-bit activations, which round slightly;
+  the exact mode (`--act exact`) gives the tokens of a NumPy reference. Either way the bits are the same on every machine.
 - **GPU:** a whole token (every layer, head and pick) runs on the device as one plan, with
-  only the chosen token read back.
+  only the chosen token read back. Its numbers are close to the CPU's, not equal.
 - **Decode is a memory read:** each token streams every weight once, so speed tracks
   memory bandwidth.
-- **Exact shortcuts:** greedy decoding skips head rows that cannot win, and repeated text is
+- **Exact shortcuts on the CPU:** greedy decoding skips head rows that cannot win, and repeated text is
   drafted and checked several tokens at once, with the same output.
 
 ## Docs
@@ -129,8 +144,9 @@ On Windows, the same commands go through `run.ps1` from PowerShell: `.\run.ps1 m
 | [docs/USAGE.md](docs/USAGE.md) | every command and option, GGUF, drafts, serve, source layout |
 | [docs/CHAT.md](docs/CHAT.md) | the chat window: models, Simple and Advanced modes, code checks |
 | [docs/ARCHITECTURES.md](docs/ARCHITECTURES.md) | which of llama.cpp's architectures run, and which models were checked |
+| [docs/GATE.md](docs/GATE.md) | checking AIL code with the compiler while a model writes it |
 | [docs/REFERENCE.md](docs/REFERENCE.md) | log of every timed run |
-| [docs/RESEARCH.md](docs/RESEARCH.md), [docs/EDGE.md](docs/EDGE.md), [docs/PLAN.md](docs/PLAN.md) | research, ideas, plan |
+| [docs/RESEARCH.md](docs/RESEARCH.md), [docs/EDGE.md](docs/EDGE.md), [docs/PLAN.md](docs/PLAN.md) | the research, ideas and first plan of November 2026 |
 
 ## Licence
 
