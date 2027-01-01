@@ -21,9 +21,11 @@ for n,i,u,f in (('down',0,1,6),('q',1,0,4),('gu',1,2,4),('o',0,1,4)):
 # tiles read again from threadgroup memory each step (PK_L 1) or kept in registers (0), summed in halves (PK_H 1) or floats;
 # PK_W 1 also writes as much to threadgroup memory as a product's tiles of weights and inputs need. GT x GR = 1024 PK_NA PK_NB
 open("peak.metal","w").write("#define NV_COOP 1\n"+d0["GNV_HEAD_MSL"]+d0["GNV_COOP_MSL"]+open("peak.body").read())
-# the app's product with parts left out, to see what each costs: AB_U the weights' arithmetic (their bits are stored as they
+# the product of commit 5b48e5d with parts left out, to see what each costs: AB_U the weights' arithmetic (their bits are stored as they
 # are), AB_S the stores to threadgroup memory, AB_G the loads from the card's memory, AB_B the barrier of a step, AB_M the products
-g=d0['GNV_GEMM_MSL']
+o=subprocess.run(['git','show','5b48e5d:src/llm/gnv_msl.ail'],capture_output=True,text=True,cwd='/home/user/Ail-LLM').stdout
+d5={m[1]:m[2].replace('\\{','{').replace('\\\\','\\')+'\n' for m in re.finditer(r'(\w+_MSL) := """\n(.*?)\n"""',o,re.S)}
+g=d5['GNV_GEMM_MSL']
 def r(a,b,n=1):
     global g
     assert g.count(a)==n,(a,g.count(a)); g=g.replace(a,b)
@@ -49,9 +51,10 @@ r('            if (k1 < cols) {','            if (k1 < (AB_G ? 32 : cols)) {')
 r('                for (int i = 0; i < NV_NI; i++) {\n                    NV_LDA','                for (int i = 0; i < (AB_M ? 0 : NV_NI); i++) {\n                    NV_LDA')
 r('        // the results, each','        if (ab.x == half(7.0f) && ab.y + ab.z + ab.w == half(5.0f)) out[0] = NV_OT(ab.x);\n        // the results, each')
 open('abl3.metal','w').write(H0+g)
-open('four.metal','w').write(H0+open('four.body').read())
-# the app's product with the scales worked out a step later than they are loaded, so that no step waits for memory
-g=d0['GNV_GEMM_MSL']
+# the app's product: the winner of r8 (16 bytes a read, a thread two rows)
+open('four.metal','w').write(H0+d0['GNV_GEMM_MSL'])
+# the same product with the scales worked out a step later than they are loaded, so that no step waits for memory
+g=d5['GNV_GEMM_MSL']
 r('    float fas[NV_J];\n    float fbs[NV_J];' if '\n    float fas' in g else '        float fas[NV_J];\n        float fbs[NV_J];','        uint rs[NV_J];\n        ushort rt[NV_J];\n        ushort rd[NV_J];\n        ushort rm[NV_J];')
 r('''                    float fa = fas[j];
                     float fb = fbs[j];

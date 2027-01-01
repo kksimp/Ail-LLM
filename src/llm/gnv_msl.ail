@@ -1047,9 +1047,9 @@ GNV_COOP_MSL := """
 """
 
 # A prompt pass's product by a matrix of format NV_F: out[t * stride + at + r] = `mul` times row r . x[t], added to what is
-# there with `add`. A threadgroup of 2 NV_GR threads makes NV_GT tokens by NV_GR rows (64 or 128), 32 columns a step: a
-# thread unpacks 16 weights a step, half `tid % 2` of tile row tid / 2, and the loads of a step are on their way while the
-# step before it is multiplied.
+# there with `add`. A threadgroup of NV_GR threads makes NV_GT tokens by NV_GR rows, 32 columns a step: a thread unpacks 16
+# weights of two rows a step, reads and writes 16 bytes at a time (small reads are what holds a product back the most), and
+# looks at nothing it loaded before the next step, so that no step waits for memory.
 GNV_GEMM_MSL := """
     #ifndef NV_K
     #define NV_K 32
@@ -1071,17 +1071,40 @@ GNV_GEMM_MSL := """
     #define NV_RR NV_GR
     #define NV_OT float
     #endif
-    #define NV_TH (2 * NV_GR)
+    // a step of a row pair is a thread's: 16 columns
+    #define NV_TH (NV_GR * NV_K / 32)
+    #define NV_XC (NV_K / 8)
     // a SIMD group makes NV_NI strips of 16 tokens by NV_SH of 16 rows; NV_RW SIMD groups across the rows, NV_TW across the tokens
     #define NV_RW (NV_GR / 16 / NV_SH)
     #define NV_TW (NV_TH / 32 / NV_RW)
     #define NV_NI (NV_GT / 16 / NV_TW)
     #define NV_GL (NV_K + 8)
     #define NV_GP 8
-    #define NV_Q (NV_GT * 8 / NV_TH)
-    #define NV_J (NV_K / 32)
-    #define NV_U(v, sh, m) fma(as_type<float>(((v sh) & m) | one), fa, fb)
-    #define NV_U4(v, s0, s1, s2, s3, m) half4(half(NV_U(v, s0, m)), half(NV_U(v, s1, m)), half(NV_U(v, s2, m)), half(NV_U(v, s3, m)))
+    // x's numbers of a step: eight at a time, NV_Q times a thread
+    #define NV_Q (NV_GT * NV_K / 8 / NV_TH)
+    // A tile in threadgroup memory: written 16 bytes at a time, read as halves by the cores.
+    #if NV_COOP
+    #define NV_TILE uint4
+    #define NV_TN 8
+    #define NV_ST8(a, i, v) a[(i) / 8] = v;
+    #define NV_TGETA(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 0);
+    #define NV_TGETB(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 1);
+    #else
+    #define NV_TILE half
+    #define NV_TN 1
+    #define NV_ST8(a, i, v) \{ \\
+            uint4 t8 = v; \\
+            for (int z8 = 0; z8 < 4; z8++) \{ \\
+                half2 h8 = as_type<half2>(t8[z8]); \\
+                a[(i) + 2 * z8] = h8.x; \\
+                a[(i) + 2 * z8 + 1] = h8.y; \\
+            } \\
+        }
+    #define NV_TGETA(m, a, o, s) m = o;
+    #define NV_TGETB(m, a, o, s) m = o;
+    #endif
+    #define NV_U(v, sh, m) half(fma(as_type<float>(((v sh) & m) | one), fa, fb))
+    #define NV_U2(v, s0, s1, m) as_type<uint>(half2(NV_U(v, s0, m), NV_U(v, s1, m)))
 
     kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[buffer(1)]], device NV_OT *out [[buffer(2)]],
         device const float *bias [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rows [[buffer(5)]], constant int &ntok [[buffer(6)]],
@@ -1089,8 +1112,8 @@ GNV_GEMM_MSL := """
         constant int &hasb [[buffer(11)]], constant int &mulb [[buffer(12)]],
         uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) \{
-        threadgroup half xs[2 * NV_GT * NV_GL];
-        threadgroup half ws[2 * NV_GR * NV_GL];
+        threadgroup NV_TILE xs[2 * NV_GT * NV_GL / NV_TN];
+        threadgroup NV_TILE ws[2 * NV_GR * NV_GL / NV_TN];
         threadgroup float cs[8 * NV_TH];
         uint nh = uint(cols) / 16u;
         uint ng = uint(rows + 3) / 4u;
@@ -1108,40 +1131,47 @@ GNV_GEMM_MSL := """
         coop_half16x16_acc hac[NV_NI * NV_SH];
         for (int i = 0; i < NV_NI * NV_SH; i++) hac[i] = coop_half16x16_acc(half(0.0f));
     #endif
-        uint lr = tid / 2u % uint(NV_RR);
     #if NV_GLU
-        if (tid >= 128u) w += uint(mulb);
+        if (tid >= uint(NV_TH / 2)) w += uint(mulb);
     #endif
-        uint h = tid % 2u;
-        uint row = r0 + int(lr) < rows ? uint(r0) + lr : 0u;
-        uint e = row % 4u;
-        uint gb = (row / 4u) * nh;
+        // a thread unpacks 16 columns of two rows a step: unit `un` of the step, rows `rp` and the next of a group of four
+        uint rp = tid % 2u * 2u;
+        uint un = tid % uint(NV_XC) / 2u;
+        uint gw = uint(r0) / 4u + tid / uint(NV_XC) % uint(NV_RR / 4);
+        if (gw >= ng) gw = 0u;
         uint all = ng * nh;
         // the thread's place: in x (rows past the last token are read too, and their results dropped), in the two tiles
-        uint xo = (uint(t0) + tid / 8u) * uint(cols) + tid % 8u * 4u;
-        uint xq = uint(NV_TH / 8) * uint(cols);
-        uint xt = tid / 8u * uint(NV_GL) + tid % 8u * 4u;
-        uint wo = tid / 2u * uint(NV_GL) + 16u * h;
+        uint xo = (uint(t0) + tid / uint(NV_XC)) * uint(cols) + tid % uint(NV_XC) * 8u;
+        uint xq = uint(NV_TH / NV_XC) * uint(cols);
+        int xt = int(tid / uint(NV_XC)) * NV_GL + int(tid % uint(NV_XC)) * 8;
+        int wo = int(tid / uint(NV_XC) * 4u + rp) * NV_GL + 16 * int(un);
     #if NV_F == 4
         uint nb = uint(cols) / 256u;
-        device const uint2 *wp = (device const uint2 *)(w + gb * 8u + 2u * e);
-        device const ushort *dp = (device const ushort *)(w + all * 8u) + (row / 4u) * (nb * 8u) + e;
-        device const uint *sp = w + all * 8u + ng * nb * 4u + (row / 4u) * (nb * 8u);
-        device const ushort *tp = (device const ushort *)(w + all * 8u + ng * nb * 12u) + (row / 4u) * (nb * 8u);
-        uint2 v[NV_J];
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 8u) + rp / 2u;
+        device const ushort *dp = (device const ushort *)(w + all * 8u) + gw * (nb * 8u) + rp;
+        device const uint *sp = w + all * 8u + ng * nb * 4u + gw * (nb * 8u) + un / 2u;
+        device const ushort *tp = (device const ushort *)(w + all * 8u + ng * nb * 12u) + gw * (nb * 8u) + un / 2u;
+        uint4 v;
+        uint sw;
+        ushort tw;
+        ushort2 dd;
+        ushort2 dm;
     #elif NV_F == 6
-        device const uint *wp = w + gb * 12u + 3u * e;
-        device const uint *sp = w + all * 12u + gb;
-        device const ushort *dp = (device const ushort *)(w + all * 13u) + (row / 4u) * (nh / 4u) + e;
-        uint3 v[NV_J];
+        device const uint *wp = w + (gw * nh + un) * 12u;
+        device const uint *sp = w + all * 12u + gw * nh + un;
+        device const ushort *dp = (device const ushort *)(w + all * 13u) + gw * (nh / 4u) + rp;
+        uint4 v;
+        uint2 v2;
+        uint sw;
+        ushort2 dd;
     #else
-        device const uint4 *wp = (device const uint4 *)(w + gb * 16u + 4u * e);
-        device const ushort *dp = (device const ushort *)(w + all * 16u) + (row / 4u) * (nh * 2u) + e;
-        uint4 v[NV_J];
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 16u) + rp;
+        device const ushort *dp = (device const ushort *)(w + all * 16u) + gw * (nh * 2u) + un / 2u * 4u + rp;
+        uint4 v;
+        uint4 v2;
+        ushort2 dd;
     #endif
-        half4 u[NV_Q * NV_J];
-        float fas[NV_J];
-        float fbs[NV_J];
+        uint4 u[NV_Q];
         // While columns k0 on are multiplied in one half of the tiles, the next NV_K are unpacked into the other half and those
         // after them are on their way from memory: one barrier a step.
         for (int k0 = -2 * NV_K; k0 < cols; k0 += NV_K) \{
@@ -1149,70 +1179,78 @@ GNV_GEMM_MSL := """
             int odd = (k0 / NV_K) & 1;
             int ka = k0 + NV_K;
             if (ka >= 0 && ka < cols) \{
-                int xb = (1 - odd) * NV_GT * NV_GL;
-                int wb = (1 - odd) * NV_GR * NV_GL;
-                for (int j = 0; j < NV_J; j++) \{
-                    for (int q = 0; q < NV_Q; q++) nv_st4(xs + (xb + int(xt) + 32 * j + q * (NV_TH / 8) * NV_GL), u[q * NV_J + j]);
-                    float fa = fas[j];
-                    float fb = fbs[j];
-                    int o = wb + int(wo) + 32 * j;
+                int xb = (1 - odd) * NV_GT * NV_GL + xt;
+                int wb = (1 - odd) * NV_GR * NV_GL + wo;
+                for (int q = 0; q < NV_Q; q++) NV_ST8(xs, xb + q * (NV_TH / NV_XC) * NV_GL, u[q])
+                for (int e = 0; e < 2; e++) \{
+                    int o = wb + e * NV_GL;
+                    uint sh = 6u * (rp + uint(e));
     #if NV_F == 4
-                    nv_st4(ws + (o + 0), NV_U4(v[j].x, << 19, << 15, << 11, << 7, 0x780000u));
-                    nv_st4(ws + (o + 4), NV_U4(v[j].x, << 3, >> 1, >> 5, >> 9, 0x780000u));
-                    nv_st4(ws + (o + 8), NV_U4(v[j].y, << 19, << 15, << 11, << 7, 0x780000u));
-                    nv_st4(ws + (o + 12), NV_U4(v[j].y, << 3, >> 1, >> 5, >> 9, 0x780000u));
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * float((sw >> sh) & 63u) * 16.0f;
+                    float fb = -fa - nv_h(e == 0 ? dm.x : dm.y) * float((((sw >> 24) | (uint(tw) << 8)) >> sh) & 63u);
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+                    NV_ST8(ws, o, uint4(NV_U2(v0, << 19, << 15, 0x780000u), NV_U2(v0, << 11, << 7, 0x780000u), NV_U2(v0, << 3, >> 1, 0x780000u),
+                        NV_U2(v0, >> 5, >> 9, 0x780000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(v1, << 19, << 15, 0x780000u), NV_U2(v1, << 11, << 7, 0x780000u), NV_U2(v1, << 3, >> 1, 0x780000u),
+                        NV_U2(v1, >> 5, >> 9, 0x780000u)))
     #elif NV_F == 6
-                    float f = as_type<float>((((v[j].x >> 13) & 0x60000u) | one) | ((v[j].y >> 11) & 0x180000u) | ((v[j].z >> 9) & 0x600000u));
-                    nv_st4(ws + (o + 0), NV_U4(v[j].x, << 17, << 11, << 5, >> 1, 0x7E0000u));
-                    nv_st4(ws + (o + 4), half4(half(NV_U(v[j].x, >> 7, 0x7E0000u)), half(NV_U(v[j].y, << 17, 0x7E0000u)), half(NV_U(v[j].y, << 11, 0x7E0000u)),
-                        half(NV_U(v[j].y, << 5, 0x7E0000u))));
-                    nv_st4(ws + (o + 8), half4(half(NV_U(v[j].y, >> 1, 0x7E0000u)), half(NV_U(v[j].y, >> 7, 0x7E0000u)), half(NV_U(v[j].z, << 17, 0x7E0000u)),
-                        half(NV_U(v[j].z, << 11, 0x7E0000u))));
-                    nv_st4(ws + (o + 12), half4(half(NV_U(v[j].z, << 5, 0x7E0000u)), half(NV_U(v[j].z, >> 1, 0x7E0000u)), half(NV_U(v[j].z, >> 7, 0x7E0000u)),
-                        half(fma(f, fa, fb))));
+                    int si = int(sw << (24u - 8u * (rp + uint(e)))) >> 24;
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * float(si) * 64.0f;
+                    float fb = fa * -1.5f;
+                    // the six words of the two rows are v and v2 (rows 0 and 1) or v2 and v (rows 2 and 3)
+                    uint v0 = e == 0 ? (rp == 0u ? v.x : v2.x) : (rp == 0u ? v.w : v.y);
+                    uint v1 = e == 0 ? (rp == 0u ? v.y : v2.y) : (rp == 0u ? v2.x : v.z);
+                    uint v3 = e == 0 ? (rp == 0u ? v.z : v.x) : (rp == 0u ? v2.y : v.w);
+                    uint vl = ((v0 >> 13) & 0x60000u) | ((v1 >> 11) & 0x180000u) | ((v3 >> 9) & 0x600000u);
+                    NV_ST8(ws, o, uint4(NV_U2(v0, << 17, << 11, 0x7E0000u), NV_U2(v0, << 5, >> 1, 0x7E0000u),
+                        as_type<uint>(half2(NV_U(v0, >> 7, 0x7E0000u), NV_U(v1, << 17, 0x7E0000u))), NV_U2(v1, << 11, << 5, 0x7E0000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(v1, >> 1, >> 7, 0x7E0000u), NV_U2(v3, << 17, << 11, 0x7E0000u), NV_U2(v3, << 5, >> 1, 0x7E0000u),
+                        as_type<uint>(half2(NV_U(v3, >> 7, 0x7E0000u), half(fma(as_type<float>(vl | one), fa, fb))))))
     #else
-                    nv_st4(ws + (o + 0), NV_U4(v[j].x, << 15, << 7, >> 1, >> 9, 0x7F8000u));
-                    nv_st4(ws + (o + 4), NV_U4(v[j].y, << 15, << 7, >> 1, >> 9, 0x7F8000u));
-                    nv_st4(ws + (o + 8), NV_U4(v[j].z, << 15, << 7, >> 1, >> 9, 0x7F8000u));
-                    nv_st4(ws + (o + 12), NV_U4(v[j].w, << 15, << 7, >> 1, >> 9, 0x7F8000u));
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * 256.0f;
+                    float fb = fa * -1.5f;
+                    uint4 y = e == 0 ? v : v2;
+                    NV_ST8(ws, o, uint4(NV_U2(y.x, << 15, << 7, 0x7F8000u), NV_U2(y.x, >> 1, >> 9, 0x7F8000u), NV_U2(y.y, << 15, << 7, 0x7F8000u),
+                        NV_U2(y.y, >> 1, >> 9, 0x7F8000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(y.z, << 15, << 7, 0x7F8000u), NV_U2(y.z, >> 1, >> 9, 0x7F8000u), NV_U2(y.w, << 15, << 7, 0x7F8000u),
+                        NV_U2(y.w, >> 1, >> 9, 0x7F8000u)))
     #endif
                 }
             }
             int k1 = k0 + 2 * NV_K;
             if (k1 < cols) \{
-                for (int q = 0; q < NV_Q; q++) \{
-                    device const half4 *xp = (device const half4 *)(x + (xo + uint(q) * xq + uint(k1)));
-                    for (int j = 0; j < NV_J; j++) u[q * NV_J + j] = xp[8 * j];
-                }
-                for (int j = 0; j < NV_J; j++) \{
-                    uint c = uint(k1) / 16u + uint(2 * j) + h;
+                // what the loads bring is not looked at before the next step
+                for (int q = 0; q < NV_Q; q++) u[q] = *(device const uint4 *)(x + (xo + uint(q) * xq + uint(k1)));
+                uint c = uint(k1) / 16u;
     #if NV_F == 4
-                    v[j] = wp[c * 4u];
-                    uint s = sp[c >> 1];
-                    uint m = (s >> 24) | (uint(tp[c >> 1]) << 8);
-                    fas[j] = nv_h(dp[(c >> 4) * 8u]) * float((s >> (6u * e)) & 63u) * 16.0f;
-                    fbs[j] = -fas[j] - nv_h(dp[(c >> 4) * 8u + 4u]) * float((m >> (6u * e)) & 63u);
-    #elif NV_F == 6
-                    v[j] = uint3(wp[c * 12u], wp[c * 12u + 1u], wp[c * 12u + 2u]);
-                    int si = int(sp[c] << (24u - 8u * e)) >> 24;
-                    fas[j] = nv_h(dp[(c >> 4) * 4u]) * float(si) * 64.0f;
-                    fbs[j] = fas[j] * -1.5f;
-    #else
-                    v[j] = wp[c * 4u];
-                    fas[j] = nv_h(dp[(c >> 1) * 4u]) * 256.0f;
-                    fbs[j] = fas[j] * -1.5f;
-    #endif
+                v = wp[c * 2u];
+                sw = sp[c >> 1];
+                tw = tp[c >> 1];
+                if (k1 % 256 == 0) \{
+                    dd = *(device const ushort2 *)(dp + (c >> 4) * 8u);
+                    dm = *(device const ushort2 *)(dp + (c >> 4) * 8u + 4u);
                 }
+    #elif NV_F == 6
+                v = *(device const uint4 *)(wp + c * 12u + 4u * rp);
+                v2 = *(device const uint2 *)(wp + c * 12u + 4u + rp);
+                sw = sp[c];
+                if (k1 % 256 == 0) dd = *(device const ushort2 *)(dp + (c >> 4) * 4u);
+    #else
+                v = wp[c * 4u];
+                v2 = wp[c * 4u + 1u];
+                dd = *(device const ushort2 *)(dp + (c >> 1) * 4u);
+    #endif
             }
             if (k0 < 0) continue;
             int xo0 = odd * NV_GT * NV_GL;
             int wo0 = odd * NV_GR * NV_GL;
             for (int kk = 0; kk < NV_K; kk += 16) \{
                 NV_LDB(bm, NV_SH)
-                for (int j = 0; j < NV_SH; j++) NV_GETB(bm[j], ws, wo0 + (sr + 16 * NV_RW * j) * NV_GL + kk, NV_GL, 1)
+                for (int j = 0; j < NV_SH; j++) NV_TGETB(bm[j], ws, wo0 + (sr + 16 * NV_RW * j) * NV_GL + kk, NV_GL)
                 for (int i = 0; i < NV_NI; i++) \{
                     NV_LDA(am, 1)
-                    NV_GETA(am[0], xs, xo0 + (st + 16 * NV_TW * i) * NV_GL + kk, NV_GL)
+                    NV_TGETA(am[0], xs, xo0 + (st + 16 * NV_TW * i) * NV_GL + kk, NV_GL)
     #if NV_HALF
                     for (int j = 0; j < NV_SH; j++) coop_multiply_accumulate(hac[i * NV_SH + j], am[0], bm[j], hac[i * NV_SH + j]);
     #else
