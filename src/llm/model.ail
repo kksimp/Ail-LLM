@@ -1210,21 +1210,27 @@ pub fn load(dir str) Model ! Fail
 
 ## `load` for a run in the 8-bit activation mode when `act8`: a GGUF file's
 ## IQ3_S and IQ1_M matrices then widen to Q6_K (`load_gguf`), faster there
-## than AIL's in-place kernels.
-pub fn load_for(dir str, act8 bool) Model ! Fail
-    m := load_model(dir, act8)?
+## than AIL's in-place kernels. Without `cpu` (a run on a device) the warm-ups of
+## the CPU's first prompt and the touching of the file's pages are left out.
+pub fn load_for(dir str, act8 bool, cpu bool = true) Model ! Fail
+    load_mark("start")
+    m := load_model(dir, act8, cpu)?
+    load_mark("the model's file and tables")
     # The collector's settings for this model (pfglue.ail).
     gc_policy(m)
+    if not cpu
+        return m
     # The prompt's heap pages touched before its clock starts (pfglue.ail).
     heap_warm(m)
     # The first prompt's first down product (pfglue.ail).
     down_warm(m)
+    load_mark("warming the CPU's heap and pool")
     m
 
-fn load_model(dir str, act8 bool) Model ! Fail
+fn load_model(dir str, act8 bool, cpu bool) Model ! Fail
     # An MLX directory of an architecture the GGUF loader runs (mlxg.ail).
     if is_gguf(dir) or is_mlx_gguf(dir)
-        return load_gguf(dir, act8)
+        return load_gguf(dir, act8, cpu: cpu)
     mut cfg := read_config(dir)?
     if cfg.group % 16 != 0 or cfg.group < 16 or cfg.group > 128
         return Fail(msg: "group size {cfg.group} is not supported (a multiple of 16, at most 128)")
@@ -2701,13 +2707,13 @@ fn head_out(
 ACT_PARTS := 8
 
 ## SwiGLU of features `a` to `b - 1`: `silu(g) * u`.
-fn swiglu(g List[float], u List[float], a int, b int, f32 bool) List[float]
-    silu_mul_k(g, u, a, b, f32)
+fn swiglu(g List[float], u List[float], a int, b int, in_f32 bool) List[float]
+    silu_mul_k(g, u, a, b, in_f32)
 
 ## `g.silu_mul(u, a, b)`, or with `f32` (`Config.act32`, under `--act 8`)
 ## its single-precision form `silu_mul32`.
-fn silu_mul_k(g List[float], u List[float], a int, b int, f32 bool) List[float]
-    if f32
+fn silu_mul_k(g List[float], u List[float], a int, b int, in_f32 bool) List[float]
+    if in_f32
         return silu_mul32(g, u, a, b)
     g.silu_mul(u, a, b)
 
@@ -2781,10 +2787,10 @@ fn geglu_mode(cfg Config) int
     gg_of(cfg.act8, cfg.act32)
 
 ## The GeGLU form of the 8-bit mode `fast` with single precision `f32`.
-fn gg_of(fast bool, f32 bool) int
+fn gg_of(fast bool, in_f32 bool) int
     if not fast
         return GG_EXACT
-    if f32 then GG_FAST32 else GG_FAST
+    if in_f32 then GG_FAST32 else GG_FAST
 
 ## `ys[i] = gelu(g[a + i]) * u[a + i]` in form `gm` (`GG_EXACT` ...).
 fn geglu_k(mut ys List[float], g List[float], u List[float], a int, gm int)
@@ -3674,13 +3680,13 @@ fn layer_fwd_multi(
     # Each token's heads made the output projection's input in place: no copy
     # where there is nothing to do (`att_out_in`, `sub_norm_in`), and no
     # binding of `hs` or a slice of it (a copy) for the gate.
-    # Latent heads through `attn_v_b` once for all the tokens (`att_out_k`,
-    # the same numbers), not a token at a time on this thread.
-    vb := nt > 1 and mla_vb(l)
-    if vb
+    # Latent heads for all the tokens at once (`att_out_k`, the same numbers),
+    # not a token at a time on this thread.
+    latent := nt > 1 and has_mla(l)
+    if latent
         atts = att_out_k(m, l, atts)
     for j in 0..nt
-        if not vb
+        if not latent
             att_out_in(m, l, mut atts[j])
         sub_norm_in(m, mut atts[j], l.sub1)
     # The residual add in the tasks that copy the product out where it
@@ -3945,16 +3951,16 @@ fn mlp_glue_tok(m Model, l Layer, h2 List[List[float]]) List[List[float]]
 ## SwiGLU of `nt` tokens' gate rows `gu[0]` and up rows `gu[1]` (`nf`
 ## each): a token a task, else the one token's row in `ACT_PARTS` parts
 ## joined (the join on one thread takes about as long as the SwiGLU on two).
-fn swiglu_rows(gu List[List[List[float]]], nt int, nf int, f32 bool) List[List[float]]
+fn swiglu_rows(gu List[List[List[float]]], nt int, nf int, in_f32 bool) List[List[float]]
     if nt > 1
-        return [swiglu_part(gu[0][t], gu[1][t], 0, nf, f32) par for t in 0..nt]
+        return [swiglu_part(gu[0][t], gu[1][t], 0, nf, in_f32) par for t in 0..nt]
     ps := [
         swiglu_part(
             gu[0][j / ACT_PARTS],
             gu[1][j / ACT_PARTS],
             (j % ACT_PARTS) * nf / ACT_PARTS,
             (j % ACT_PARTS + 1) * nf / ACT_PARTS,
-            f32,
+            in_f32,
         ) par
         for j in 0..nt * ACT_PARTS
     ]
@@ -3963,8 +3969,8 @@ fn swiglu_rows(gu List[List[List[float]]], nt int, nf int, f32 bool) List[List[f
 ## `silu(g[i]) * u[i]` (`silu_mul`'s expression) for `i` in `a..b`, as one
 ## comprehension so that its `exp` runs on vector lanes (a loop storing in
 ## place keeps it scalar); with `f32` `silu_mul32`.
-fn swiglu_part(g List[float], u List[float], a int, b int, f32 bool) List[float]
-    if f32
+fn swiglu_part(g List[float], u List[float], a int, b int, in_f32 bool) List[float]
+    if in_f32
         return silu_mul32(g, u, a, b)
     [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in a..b]
 

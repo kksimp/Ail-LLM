@@ -98,7 +98,8 @@ A prompt on the command line and `serve` start each model with the fastest setti
 On the CPU a GGUF file runs with `--act 8`, which loses what llama.cpp loses ([QUALITY.md](QUALITY.md)); an MLX directory
 runs in the exact mode. On Windows and Linux the GPU forms are experimental and have to be asked for.
 
-- A request longer than the GPU's cache (4,096 positions with `stdh`; `--gpu-ctx`) runs on the CPU as in the last row.
+- The GPU's cache grows with the text, up to the trained context and an eighth of the machine's memory (at least 4,096 positions); a longer
+  request, or one past a size set with `--gpu-ctx`, runs on the CPU as in the last row.
 - `--act exact` and `--gpu-token off` give the exact CPU mode, whose numbers are the reference's. The rest of this page and
   the measurements call that one the default mode, which it was until 2026-12-31. `AIL_LLM_AUTO=0` turns the picking off;
   the checks under `tools/` set it.
@@ -280,8 +281,8 @@ into one buffer, so it runs as one product). `AIL_LLM_GPU_PARTS=1` is the memory
 stacked MLX matrix stays in its mapped parts and runs a product a part. On an M2 with the 7B
 (aligned) that owns 0.64 GB instead of 3.05 GB and loads in 16 s instead of 25 to 30 s, for
 2 to 4% slower decoding. `AIL_LLM_GPU_MAP=0` copies every matrix as before. A GGUF file's prompt goes through the same batched pass, over the K-quant
-blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) runs too:
-its q and k rows are copied in Hugging Face's order at upload (the rest maps as it is).
+blocks (std.gpu.55). A GGUF file in llama.cpp's rotation order (Llama and its kin) maps whole too:
+the device turns its q and k rows in the file's order.
 A GGUF file in the K-quants, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, F16, BF16 or F32 runs in these
 two forms as well (AIL's std.gpu.53): the file's blocks go to the device as they are, and the load check
 compares the logits with the CPU exact path's. Running is not always faster: with Pythia 1.4B Q8_0 on an
@@ -292,8 +293,8 @@ The dense families run there through std.gpu.token's model options (AIL's std.gp
 `src/llm/gstd_dense.ail`, the list in [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu)): q and k
 norms, post norms, GeGLU, soft caps, windows with their own frequencies, query widths unlike
 the hidden size, scaled frequencies (`rope_freqs`, YaRN, LongRoPE, M-RoPE's text positions), a
-partial rotation (the q and k rows put so the rotated pairs are the device's, the still features
-at frequency 0), layers without positions (a table of zeros) and a rotation magnitude on every
+partial rotation (the still features at frequency 0; a file in Hugging Face's row order has its q
+and k rows copied so the rotated pairs are the device's, one in llama.cpp's is used as it is), layers without positions (a table of zeros) and a rotation magnitude on every
 feature (joined to the attention's scale). A file whose graph needs more says why and stays on
 the CPU. A residual scale and layers without a norm before the attention or the MLP run through
 AIL's std.gpu.63, LayerNorm (with biases), parallel blocks and plain MLPs (both forms of GELU,
@@ -305,7 +306,14 @@ before it goes to the device.
 its greedy tokens against the CPU's exact path check the mapping on any machine.
 In these two forms the load check stops once its CPU side has taken 5 seconds (one position
 at least; the load line says how many it compared), so a file larger than free memory does
-not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form.
+not page in for minutes; `AIL_LLM_GPU_CHECK=0` leaves the check out, for any form. A GGUF file is
+checked for two positions through one layer of each kind (matrix formats, rotation, norms) and the
+head, which are all the kernels a token runs, so the CPU reads a few layers and not the whole file;
+`AIL_LLM_GPU_CHECK=all` checks every layer, for six positions. A file already in the system's page cache
+is not read through before a GPU run (`AIL_LLM_PREFAULT=1` reads it).
+
+`AIL_LLM_LOAD_LOG=1` prints how long each part of a model's start took: the file, the matrices, the
+kernels and caches, the load check, the tokenizer.
 
 `AIL_LLM_GPU_FLOAT_DRAFT=1` lets the float forms draft too (MLX files, greedy decoding): a
 draft is checked by one batched pass, as in the exact forms. A pass's numbers are a step's
@@ -353,8 +361,10 @@ small random models (about 280 tree passes, a branch chosen in about 100), and t
 `tree_walk_is_stepping_the_branch` and `branch_sizes` (gstd.ail).
 
 **`--gpu-ctx N`** (with any `--gpu-token` form, also for `serve`; `AIL_LLM_GPU_CTX=N` when the
-flag is not given, which `kernels` reads too) sets the positions the device cache holds: 4096
-by default. A prompt plus its output (`-n`) longer than the cache runs on the CPU,
+flag is not given, which `kernels` reads too) sets the positions the device cache holds. Without
+either the `f32` forms take 4096, and the `std` forms start with 1024 and make the cache longer when
+a text passes it, by 1024 positions or half its size, up to the trained context and an eighth of the
+machine's memory (4096 at least). A prompt plus its output (`-n`) longer than the cache runs on the CPU,
 and a line says so. N is rounded up to a multiple of 64 (std.gpu.token's 128-bit attention sum
 takes only such a cache) and refused, before anything goes to the device, below 1 or past the
 context the model was trained for when its file gives one (config.json
@@ -367,18 +377,19 @@ line names the new size. A 4B model's takes 32 KiB a position.
 The device memory grows with N. The cache is N x layers x 2 x n_kv x hd x 2 bytes (keys and
 values as halves). The `std` forms' batched pass (`Prefiller`) adds an attention scratch of
 64 x 4 x n_heads x (N + hd x N / 16) bytes, whatever its batch (its attention runs in sub-batches of
-64); a step's own scratch is a 64th of that. Its activations (q = n_heads x hd, kv = n_kv x hd) take B x 4 x (6 dim + 2 q + 2 kv +
+64); a step's own scratch is a 64th of that. `stdh` without model options needs only
+64 x 4 x n_heads x (hd + 4) x max(16, N / 256) bytes: 6 MiB on the 1.5B model up to 4096 positions. Its activations (q = n_heads x hd, kv = n_kv x hd) take B x 4 x (6 dim + 2 q + 2 kv +
 3 ffn + 2 hd) bytes more for a batch of B tokens (`AIL_LLM_PREFILL_BATCH`, default 512): on the 1.5B model
 156 KiB a token, 39 MiB at 256, 78 MiB at 512, 10 MiB at 64. The integer forms (`std`, `std1`) also
 keep the sums of their products for 64 tokens (105 MiB on the 1.5B with one digit, 315 MiB with three);
 the float forms make none.
 `AIL_LLM_GPU_PREFILL=0` in the float forms has no batched pass, and the `f32` forms cap their
 prompt block's scratch at 64 MiB, so there only the cache grows. On the 1.5B model (28 layers,
-n_kv 2, hd 128, 12 query heads) the cache takes 28 KiB a position and the scratch 27 KiB:
+n_kv 2, hd 128, 12 query heads) the cache takes 28 KiB a position and the scratch of `stdf` and the integer forms 27 KiB:
 
 | `--gpu-ctx` | KV cache | batched pass scratch | together |
 |---|---|---|---|
-| 4096 (default) | 112 MiB | 108 MiB | 220 MiB |
+| 4096 | 112 MiB | 108 MiB | 220 MiB |
 | 8192 | 224 MiB | 216 MiB | 440 MiB |
 | 16384 | 448 MiB | 432 MiB | 880 MiB |
 | 32768 | 896 MiB | 864 MiB | 1.7 GiB |
@@ -686,13 +697,14 @@ phase 2's head over the end and code rows only. Its forms, each with a switch to
 | Part | Default | Switch |
 |---|---|---|
 | Q6_K rows | CUDA and Vulkan: two rows a 32-lane group, the quants read once for every token of the pass (`g3_q6b`; the fused and split rows below build on it); Metal: a row a SIMD group (faster there) | `AIL_LLM_G3_Q6=item\|b` |
+| steps of an all-Q6_K model on CUDA | weights repacked at load (same size), five dispatches a layer, a third of the instructions a weight (`gq3_nv.ail`); prompt passes read the same weights on the tensor cores (a tile of 64 tokens; `AIL_LLM_G3_NVT=128`), or unpack each matrix first where there are none | `AIL_LLM_G3_NV=0` for the rows below, `=1` wherever SIMD groups run |
 | q, k, v and gate, up, SwiGLU | one dispatch each group (Q6_K) | `AIL_LLM_G3_FUSE=0` |
 | o and down in steps | a row pair's columns over four SIMD groups, up to 4,096 rows | `AIL_LLM_G3_SPLIT=0` (`=N` rows) |
 | fused products' SIMD groups a row pair | 1 | `AIL_LLM_G3_SPQKV=2\|4`, `AIL_LLM_G3_SPGU=2\|4` |
 | prompt passes | tensor-core tiles (`gemm_c`) of 256 tokens where the device has them, else std.gpu.quant's tiled products of 64 | `AIL_LLM_G3_COOP=0\|nodown`, `AIL_LLM_G3_PT=N`, `AIL_LLM_G3_PREFILL=rows` |
 | attention | a threadgroup a query head, in steps with the norms and rotation in the same dispatch (`g3_attn_f`) | `AIL_LLM_G3_ATTN=head\|kv\|split`, `AIL_LLM_G3_FATTN=0` |
 | norms and rotation | SIMD sums, the rotation from a host table | `AIL_LLM_G3_SMALL=tree`, `AIL_LLM_G3_ROPE=trig` |
-| caches | f32 | `AIL_LLM_G3_KV=f16` (half precision, opt-in) |
+| caches | f32; half precision for the all-Q6_K steps on CUDA above | `AIL_LLM_G3_KV=f16\|f32` |
 
 Metal's steps (`src/llm/gq3_step.ail`) replace the rows of that table for products, attention and norms; a model
 in one format (Q8_0 or Q6_K) takes them:
@@ -706,6 +718,18 @@ in one format (Q8_0 or Q6_K) takes them:
 | command buffers | each step is encoded while the one before it runs | `AIL_LLM_G3_ENC=spin` (not ahead), `wait` (one buffer, a sleeping wait) |
 
 `tools/media/g3_gpu_sim.sh` checks these kernels' numbers on any host. `AIL_LLM_G3_SKIP` does not apply to them.
+
+The plan of a 3-minute song with the all-Q6_K planner on an RTX 3070 (CUDA under WSL2, 2027-01-01, quiet card, medians of 3):
+
+| planner | whole plan | peak memory of the process |
+|---|---|---|
+| ail-llm | 13.17 s | 3,527 MB |
+| `AIL_LLM_G3_KV=f32` | 13.47 s | not measured |
+| acestep.cpp | 14.18 s | 3,494 MB |
+| `AIL_LLM_G3_NV=0` (one run) | 20.72 s | not measured |
+
+The top token was the CPU's in all five checks (logits within 0.031). Two streams take 9.9 ms a step at position 0 and 10.8 at 1,000.
+acestep.cpp is still faster on the prompt both streams share (133 ms against 250).
 
 `AIL_LLM_G3_SKIP=g3_rms_s,..` leaves those kernels out of every run, to time what each costs (the
 logits are then wrong). `AIL_LLM_ACE_CHECK=N` prints the largest CPU/GPU logit difference over the
@@ -1642,8 +1666,9 @@ rows (cloud x86, 4 threads, 1.5B Q5_0: 16 against 7.4 tok/s), and the GPU option
 those formats. `AIL_LLM_WIDEN=0` keeps them in place in exact mode too (less memory). Widening copies the whole
 file into memory, so it is done only when the matrices to widen hold at least a sixteenth of
 the tensor bytes. The other
-I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 are refused at load with the
-tensor's name and type; `tokenize`, `template` and `gguf` still read such files.
+I-quants (IQ1 to IQ3) and the ternary TQ1_0 and TQ2_0 run as they are stored. A type this build
+doesn't know is refused at load with the tensor's name and type; `tokenize`, `template` and
+`gguf` still read such a file.
 
 On the 4-core x86 cloud box (2026-12-12, AIL 418e40c5, nothing else running), Qwen2.5 1.5B
 Instruct quantized from its F16 file by `llama-quantize` (no importance matrix; the head is
@@ -2814,7 +2839,8 @@ the memo; the others get a sealed copy of the saved or live cache that shares th
 their prompt; while others are live, prompts are fed between their passes, 64 ids for each
 live request in all: 64 of the prompt that came first and the rest of the shortest, so that
 short prompts are answered before the last long one is read; a beginning that several waiting
-prompts share is read once), then runs one pass over the weights for all live requests (`steps_streams`:
+prompts share is read once; each prompt's first token is sent as soon as its last id is read, before
+the next prompt or pass), then runs one pass over the weights for all live requests (`steps_streams`:
 up to 5 tokens exact, 16 with `--act 8`, each request on its own cache and with its own
 seeded sampler). Spare token slots of a pass go to drafts from repeats, one at a time to the
 request whose next drafted token is likeliest to be chosen, while that raises the tokens a
@@ -2864,6 +2890,8 @@ do.
 With `--http ADDR` the same engine answers
 `POST /v1/completions` (the same members, `prompt` text or token ids) with
 `{"choices": [{"text", "ids", "finish_reason"}], "usage": {..}}`, whole.
+A request whose body is larger than 4 MiB is answered with status 413 before it is parsed;
+`--max-body MIB` (1 to 16) sets another limit, for embedding, decision and T5 models too.
 
 `POST /v1/chat/completions` takes OpenAI's chat request (`messages`, `tools`, `max_tokens` or
 `max_completion_tokens`, 4096 without either, and the members above) and answers with the message
@@ -2893,7 +2921,8 @@ binds the whole text. The model picks as always and picks again only when the fo
 token, so a bound answer decodes about as fast as a free one, with drafts, sampling and shared
 passes. An answer cut off by `max_tokens` is not whole JSON. What a schema says beyond the list
 above (the bounds of a `number`, `multipleOf`, `uniqueItems`, a `pattern` with a look-ahead) is not
-enforced, as in llama.cpp.
+enforced, as in llama.cpp. A grammar, a schema or the tools a call is asked of may have 256 KiB of
+text.
 
 These routes answer as llama.cpp's server does (`tools/apicheck.py BIN LLAMA_SERVER MODEL.gguf`
 compares the two), all but the last at once, also while a prompt is being read:
@@ -2926,7 +2955,7 @@ with an `id`, and its answer is `{"id", "answer"}`. Of the flags below it takes 
 The server takes the command line's model flags, at startup, for every request:
 
 ```
-ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|exact]
+ail-llm serve MODEL_DIR [--http ADDR [--max-body MIB]] [--prefix FILE]... [--kv f64|i8] [--act 8|16|exact]
     [--q6 fast] [--bf16-fold kernel|ail] [--full-head] [--stepwise]
     [--loops N] [--loop-kv per_loop|last_loop] [--gate | --check-guided]
     [--gpu-head exact|greedy|exact-msl|greedy-msl|f32] [--gpu-layers exact] [--gpu-moe exact]
@@ -2950,6 +2979,11 @@ ail-llm serve MODEL_DIR [--http ADDR] [--prefix FILE]... [--kv f64] [--act 8|16|
   decodes alone (over standard input, always; with `--http`, shared passes draft from
   repeats only), and the output is that of plain decoding. The `--hello` line says
   `"helper": true` when one was placed.
+- Over standard input, the line `{"listen": "127.0.0.1:8080"}` also opens the HTTP server, on the same loaded model, and
+  `{"listen": ""}` closes it. Each is answered by `{"listening": ADDR}`, with an empty ADDR and `"why"` when the address
+  can't be used. Lines and HTTP requests then decode together, as several HTTP requests do; what runs one at a time
+  (`--gpu-token`, a gated or guided line) waits for the others to end. On a loopback address, requests from web pages of other
+  sites (`Origin`, `Host`) get status 403. The chat window's *Let other apps use it* is this.
 
 ## The music renderer (`ace-synth`)
 
@@ -3574,9 +3608,12 @@ sixth less memory. `SV_GPU_MM` changes the product: `packed` and
 a tile in 8 x 8 fragments (`packed 4x4`; 3 of rows by 6 of channels otherwise) or `half` for weights rounded to half precision
 (59 dB from PyTorch instead of 95; half their memory), `mm` for the music VAE encoder's kernel
 ([acevae_gpu_simd.ail](../src/media/acevae_gpu_simd.ail)) in tiles of 64 rows by 64, 48 or 24 channels, `96` for that with
-96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices always run (`SV_GPU_TILE=64` picks its
-64 x 64 tiles). A small kernel does the anti-aliased activation. Four tasks read the weights from the file and the
-device puts them in the product's order; the CPU's copy is not loaded,
+96-channel tiles, `conv` for AIL's `std.gpu.conv`, which other devices run (`SV_GPU_TILE=64` picks its
+64 x 64 tiles). An NVIDIA card with cooperative matrices runs the music VAE's tensor-core kernel
+([acevae_gpu_coop.ail](../src/media/acevae_gpu_coop.ail)) in tiles of 16 to 128 channels over weights in half precision, which
+is what those cores take; there `SV_GPU_MM` is `96` for no tile past 96 channels, `half` for half-precision activations as
+well, or `conv`. A small kernel does the anti-aliased activation. Four tasks read the weights from the file (on CUDA and
+Vulkan one of them copies to the device, `q35_put_cuts`) and the device puts them in the product's order; the CPU's copy is not loaded,
 and one set of buffers serves every piece and goes back at the end. Where there is no GPU, or a
 job fails, a line on stderr says so and the CPU does it. `ail-llm seedvc voc WEIGHTS DUMPDIR --gpu` runs both and compares them
 (`SV_FRAMES=N` takes the first N frames, `SV_PROF=gpu` runs each job alone and prints its time, `SV_GPU_ONLY=1` leaves the CPU out; `SV_GPU_FAIL=1` fails the last piece and `SV_GPU_FAIL=diffusion` the last diffusion step, to try the way back to the CPU). A whole conversion is 92 dB against the CPU vocoder's; the layers take 32 MB for the pieces, 214 MB for a whole 10 s clip. `convert --gpu`
@@ -3591,6 +3628,15 @@ and 432 are 64).
 | peak of the process | 889 MB | 821 MB | about 800 MB |
 
 (Medians of 3; 94.6 dB from PyTorch. Inside `convert --gpu` it took 2.55 s with `av_mm`; `av_pk` has not been timed there.)
+
+On an RTX 3070 (CUDA under WSL2, 2027-01-01, quiet card, medians of 4 runs; accuracy against PyTorch `float32` on the CPU):
+
+| vocoder, 10 s clip | whole | in 96-frame pieces | accuracy |
+|---|---|---|---|
+| tensor cores (the default) | 0.30 s | 0.40 s | 59.1 dB |
+| `SV_GPU_MM=half` | 0.25 s | 0.36 s | 40.5 dB |
+| `SV_GPU_MM=conv` | 0.76 s | 1.21 s | 95.4 dB |
+| PyTorch on the card | 0.74 s | not run | 40.3 dB |
 
 The vocoder on a quiet Mac M2 (2026-12-22, 10 s clip; the GPU column at a69483f4 with today's tiles, medians of 3 runs; the others at 25b95f41; the CPU column is from before the packed-panel products of PR 546; accuracy against PyTorch `float32` on the CPU):
 
@@ -3879,6 +3925,23 @@ The CPU encodes 30 s in 28.3 s.
 `av_pk`'s audio is 118 dB and its latents 98 dB from `av_mm`'s, whose audio is 112 dB from
 `std.gpu.conv`'s, the encoder's latents 93 dB from the CPU's.
 
+On an NVIDIA card whose driver has cooperative matrices it is `av_coop` (`src/media/acevae_gpu_coop.ail`): the same jobs
+and weights in 16 x 16 products on the card's tensor cores (CUDA's `mma.sync`), 64 keys by 128 heads a tile. Those cores
+take half-precision numbers and add in f32, so an activation goes in as two halves (its rounded value and what that lost, 22
+of its 24 bits) and costs two products. `AIL_VAE_GPU_MM=half` leaves the second one out, `128x128` is a larger tile and
+`conv` is `std.gpu.conv`.
+
+A song of 180 s on an RTX 3070 (CUDA under WSL2, 2027-01-01, quiet card, medians; accuracy against `conv`):
+
+| music VAE, 180 s | decode | encode | accuracy, decode and encode |
+|---|---|---|---|
+| tensor cores (the default) | 3.57 s, 591 MB | 3.26 s, 805 MB | 82.3, 80.5 dB |
+| `AIL_VAE_GPU_MM=half` | 3.20 s | 2.91 s | 58.5, 40.8 dB |
+| `AIL_VAE_GPU_MM=conv` | 6.32 s | 5.94 s | the reference |
+| acestep.cpp | 5.99 s, 520 MB | 5.45 s, 702 MB | 43.5, 36.6 dB |
+
+10 s of audio decodes in 0.62 s (acestep.cpp 1.49 s) and encodes in 0.59 s (1.34 s). The memory is the process's, on the host.
+
 On the same latents acestep.cpp's output is 58 dB from an f32 reference on
 the CPU and about 43 dB on CUDA (half-precision convs); ours is 116 dB.
 
@@ -3900,7 +3963,7 @@ latents are at 25 dB (the same f32 reference with the convs' inputs and weights 
 precision gives the same 25 dB).
 
 With `--gpu` (`src/media/acevae_gpu_enc.ail`) the encoder runs on the system's GPU with the decoder's products, layers
-and weights, in windows of at least `AIL_VAE_GPU_ECHUNK` frames (256, about 0.5 GB of activations). `ace-synth
+and weights, in windows of at least `AIL_VAE_GPU_ECHUNK` frames (512; 256 on Metal, about 0.5 GB of activations). `ace-synth
 --device MTL0` uses it for the source of a cover or repaint and for a reference recording.
 
 ## Text to image (`flux`)
@@ -4050,10 +4113,16 @@ commands, copies and deletes no model, and stops with under 10 GB free or with D
 
 ## Making a release
 
-`ail-llm --version` prints `VERSION` of src/main.ail. `tools/release/package.sh` builds the downloads for Windows x64,
-Linux x64 and macOS arm64 from one commit into `build/release`, with [INSTALL.md](INSTALL.md) as their guide, the
-licences and `SHA256SUMS`; it publishes nothing. `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1` on Windows)
-unpacks one on its own system and tries it as a user would: a greedy answer twice and the HTTP server.
+`ail-llm --version` prints `VERSION` of src/main.ail. There is one download for each system.
+
+1. `tools/release/engines.sh` builds the program of Windows x64, Linux x64 and macOS arm64 from one commit, into
+   `build/engines`.
+2. On each system, `tools/release/app.sh ENGINE` (`app.ps1` on Windows, `sign-macos.sh` for a signed Mac app) makes the
+   download around it in `build/release`: the window, the program and the licences, and on Windows and Linux
+   [INSTALL.md](INSTALL.md) as the guide.
+3. There, `tools/release/smoke.sh ARCHIVE MODEL.gguf` (`smoke.ps1`) unpacks it and tries the program in it: a greedy answer
+   twice and the HTTP server.
+4. `sha256sum ail-llm-* > SHA256SUMS` over the three. Nothing here publishes.
 
 ## Layout
 
@@ -4063,6 +4132,7 @@ The main files. Every source file says in its first lines what it is for; the ch
 ```
 src/main.ail           command line
 src/serve/serve.ail    the serve subcommand: JSON lines and /v1/completions
+src/serve/serve_open.ail the HTTP server opened beside standard input (`{"listen": ADDR}`)
 src/serve/serve_chat.ail /v1/chat/completions
 src/serve/serve_shape.ail response_format, grammar and tool_choice of a request
 src/serve/serve_api.ail /health, /v1/models, /tokenize, /detokenize and /apply-template

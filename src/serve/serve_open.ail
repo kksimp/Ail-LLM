@@ -1,0 +1,234 @@
+# `serve` over standard input that other programs may ask too: the line
+# {"listen": "127.0.0.1:8080"} opens the HTTP server of `--http` beside
+# standard input, on the same loaded model, and {"listen": ""} closes it. Each
+# is answered by {"listening": ADDR}, ADDR "" when it is closed, with "why"
+# when it could not open. The chat window's switch is this.
+#
+# Requests from both ways are decoded together, as `serve_http` does. What the
+# engine runs one at a time (`--gpu-token`, `--gate`, `--check-guided`) waits
+# its turn, a line before a program.
+#
+# On a loopback address only programs of this computer can connect. A page in
+# its browser is refused (`stranger`): any page could otherwise use the model.
+
+use llm
+
+## How long an engine with nothing to do waits before it looks again.
+IDLE_MS := 60000
+
+## A request line being decoded with others: the engine's id for it, its own
+## (JSON text), and the bytes sent so far, as they are and as text (`Events`).
+struct Mine
+    id int
+    idt str
+    sent int = 0
+    shown int = 0
+
+## The address of a `listen` line; none for a request.
+fn listen_of(line str) str?
+    if not line.contains("\"listen\"")
+        return none
+    j := parse_json(line) else return none
+    if j.get("messages") != none or j.get("prompt") != none or j.get("ids") != none
+        return none
+    j.str("listen")
+
+fn listening_json(addr str, why str) str
+    mut r := Json.Obj([])
+    r.set("listening", Json.Str(addr))
+    if why != ""
+        r.set("why", Json.Str(why))
+    r.to_text()
+
+## Sends the lines of standard input to `lines`, and "" at its end.
+fn read_lines(lines Channel[str], cancel str)
+    while line := io.read_line()
+        if line.trim() == ""
+            continue
+        if listen_of(line) == none
+            drop_stale(cancel)
+        lines.send(line)
+    lines.send("")
+
+## The host of `HOST:PORT`, `http://HOST:PORT` or `[HOST]:PORT`.
+fn host_of(s str) str
+    at := s.split("://").last() else s
+    if at.starts_with("[")
+        return at.slice(1, at.find("]") else at.len())
+    at.split(":").first() else at
+
+fn is_loopback(host str) bool
+    h := host.to_lower()
+    parts := h.split(".")
+    h == "localhost"
+        or h == "::1"
+        or (parts.len() == 4 and parts[0] == "127" and parts.all(|p| p.to_int() != none))
+
+## Whether a request with these `headers` comes from a web page of another site:
+## its `Origin`, or a name of the site's that leads here (`Host`).
+fn stranger(headers Map[str, str]) bool
+    if o := headers.get("origin")
+        if not is_loopback(host_of(o))
+            return true
+    not is_loopback(host_of(headers.get("host") else "localhost"))
+
+## Sends each exchange `srv` accepts to `ch`, but for those `api` answers and
+## strangers' (`local`: the server is for this computer), until it is closed.
+fn accept_beside(
+    srv net.Server,
+    ch Channel[net.Exchange],
+    api Api,
+    out Senders,
+    local bool,
+    most int,
+)
+    while true
+        ex := srv.accept() else err
+            if err.kind == net.NetKind.Closed
+                return
+            continue
+        n := ex.request.body.len()
+        if n > most
+            out.answer(ex, too_large(n, most))
+        elif local and stranger(ex.request.headers)
+            out.answer(ex, http_error(403, "this server answers programs of this computer only"))
+        elif r := api.answer(ex.request)
+            out.answer(ex, r)
+        else
+            ch.send(ex)
+
+## Opens, moves or closes the server as the line `line` asks, and says so.
+fn listen_to(
+    line str,
+    mut srv List[net.Server],
+    g TaskGroup,
+    web Channel[net.Exchange],
+    api Api,
+    out Senders,
+    most int,
+)
+    addr := listen_of(line) else ""
+    for s in srv
+        s.close()
+    srv = []
+    if addr == ""
+        send(listening_json("", ""))
+        return
+    s := net.serve(addr) else err
+        send(listening_json("", "{err.message}"))
+        return
+    srv.push(s)
+    g.add(spawn accept_beside(s, web, api, out, is_loopback(host_of(addr)), most))
+    send(listening_json(s.addr(), ""))
+
+## Starts the request line `line` beside the others, or answers it at once
+## when it is malformed. False when the engine runs it alone (`serve_line`).
+fn start_line(mut e llm.Engine, mut mine List[Mine], line str, f Flags, link List[llm.Shared]) bool
+    if e.model.dtok != none
+        return false
+    j := parse_json(line) else return false
+    mut job := read_job(mut e, f, j) else return false
+    if job.gate != none or job.guide != none
+        return false
+    text := asked_grammar(j) else return false
+    bind(mut job, text) else return false
+    id := e.start_linked(job.ids, job.opts, link)
+    mine.push(Mine(id: id, idt: (j.get("id") else Json.Null).to_text()))
+    true
+
+## Sends the text generated since to each request line; the one the cancel file
+## `cancel` stops ends with what it has.
+fn send_mine(mut e llm.Engine, mut mine List[Mine], cancel str)
+    mut stop := false
+    for i in 0..mine.len()
+        piece := e.text_from(mine[i].id, mine[i].sent)
+        if piece.len() == 0
+            continue
+        mine[i].sent += piece.len()
+        mine[i].shown += piece.text().to_bytes().len()
+        _ := stream(mine[i].idt, piece, "")
+    if mine.is_empty() or cancel == "" or not fs.exists(cancel)
+        return
+    forget(cancel)
+    for m in mine
+        if c := e.cancel(m.id)
+            end_mine(m, c)
+        else
+            send("\{\"id\":{m.idt},\"done\":true,\"text\":\"\",\"ids\":[],\"finish\":\"cancelled\"}")
+    mine = []
+
+fn end_mine(m Mine, c llm.Completion)
+    tail := text_after(c.gen.text, m.shown)
+    if tail != ""
+        _ := stream(m.idt, tail.to_bytes(), "")
+    send(done_json(parse_json(m.idt) else Json.Null, c).to_text())
+
+## The rest of `serve_stdio` from its first `listen` line `first` on; ends the
+## program with standard input.
+fn serve_open(mut e llm.Engine, f Flags, link List[llm.Shared], first str) never
+    lines := Channel[str](16)
+    web := Channel[net.Exchange](16)
+    g := TaskGroup()
+    out := new_senders(g)
+    api := engine_api(e)
+    mut srv := List[net.Server]()
+    listen_to(first, mut srv, g, web, api, out, f.max_body)
+    g.add(spawn read_lines(lines, f.cancel))
+    mut pend := List[Pending]()
+    mut forms := List[llm.AnswerForm]()
+    mut mine := List[Mine]()
+    # A line the engine runs alone, waiting for the others to end.
+    mut alone := ""
+    mut over := false
+    while true
+        if alone != "" and e.live_count() == 0
+            serve_line(mut e, alone, f, link)
+            alone = ""
+        if over and alone == "" and mine.is_empty()
+            for sh in link
+                sh.stop()
+            io.exit(0)
+        mut more := alone == "" and not over
+        while more and pend.len() < MAX_LIVE
+            idle := e.live_count() == 0
+            if idle
+                keep_start(e)
+            mut line := ""
+            # A line first: it is the window's.
+            select
+                l := lines.recv() =>
+                    line = l
+                    over = l == ""
+                    more = not over
+                ex := web.recv() =>
+                    take_exchange(mut e, mut pend, ex, f, link, none, mut forms, out)
+                after if idle then IDLE_MS else 0 => more = idle
+                closed => more = false
+            if line == ""
+                continue
+            if listen_of(line) != none
+                listen_to(line, mut srv, g, web, api, out, f.max_body)
+            elif not start_line(mut e, mut mine, line, f, link)
+                alone = line
+                more = false
+        for d in e.work_linked(drop_text, link)
+            k := [i for i in 0..mine.len() if mine[i].id == d.id]
+            if k.is_empty()
+                _ := give_done(mut e, mut pend, d, out)
+            else
+                end_mine(mine.remove_at(k[0]), d.c)
+        send_mine(mut e, mut mine, f.cancel)
+        send_pieces(mut e, mut pend)
+
+@test fn only_this_computer_asks()
+    assert(not stranger({"host": "127.0.0.1:8080"}))
+    assert(not stranger({"host": "localhost:8080", "origin": "http://localhost:3000"}))
+    assert(not stranger({"host": "[::1]:8080"}))
+    assert(stranger({"host": "127.0.0.1:8080", "origin": "https://example.com"}))
+    assert(stranger({"host": "127.0.0.1:8080", "origin": "null"}))
+    assert(stranger({"host": "127.example.com:8080"}))
+
+@test fn listen_lines()
+    assert_eq(listen_of("\{\"listen\":\"127.0.0.1:8080\"}"), "127.0.0.1:8080")
+    assert_eq(listen_of("\{\"listen\":\"\"}"), "")
+    assert(listen_of("\{\"id\":1,\"prompt\":\"say \\\"listen\\\"\"}") == none)

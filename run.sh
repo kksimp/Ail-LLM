@@ -17,7 +17,8 @@
 #   ./run.sh samebits [MODEL_DIR]          same-bits test: hashes of logits and tokens, equal on every machine
 #   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs
 #   ./run.sh servecheck MODEL [FLAGS...]    serve under load: several clients against one-shot runs, memory mappings
-#   ./run.sh parcheck                      fails when AIL runs a `par for` of src on one thread (conc.par.13)
+#   ./run.sh parcheck                      fails when AIL runs a `par for` of src on one thread (conc.par.13), or
+#                                          when several tasks may copy to a GPU at once (tools/gpucopies.py)
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
@@ -132,7 +133,7 @@ case "$cmd" in
             dir="${2:-build/shots}"
             mkdir -p "$dir"
             case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
-            for s in welcome chat streaming advanced models loops settings thinking thoughts; do
+            for s in welcome chat streaming advanced models loops settings thinking thoughts shared; do
                 rm -f "$dir/$s.png"
                 AIL_ROOT="$root" AIL_LLM_CHAT_DEMO="$s" AIL_APP_SIZE="${AIL_APP_SIZE:-1280x820}" \
                     AIL_APP_SHOT="$dir/$s.png" AIL_APP_SHOT_EXIT=1 \
@@ -215,6 +216,8 @@ case "$cmd" in
         # AIL prints conc.par.13 when a `par for` must run in order (a nested or changed list,
         # an outer variable assigned in the body). The warning comes only from a build that
         # checks every module, so this one builds with an empty cache into a scratch file.
+        # First the quick one: no two tasks may copy to a GPU at once (std.gpu.58).
+        python3 tools/gpucopies.py
         ail_src
         tmp="$(mktemp -d)"
         st=0

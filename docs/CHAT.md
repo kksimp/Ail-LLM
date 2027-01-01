@@ -4,9 +4,10 @@
 `std.app`: the window is one canvas drawn by the program, and AIL's own app
 host (SwiftUI on macOS, GTK on Linux, Windows Forms on Windows: `.\run.ps1 chat`) puts it on screen. The first run builds
 the host. Nothing goes over the network: the window starts this build's
-`serve` with the chosen model and streams its answers.
+`serve` with the chosen model and streams its answers. Other programs on the
+computer can use that same engine when you let them ([below](#other-programs)).
 
-The [releases](https://github.com/kksimp/Ail-LLM/releases) have it as an app to install, AIL Chat, with the engine
+The [releases](https://github.com/kksimp/Ail-LLM/releases) have it as the app ail-llm (called AIL Chat in 0.1.0), with the engine
 inside ([INSTALL.md](INSTALL.md)); `tools/release/app.sh` and `app.ps1` make it. There, code blocks are checked and run
 when `ail` is on the PATH, and the accel engine, which is built from a checkout, isn't available.
 
@@ -40,6 +41,18 @@ when `ail` is on the PATH, and the accel engine, which is built from a checkout,
 - **The engine panel** (the icon at the top right) shows decode and prompt
   speed, the engine's resident memory, the context used and the speed of the
   last answers.
+
+## Other programs
+
+*Let other apps use it*, in the engine panel, opens an HTTP server on the engine the window talks to, at
+`http://127.0.0.1:8080/v1`: the OpenAI API of `serve --http` ([USAGE](USAGE.md)). The model is loaded once. The switch is off
+at first; once on it stays on, and the window then loads its model when it starts. Turning it on or off does not
+restart the engine. *Advanced* has the port, and Simple shows it too when the port is taken.
+
+- Only programs on this computer reach it. Requests from a web page of another site are refused.
+- On the CPU, the window's answer and the programs' are written at the same time. On the GPU (`--gpu-token`), and with the
+  checker gate or the checker-guided mode, the engine writes one at a time and the window goes first.
+- It ends with the window. For a server that stays, run `ail-llm serve MODEL --http 127.0.0.1:8080`.
 
 ## Simple and Advanced
 
@@ -90,13 +103,15 @@ there. (Values set before options were per model went to every model on the list
 | `src/chat/layout.ail` | Markdown and code layout with widths the host measures |
 | `src/chat/think.ail` | a model's thoughts and its answer, told apart |
 | `src/chat/engine.ail` | `serve` as a child process; `ail check` and `ail run` jobs |
+| `src/chat/share.ail` | *Let other apps use it*: the switch, its address and port |
 | `src/chat/opts.ail` | every option: label, group, flag or request member |
 | `src/chat/store.ail` | models, settings and chats on disk |
 
 The window talks to `serve` over its standard input and output
 (docs/USAGE.md, Serve): `"messages"` carries the conversation and the model's
 chat template renders it, `--hello` says when the model is loaded, and
-`--cancel-file` stops an answer.
+`--cancel-file` stops an answer. The line `{"listen": "127.0.0.1:8080"}` opens the server for other programs
+(src/serve/serve_open.ail).
 
 `ail test src/chat_main.ail` runs the window's logic with no window.
 
@@ -104,6 +119,6 @@ The Dock and taskbar icon is `assets/chat-icon-512.png` (`chat-icon-256.png` on 
 passed to the host as `AIL_APP_ICON`; set that variable to use another PNG.
 
 `./run.sh chat-shots [DIR]` writes the window's demo states (`welcome`, `chat`,
-`streaming`, `advanced`, `models`, `loops`, `settings`, `thinking`, `thoughts`; src/chat/demo.ail) to `DIR/STATE.png`
+`streaming`, `advanced`, `models`, `loops`, `settings`, `thinking`, `thoughts`, `shared`; src/chat/demo.ail) to `DIR/STATE.png`
 (default `build/shots`) with no model, through the host's `AIL_APP_SHOT`.
 `AIL_LLM_CHAT_DEMO=STATE ./run.sh chat` opens one of them as a window.
