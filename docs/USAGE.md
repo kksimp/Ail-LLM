@@ -408,7 +408,7 @@ matrix is copied to the device. Its order also puts other tensors between the ma
 device multiplies as one (q, k and v; gate and up). `./run.sh align MODEL_DIR` rewrites
 `model.safetensors` once with the data on a multiple of 64 bytes and those matrices side by
 side: the same tensors, which other readers find by the header, and the GPU then maps all of
-them with no copy. A directory that an earlier version aligned gains from a second `align`.
+them with no copy. On the 1.5B on an M2 that took the memory ail-llm owns from 1,106 to 226 MB; the start was not faster. A directory that an earlier version aligned gains from a second `align`.
 It writes the new file beside the old one (so it needs the file's
 size in free disk space for a moment) and renames it over the old one. Saved prompt caches
 of the model stop matching, because they are keyed by the file's hash. `./run.sh align MODEL_DIR OUT_DIR` writes the
