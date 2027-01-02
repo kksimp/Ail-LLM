@@ -2693,7 +2693,7 @@ of 32, 64, 128 or 256 numbers.
 
 `tools/gpu_kinds.sh` makes a small file of random weights for each of these kinds and compares the GPU's text with the exact CPU mode's.
 
-`AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
+`AIL_LLM_HYB_PROF=1` prints each stage's time a pass, each job run alone, `=2` what each stage costs the whole run (its tokens are then not right), `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
 a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the matrices that read the same input into one.
 `AIL_LLM_HYB_ATTP="HEADS PARTS"` sets how a written token's attention is spread: the query heads a threadgroup and the parts of the
 positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more on
