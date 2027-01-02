@@ -18,7 +18,8 @@
 #   ./run.sh prefixcheck [MODEL...]          prefix files (recurrent states too) against fresh runs
 #   ./run.sh servecheck MODEL [FLAGS...]    serve under load: several clients against one-shot runs, memory mappings
 #   ./run.sh parcheck                      fails when AIL runs a `par for` of src on one thread (conc.par.13), or
-#                                          when several tasks may copy to a GPU at once (tools/gpucopies.py)
+#                                          when several tasks may copy to a GPU at once (tools/gpucopies.py),
+#                                          or a kernel text defines a name twice (tools/kernelnames.py)
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
@@ -218,6 +219,8 @@ case "$cmd" in
         # checks every module, so this one builds with an empty cache into a scratch file.
         # First the quick one: no two tasks may copy to a GPU at once (std.gpu.58).
         python3 tools/gpucopies.py
+        # And no kernel text may define a name twice: a Mac refuses it, the other devices do not.
+        python3 tools/kernelnames.py
         ail_src
         tmp="$(mktemp -d)"
         st=0
