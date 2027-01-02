@@ -98,6 +98,7 @@ pub struct HybDev
     ex HybExperts?
     zaya HybZayaDev?
     q4 HybQ4x?
+    ink HybInk?
     ## The latent attention's kernels, and the size of the rotation (YaRN's).
     mla GemAtt?
     rope_mag float
@@ -171,7 +172,7 @@ fn hyb_fail(err gpu.GpuError) Fail
 
 ## Whether `m` has layers that only this plan takes to the GPU whole.
 fn is_hyb(m Model) bool
-    if has_rwkv(m) or is_zaya(m) or is_q4x(m)
+    if has_rwkv(m) or is_zaya(m) or is_q4x(m) or is_ink(m)
         return true
     m.rwkv == none
         and m.metis == none
@@ -192,6 +193,8 @@ fn hyb_why(m Model) str
         return "it runs RWKV, state-space, short-convolution, latent-attention, looped and gated-attention models only, not {c.arch}"
     if z := m.zaya
         return hyb_zaya_why(m, z)
+    if ik := m.ink
+        return hyb_ink_why(m, ik)
     if d := m.q4x
         if why := nonempty(hyb_q4x_why(m, d))
             return why
@@ -363,6 +366,9 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     else
         for l in m.layers
             mats.extend(hyb_mats(l))
+    if ik := m.ink
+        for i, l in m.layers.enumerate()
+            mats.extend(hyb_ink_mats(l, ik.layers[i]))
     if d := m.q4x
         mats.extend(hyb_q4x_mats(d))
     if z := m.zaya
@@ -438,6 +444,14 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             mag: if l.swa and m.swa_plain then 1.0 else c.rope_mscale,
             ex: HybOpts(),
         )
+        if m.ink != none
+            # The layer's own parts are `hyb_ink`'s.
+            y.o = kmat(dev, m, [l.o], apart)?
+            if e := hyb_moe(dev, m, l)?
+                moes.push(e)
+                y.moe = e
+            layers.push(y)
+            continue
         if not l.post1.is_empty()
             y.post1 = fbuf(dev, l.post1)?
         if not l.post2.is_empty()
@@ -556,6 +570,10 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         else
             y.ex = hyb_opts(dev, m, l, [])?
         layers.push(y)
+    if ik := m.ink
+        for s in 0..ink_slots(ik)
+            n := (2 * maxn * nkv * hd + 3) / 4
+            kv.at[s] = DevState(gdn: false, s0: hyb_zeros(dev, n)?, s1: hyb_zeros(dev, n)?)
     qs := if atts then c.n_heads * hd else 1
     mut out := HybDev(
         dev: dev,
@@ -569,12 +587,14 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             dev,
             if m.norm_b.is_empty() and c.norm_ln then [0.0 for _i in 0..c.dim] else m.norm_b,
         )?,
-        emb: hyb_floats(dev, if m.glim == none then m.embd_norm else [1.0 for _i in 0..c.dim])?,
+        # Inkling 2's layers norm the rows themselves (`ink_layers`).
+        emb: hyb_floats(dev, if m.ink != none then [] elif m.glim == none then m.embd_norm else [1.0 for _i in 0..c.dim])?,
         embb: if m.embd_norm_b.is_empty() then none else fbuf(dev, m.embd_norm_b)?,
         mix: mix,
         ex: hyb_experts(dev, moes, c.dim, tm)?,
         zaya: hyb_zaya(dev, m, tm)?,
         q4: hyb_q4x(dev, m, tm, maxn)?,
+        ink: hyb_ink(dev, m, tm, apart)?,
         mla: if mla > 0 then gem_att(dev, mla, c.n_heads, 0, tm)? else none,
         wins: if atts and m.layers.any(|l| l.swa) then gem_att(
             dev,
@@ -770,6 +790,12 @@ fn HybDev.keys_size(self, n int) int
 
 fn HybDev.states(self) List[DevState]
     mut out := List[DevState]()
+    if k := self.ink
+        for s, h in k.hist.enumerate()
+            out.push(h)
+            if c := self.kv.at.get(s)
+                out.push(c)
+        return out
     for li, l in self.layers.enumerate()
         if r := l.rec
             out.push(r)
@@ -1054,7 +1080,7 @@ fn HybDev.mlp_out(self, l HybLayer, out gpu.Buffer, nt int, mut js HybJobs)
                 == 0 then self.each("swiglu", [self.ga, self.up, self.ga], [], n) else self.each(
                     "xglu",
                     [self.ga, self.up],
-                    [l.ex.act, fbits(l.ex.lim)],
+                    [l.ex.act, fbits(l.ex.lim), fbits(l.ex.lim2)],
                     n,
                 ),
         ])
@@ -1072,7 +1098,7 @@ fn HybDev.mlp_out(self, l HybLayer, out gpu.Buffer, nt int, mut js HybJobs)
                 or self.mix != none then self.each("relusq", [self.ga], [], n) else self.each(
                     "xglu",
                     [self.ga, self.ga],
-                    [l.ex.act, 0],
+                    [l.ex.act, 0, 0],
                     n,
                 ),
         ])
@@ -1286,7 +1312,9 @@ fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
     # RWKV's channel mix reads the token before; ZAYA1's layers are its own.
     cuts := self.mix == none and self.zaya == none and self.q4 == none and not self.beside
     rest := if head then 1 else 0
-    for li in 0..self.layers.len()
+    if k := self.ink
+        self.ink_layers(k, pos0, nt, mut js)
+    for li in 0..(if self.ink == none then self.layers.len() else 0)
         last := li == self.layers.len() - 1 and cuts
         self.layer_jobs(li, pos0, nt, if last then rest else nt, mut js)
     if head
@@ -1294,6 +1322,8 @@ fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
         if d := self.q4
             self.q4_read(d, d.head, nt, mut js)
             from = 4 * (nt - 1) * self.dim
+        elif k := self.ink
+            self.ink_read(k, nt, mut js)
         elif nt == 1 or cuts
             self.norm_in(self.lnf, self.lnfb, 1, mut js)
         else
@@ -1545,10 +1575,11 @@ HYB_MSL := """
 
     // a = an activation of the gate's product a times the up's u (ghyb_opts.ail has the kinds).
     kernel void hyb_xglu(device float *a [[buffer(0)]], device const float *ub [[buffer(1)]], constant int &kind [[buffer(2)]],
-        constant int &limb [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        constant int &limb [[buffer(3)]], constant int &lim2b [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
         if (int(i) >= n) return;
         float x = a[i];
         float u = ub[i];
+        float lim2 = as_type<float>(lim2b);
         float lim = as_type<float>(limb);
         float r = max(x, 0.0f);
         float y = 0.0f;
@@ -1568,6 +1599,7 @@ HYB_MSL := """
         else if (kind == 10) y = hy_silu(x);
         else if (kind == 11) y = r;
         else if (kind == 13) \{ float s = 16.0f * tanh(r / 16.0f); y = s * s; }
+        else if (kind == 14) y = lim * tanh(x / lim) / (1.0f + exp(-x)) * (lim2 > 0.0f ? lim2 * tanh(u / lim2) : u);
         a[i] = y;
     }
 
@@ -2126,12 +2158,12 @@ fn hyb_test_run(dev gpu.Device, js List[gpu.Job]) ! Fail
     got := out.read_f32(128)
     for i in 0..128
         assert((got[i] - want[i]).abs() < 1e-5, "norm {i}: {got[i]} for {want[i]}")
-    for kind in [0, 1, 2, 3, 8, 9, 10, 11, 12]
+    for kind in [0, 1, 2, 3, 8, 9, 10, 11, 12, HYB_SITU]
         a := fbuf(dev, x)?
         hyb_test_run(dev, [gpu.Job(
             p: ps["xglu"],
             bufs: [a, fbuf(dev, u)?],
-            consts: [kind, 0, 128],
+            consts: [kind, fbits(4.0), fbits(25.0), 128],
             n: 128,
         )])?
         y := a.read_f32(128)
@@ -2147,7 +2179,8 @@ fn hyb_test_run(dev gpu.Device, js List[gpu.Job]) ! Fail
                 9 => gelu_erf(z)
                 10 => silu1(z)
                 11 => r
-                _ => gelu_tanh(z)
+                12 => gelu_tanh(z)
+                _ => ink_situ(4.0, 25.0, [z], [u[i]])[0]
             assert((y[i] - v).abs() < 1e-5, "activation {kind} {i}: {y[i]} for {v}")
     for kind in 0..3
         a := fbuf(dev, x)?

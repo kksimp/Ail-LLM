@@ -959,6 +959,8 @@ correctness only), greedy tokens against the CPU's exact mode after a prompt of 
 | the same, experts of their own kinds | `grok`, `arctic`, `llama4`, `cohere2moe`, `phimoe`, `grovemoe`, `maion-coder`, `step35`, `nemotron_h_moe` | F32 | yes, both |
 | made by `tools/tiny_gguf.py`, random weights, 8 experts with a gated shared one | `qwen35moe`, `qwen3next` | F32 | yes, both |
 | made by `tools/tiny_gguf.py`, random weights, with the n-gram products in one matrix and apart (`--apart`) | `qwen4exp` | F32 | yes, both |
+| made by `tools/tiny_gguf.py`, random weights, 8 experts | `inkling2` | F32 | yes, both, five files |
+| the same, two layers run three times | `inkling2_loop` | F32 | five of ten; the others part at a near tie (the two best logits 0.001 apart; the logits are within 0.5% of the largest) |
 | made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, `rwkv6`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
 
 On an Apple M2 (2027-01-01, a quiet machine, medians of three rounds, 128 tokens written, Q4_K_M, the CPU's ids in every row), tokens
