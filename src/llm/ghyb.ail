@@ -451,7 +451,8 @@ fn hyb_mats(l Layer) List[QLin]
 pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
     if why := nonempty(hyb_why(m0))
         return Fail(msg: why)
-    m := hyb_model(m0)
+    mut m := hyb_model(m0)
+    m.cfg.kv32 = hyb_kv_wide(m, maxn)
     c := m.cfg
     t0 := time.now_ms()
     dev := gpu.open() else err
@@ -459,7 +460,12 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
     if not dev.msl_simd()
         return Fail(msg: "{dev.name()} has no SIMD groups of 32 lanes for its kernels")
     # A diffusion model's pass is its whole text.
-    tm := if c.noncausal then maxn else hyb_int("AIL_LLM_HYB_PASS", if nv_on(dev) then KNV_PASS else HYB_PASS).max(1).min(2048)
+    tm := if c.noncausal then maxn else hyb_int(
+        "AIL_LLM_HYB_PASS",
+        if nv_on(dev) then KNV_PASS else HYB_PASS,
+    )
+        .max(1)
+        .min(2048)
     metal := not dev.spirv()
     rwkv := has_rwkv(m)
     atts := not rwkv and m.layers.any(|l| hyb_heads(m, l))
@@ -468,6 +474,8 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
     for l in m.layers
         if a := l.mla
             mla = mla.max(if a.nh > 0 then mla_wide(a) else 0)
+    # Bytes of a number of the keys and values.
+    kvb := if c.kv32 then 4 else 2
     mut nkv := if mla > 0 then 1 else c.n_kv
     if mla == 0 and m.layers.any(|l| has_vheads(l))
         nkv = 1
@@ -475,7 +483,8 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
             nkv = nkv.max(hyb_nkv(c, l))
     hd := if mla > 0 then mla else c.hd
     nq := c.n_heads / nkv.max(1)
-    att := if metal and nq >= 2 and nq <= 4 then 16 else 0
+    # The fragments of Metal's walk are halves (`Q35_FL_MSL`).
+    att := if metal and not c.kv32 and nq >= 2 and nq <= 4 then 16 else 0
     mut mats := [m.head]
     if r := m.rwkv
         mats.extend(hyb_rwkv_mats(r))
@@ -520,10 +529,11 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
         nkv,
         hd,
         if gates then "(1.0f + exp(-(g)))" else "1.0f",
+        hyb_kv_defs(c.kv32),
     )? else none
     if atts and mla == 0
         gate := if gates then "(1.0f + exp(-(g)))" else "1.0f"
-        open := "#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ {nq}\n#define Q35_GATE(g) {gate}\n#define Q35_OT float\n#define Q35_OT4 float4\n"
+        open := "{q35_kv_defs(c.kv32)}#define Q35_NQ {nq}\n#define Q35_GATE(g) {gate}\n#define Q35_OT float\n#define Q35_OT4 float4\n"
         if att > 0
             alib := dev.library("{open}#define Q35_ATT {att}\n#define Q35_HP {c.hd / 32}\n{Q35_ATTN_MSL}") else err
                 return hyb_fail(err)
@@ -600,7 +610,7 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
             if u := y.up
                 ffn = ffn.max(u.rows)
             if o.layers[li].att != none
-                n := (2 * maxn * nkv * hd + 3) / 4
+                n := (kvb * maxn * nkv * hd + 3) / 4
                 kv.at[li] = DevState(gdn: false, s0: hyb_zeros(dev, n)?, s1: hyb_zeros(dev, n)?)
             layers.push(y)
             continue
@@ -615,7 +625,7 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
                 y.rec = hyb_nemo_state(dev, g)?
             else
                 y.qkv = kmat(dev, m, [l.q, l.k, l.v], how)?
-                n := (2 * maxn * nkv * hd + 3) / 4
+                n := (kvb * maxn * nkv * hd + 3) / 4
                 kv.at[li] = DevState(gdn: false, s0: hyb_zeros(dev, n)?, s1: hyb_zeros(dev, n)?)
                 if d := dsa_of(m)
                     kv.at[m.layers.len() + li] = hyb_dsa_keys(
@@ -720,6 +730,7 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
                         if l.swa then c.swa else 0,
                         tm,
                         nv: knv_wide(kp.nv, a.nh * mla),
+                        kv32: c.kv32,
                     )?
                 w := hyb_mla(dev, m, a, how, l.sinks, mla, latt[key])?
                 if d := dsa_of(m)
@@ -751,7 +762,7 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
             if hyb_attx_needs(m, l)
                 y.heads = hyb_att_heads(dev, c, l)?
         if hyb_heads(m, l) and (if a := l.mla then a.src < 0 else true)
-            n := (2 * maxn * nkv * hd + 3) / 4
+            n := (kvb * maxn * nkv * hd + 3) / 4
             kv.at[li] = DevState(gdn: false, s0: hyb_own(dev, n)?, s1: hyb_own(dev, n)?)
             if d := m.mal
                 kv.at[m.layers.len() + li] = hyb_dsa_keys(
@@ -881,8 +892,9 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
             c.swa,
             tm,
             nv: kp.nv,
+            kv32: c.kv32,
         )? else none,
-        flat: if atts and mla == 0 and kp.nv != none and not c.noncausal then gem_att(
+        flat: if atts and mla == 0 and kp.nv != none and not c.noncausal and not c.kv32 then gem_att(
             dev,
             c.hd,
             c.n_heads,
@@ -984,7 +996,7 @@ fn hyb_kernels(dev gpu.Device, m Model, qg int) Map[str, gpu.Pipeline] ! Fail
     if d := m.quark
         taps = hyb_quark_taps(d)
     mut ps := Map[str, gpu.Pipeline]()
-    lib := dev.library("#define HY_QG {qg}\n#define HY_QK {if hyb_qk_odd(m) then 1 else 0}\n{hyb_msl(k, p, q, taps)}") else err
+    lib := dev.library("{hyb_kv_defs(m.cfg.kv32)}#define HY_QG {qg}\n#define HY_QK {if hyb_qk_odd(m) then 1 else 0}\n{hyb_msl(k, p, q, taps)}") else err
         return hyb_fail(err)
     for e in HYB_KERNELS
         ps[e] = lib.pipeline(dev, "hyb_{e}") else err
@@ -995,7 +1007,7 @@ fn hyb_kernels(dev gpu.Device, m Model, qg int) Map[str, gpu.Pipeline] ! Fail
         ps["pick"] = plib.pipeline(dev, "hyb_pick") else err
             return hyb_fail(err)
     if m.layers.any(|l| has_mla(l))
-        alib := dev.library(HYB_MLA_MSL) else err
+        alib := dev.library("{hyb_kv_defs(m.cfg.kv32)}{HYB_MLA_MSL}") else err
             return hyb_fail(err)
         for e in HYB_MLA_KERNELS
             ps[e] = alib.pipeline(dev, "hyb_{e}") else err
@@ -1128,7 +1140,7 @@ fn q_rows(q QLin, r0 int, n int) QLin
 
 ## Bytes of an attention layer's keys of `n` positions.
 fn HybDev.keys_size(self, n int) int
-    2 * n * self.nkv * self.hd
+    (if self.cfg.kv32 then 4 else 2) * n * self.nkv * self.hd
 
 fn HybDev.states(self) List[DevState]
     mut out := List[DevState]()
@@ -2078,8 +2090,13 @@ HYB_MSL := """
     // side in the rows, as llama.cpp's order has them, put in halves), the queries to qo, the keys and values to the caches. A
     // threadgroup of hd threads a head and token: nh query heads, then nkv of keys and values. HY_QG > 0: each query head's row is
     // followed by its output's gates, which go to qo from number HY_QG on.
+    #ifndef HY_KV
+    #define HY_KV half
+    #define HY_KV4 half4
+    #endif
+
     kernel void hyb_prep(device const float *raw [[buffer(0)]], device const float *qk [[buffer(1)]], device const float *inv [[buffer(2)]],
-        device float *qo [[buffer(3)]], device half *kc [[buffer(4)]], device half *vc [[buffer(5)]], constant int &rs [[buffer(6)]],
+        device float *qo [[buffer(3)]], device HY_KV *kc [[buffer(4)]], device HY_KV *vc [[buffer(5)]], constant int &rs [[buffer(6)]],
         constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &hd [[buffer(9)]], constant int &pos0 [[buffer(10)]],
         constant int &normed [[buffer(11)]], constant int &rot [[buffer(12)]], constant int &epsb [[buffer(13)]],
         constant int &nr [[buffer(14)]], constant int &vd [[buffer(15)]], constant int &magb [[buffer(16)]], uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]],
@@ -2169,8 +2186,8 @@ HYB_MSL := """
     #endif
         } else \{
             long at = (long(pos0 + tt) * long(nkv) + long(g - nh)) * long(hd) + long(t);
-            kc[at] = half(y);
-            vc[at] = int(t) < vd ? half(raw[long(tt) * long(rs) + long(vo * hd + (g - nh) * vd) + long(t)]) : 0.0h;
+            kc[at] = HY_KV(y);
+            vc[at] = int(t) < vd ? HY_KV(raw[long(tt) * long(rs) + long(vo * hd + (g - nh) * vd) + long(t)]) : HY_KV(0.0f);
         }
     }
 

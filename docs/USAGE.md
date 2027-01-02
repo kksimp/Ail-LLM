@@ -2683,7 +2683,9 @@ outputs, its bias by distance and the messages between the passes of a loop. The
   which looks its earlier passes up in a memory (`src/llm/ghyb_met.ail`).
 
 What a layer has follows from the file. The recurrent states are in single precision and read and
-written once a pass, the keys and values in half (in single in Inkling 2's looped form, whose passes add half's errors up, and the keys that an indexer scores); the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
+written once a pass, the keys and values in half (in single in Inkling 2's looped form, whose passes add half's errors up, and the keys that an indexer scores).
+Kinds with an indexer or a mix over depth (DeepSeek 3.2, GLM 5, Hy 4, MiniMax-M3, Kimi K3) keep keys, values and the latent's matrices in single
+where 8,192 positions of them fit in 1 GiB or an eighth of the file (`src/llm/ghyb_kv.ail`; `AIL_LLM_HYB_KV=f16` or `f32` chooses); the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`) and
 biased matrices beside recurrent layers stay on the CPU, which says why. It needs SIMD groups of 32 lanes and heads

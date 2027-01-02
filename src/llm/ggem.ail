@@ -208,26 +208,44 @@ fn gem_small(dev gpu.Device, m Model, q QLin, kp KProd) KMat ! Fail
     KMat(parts: [KPart(w: w, fmt: std_fmt(FMT_BF16), rows: q.rows)], rows: q.rows, cols: q.cols)
 
 ## The attention's kernels for heads of `hd`, `nq` queries a key head and a window of `win`.
-fn gem_att(dev gpu.Device, hd int, nh int, nq int, win int, tm int, nv KNv? = none) GemAtt ! Fail
+## The fast tiles of `nv` take keys and values in halves only, `kv32` has them in single precision.
+fn gem_att(
+    dev gpu.Device,
+    hd int,
+    nh int,
+    nq int,
+    win int,
+    tm int,
+    nv KNv? = none,
+    kv32 bool = false,
+) GemAtt ! Fail
     metal := not dev.spirv()
     # 32 numbers of queries and as many of sums a lane.
     most := nq.min((1024 / hd).max(1))
     n := if nq % 4 == 0 and most >= 4 then 4 elif nq % 2 == 0 and most >= 2 then 2 else 1
     vec := if n == 1 then "float" else "float{n}"
-    lib := dev.library("#define GA_V {vec}\n#define GA_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define GA_NQ {n}\n#define GA_HP {hd / 32}\n#define GA_N {GEM_ATT}\n#define GA_WIN {win}\n{GEM_ATT_MSL}") else err
+    lib := dev.library("{hyb_kv_defs(kv32)}#define GA_V {vec}\n#define GA_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define GA_NQ {n}\n#define GA_HP {hd / 32}\n#define GA_N {GEM_ATT}\n#define GA_WIN {win}\n{GEM_ATT_MSL}") else err
         return hyb_fail(err)
     one := lib.pipeline(dev, "gem_attn") else err
         return hyb_fail(err)
     # The fragments of the flash walk stay in registers, which hold heads of 256 at most.
-    fl := metal and hd <= 256
-    open := "#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ {nq}\n#define Q35_GATE(g) 1.0f\n#define Q35_OT float\n#define Q35_OT4 float4\n#define Q35_WIN {win}\n"
+    fl := metal and hd <= 256 and not kv32
+    open := "{q35_kv_defs(kv32)}#define Q35_NQ {nq}\n#define Q35_GATE(g) 1.0f\n#define Q35_OT float\n#define Q35_OT4 float4\n#define Q35_WIN {win}\n"
     plib := dev.library("{open}#define Q35_T8 {tm}\n#define FL_D {hd}\n{if fl then Q35_FL_MSL else Q35_PASS_ATT_MSL}") else err
         return hyb_fail(err)
     pass := plib.pipeline(dev, if fl then "q35_attn_fl" else "q35_attn_pass") else err
         return hyb_fail(err)
-    attp := if nv != none then hyb_attp(dev, nh, nh / nq, hd, "1.0f", win: win)? else none
-    mut tiles := nv
-    if v := nv
+    attp := if nv != none then hyb_attp(
+        dev,
+        nh,
+        nh / nq,
+        hd,
+        "1.0f",
+        hyb_kv_defs(kv32),
+        win: win,
+    )? else none
+    mut tiles := if kv32 then none else nv
+    if v := tiles
         if not v.att_open(hd, win)?
             tiles = none
     GemAtt(one: one, nq: n, pass: pass, fl: fl, win: win, nv: tiles, attp: attp)
@@ -951,7 +969,12 @@ GEM_ATT_MSL := """
     using namespace metal;
     #endif
 
-    kernel void gem_attn(device const float *q [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+    #ifndef HY_KV
+    #define HY_KV half
+    #define HY_KV4 half4
+    #endif
+
+    kernel void gem_attn(device const float *q [[buffer(0)]], device const HY_KV *kc [[buffer(1)]], device const HY_KV *vc [[buffer(2)]],
         device float *out [[buffer(3)]], constant int &pos [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]],
         constant int &hd [[buffer(7)]], constant int &scaleb [[buffer(8)]], uint gid [[threadgroup_position_in_grid]],
         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
@@ -976,8 +999,8 @@ GEM_ATT_MSL := """
             bool in = p0 + int(sg) <= pos;
             int p = in ? p0 + int(sg) : pos;
             long at = long(p) * w + long(kh * hd + int(lane));
-            device const half *k = kc + at;
-            device const half *v = vc + at;
+            device const HY_KV *k = kc + at;
+            device const HY_KV *v = vc + at;
             GA_V d = GA_V(0.0f);
             for (int r = 0; r < GA_HP; r++) d += qv[r] * float(k[32 * r]);
             d = simd_sum(d);
