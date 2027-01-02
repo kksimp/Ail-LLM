@@ -2638,7 +2638,7 @@ of four, up to 8 greedy tokens are made in one run without the host, and a promp
 to 1,536 tokens.
 
 - It takes models with RMSNorm and a gated feed-forward (Llama, Mistral, Qwen 2 and 3, SmolLM, Gemma 2 and 3 with their windows,
-  later norms and soft caps, OLMo 2, Granite, MiniCPM), those with LayerNorms and plain feed-forwards, also both sublayers of one
+  later norms and soft caps, OLMo 2, Granite, MiniCPM, Hunyuan), those with LayerNorms and plain feed-forwards, also both sublayers of one
   input (GPT-2, GPT-NeoX, StarCoder 2, Falcon, StableLM 2), and matrices in Q2_K to Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4, F16 and BF16.
   Q4_0, IQ4_NL and IQ4_XS stay at 4.5 bits a weight on the card.
   With experts too (`src/llm/gnv_moe.ail`): Granite 3.1's, OLMoE's, Qwen 3's, with a shared expert where the file has one, also
