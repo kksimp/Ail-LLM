@@ -13,8 +13,29 @@ struct HybMoe
     up KMat
     down KMat
     sel gpu.Buffer?
+    ## The router's biases, and the products into the experts' latent width and back.
+    bias gpu.Buffer?
+    ldown KMat?
+    lup KMat?
     ## `hyb_pick`'s constants where AIL's pick does not know the router (groups, `sqrt(softplus)`, a bias on the logits); else empty.
     own List[int]
+    ## Experts that AIL's job does not activate: `hyb_xglu`'s kind (0: it does), its limit, and whether the weights are on their inputs.
+    kind int = 0
+    lim float = 0.0
+    before bool = false
+    ## A scale for each expert.
+    sc gpu.Buffer? = none
+    ## Arctic's: the norm of the experts' own input.
+    rn gpu.Buffer? = none
+    ch HybChunks? = none
+
+## GroveMoE's chunk experts (`grove_adj`), and `hyb_chunks`' constants.
+struct HybChunks
+    shape kquant.ExpertShape
+    gate KMat
+    up KMat
+    down KMat
+    consts List[int]
 
 ## The kernels for the experts' formats, and the buffers between the jobs for a pass's tokens.
 struct HybExperts
@@ -23,25 +44,41 @@ struct HybExperts
     ids gpu.Buffer
     wt gpu.Buffer
     a gpu.Buffer
+    ## The latent inputs and sums.
+    li gpu.Buffer
+    lo gpu.Buffer
+    ## A slot's input and its up products, ones for its weight, and the places of its gate and of its up in matrices of both.
+    xs gpu.Buffer
+    ig gpu.Buffer
+    iu gpu.Buffer
+    u gpu.Buffer
+    w1 gpu.Buffer
 
 ## Why the plan cannot run the experts of layer `l`, or "".
 fn hyb_moe_why(m Model, l Layer) str
     if why := nonempty(std_moe_why(m.cfg, l, own: true))
         return "{why} not in the plan"
     if mo := l.moe
-        if mo.router_raw or not mo.res_norm.is_empty() or not mo.exp_scale.is_empty()
-            return "a router of the layer's input and experts' scales are not in the plan"
+        if mo.router_raw and mo.lat.is_empty()
+            return "a router of the layer's input is not in the plan"
         if mo.dpad != 0
             or not mo.xo.is_empty()
             or mo.xin != none
             or mo.xdn != none
             or mo.shdn != none
             return "the experts are not as a GGUF file has them"
-        if not mo.router.bias.is_empty() or [
-            mo.gate,
-            mo.up,
-            mo.down,
-        ].concat(mo.sh).any(|q| not q.bias.is_empty())
+        bare := mo.act == MOE_RELU_SQR or mo.act == MOE_RELU_SAT
+        if mo.ungated != bare or hyb_moe_sh(mo).len() == 3 and bare
+            return "the experts' activation is not the plan's"
+        slots := mo.weight_before or mo.clamp > 0.0 or mo.act == MOE_RELU_SAT
+        if slots and (mo.gstride % mo.ffn != 0 or mo.goff % mo.ffn != 0 or mo.uoff % mo.ffn != 0)
+            return "such experts in one matrix are not in the plan"
+        if mo.res_norm.is_empty() != mo.dense.is_empty()
+            or not mo.dense.is_empty() and not hyb_sh_of(mo).is_empty()
+            return "a dense MLP and a shared expert are not in the plan"
+        if not mo.ch.is_empty() and (mo.ch_ffn % 32 != 0 or mo.act != MOE_SILU)
+            return "these chunk experts are not in the plan"
+        if [mo.gate, mo.up, mo.down].concat(mo.lat).any(|q| not q.bias.is_empty())
             return "a matrix has a bias"
         if mo.router.q.is_empty() and mo.router.dtype != "F32" and mo.router.dtype != "F16"
             return "a router in {mo.router.dtype}"
@@ -50,10 +87,20 @@ fn hyb_moe_why(m Model, l Layer) str
 ## The matrices of layer `l` that run as single products: its router's, and its shared expert's.
 fn hyb_moe_mats(l Layer) List[QLin]
     if mo := l.moe
-        return mo.router.q.concat(mo.sh)
+        return mo.router.q.concat(hyb_moe_sh(mo)).concat(mo.lat)
     []
 
-## The formats of the routers of `m` that are not matrices of the file's blocks.
+## The MLP beside the experts of `mo`, shared expert or dense: gate, up and down, or up and down.
+fn hyb_moe_sh(mo Moe) List[QLin]
+    if not mo.dense.is_empty()
+        return mo.dense
+    hyb_sh_of(mo)
+
+fn hyb_sh_of(mo Moe) List[QLin]
+    sh := if mo.lat_sh.is_empty() then mo.sh else mo.lat_sh
+    if mo.sh_ungated and sh.len() == 3 then sh[1..] else sh
+
+## The formats of the matrices beside the experts of `m` that stay in the file's blocks (`kp_file`).
 fn hyb_router_fmts(m Model) List[int]
     mut out := List[int]()
     for l in m.layers
@@ -61,6 +108,7 @@ fn hyb_router_fmts(m Model) List[int]
             if mo := l.moe
                 if mo.router.q.is_empty()
                     out.push(if mo.router.dtype == "F32" then 32 else 16)
+                out.extend([std_fmt(q.fmt) for q in mo.router.q.concat(mo.lat)])
     out
 
 ## The experts of `l` on the device; none for a layer without.
@@ -83,13 +131,13 @@ fn hyb_moe(dev gpu.Device, m Model, l Layer) HybMoe? ! Fail
         shape: kquant.ExpertShape(
             n: mo.n,
             used: mo.used,
-            dim: m.cfg.dim,
+            dim: mo.dim,
             ffn: mo.ffn,
             gating: if mo.gating == GATE_SOFTMAX then 0 elif mo.gating == GATE_SIGMOID then 1 else 2,
             norm: mo.norm,
             scale: if mo.scale == 0.0 then 1.0 else mo.scale,
-            # By MOE_SILU, MOE_OAI, MOE_RELU and MOE_GELU.
-            act: [0, 5, 4, 1][mo.act],
+            # By MOE_SILU, MOE_OAI, MOE_RELU, MOE_GELU and MOE_RELU_SQR, whose gate is its up.
+            act: [0, 5, 4, 1, 4, 4][mo.act],
             stride: mo.gstride,
             goff: mo.goff,
             uoff: mo.uoff,
@@ -98,7 +146,17 @@ fn hyb_moe(dev gpu.Device, m Model, l Layer) HybMoe? ! Fail
         gate: gate,
         up: if mo.up.woff == mo.gate.woff then gate else kmat(dev, m, [mo.up], kp_file())?,
         down: kmat(dev, m, [mo.down], kp_file())?,
+        # A router in a quantized format has its biases in the matrix.
+        bias: hyb_floats(dev, if r.q.is_empty() then r.bias else r.q[0].bias)?,
+        ldown: if mo.lat.is_empty() then none else kmat(dev, m, [mo.lat[0]], kp_file())?,
+        lup: if mo.lat.is_empty() then none else kmat(dev, m, [mo.lat[1]], kp_file())?,
         sel: if mo.sel_bias.is_empty() then none else fbuf(dev, mo.sel_bias)?,
+        kind: if mo.act == MOE_RELU_SAT then HYB_SAT elif mo.clamp > 0.0 then (if mo.clamp_gate then HYB_CLAMP_IN else HYB_CLAMP_OUT) else 0,
+        lim: mo.clamp,
+        before: mo.weight_before,
+        sc: hyb_floats(dev, mo.exp_scale)?,
+        rn: hyb_floats(dev, mo.res_norm)?,
+        ch: hyb_chunks(dev, m, mo)?,
         own: if mo.gating != GATE_SQRT_SOFTPLUS and not mo.sel_logits and mo.groups < 2 then [] else [
             mo.n,
             mo.used,
@@ -112,6 +170,29 @@ fn hyb_moe(dev gpu.Device, m Model, l Layer) HybMoe? ! Fail
         ],
     )
 
+fn hyb_chunks(dev gpu.Device, m Model, mo Moe) HybChunks? ! Fail
+    if mo.ch.len() != 3
+        return none
+    k := mo.used.min(mo.ch_n)
+    HybChunks(
+        shape: kquant.ExpertShape(
+            n: mo.ch_n,
+            used: k,
+            dim: mo.dim,
+            ffn: mo.ch_ffn,
+            stride: mo.ch_ffn,
+        ),
+        gate: kmat(dev, m, [mo.ch[0]], kp_file())?,
+        up: kmat(dev, m, [mo.ch[1]], kp_file())?,
+        down: kmat(dev, m, [mo.ch[2]], kp_file())?,
+        consts: [
+            mo.n,
+            k,
+            mo.ch_group,
+            fbits((if mo.scale == 0.0 then 1.0 else mo.scale) * mo.ch_scale),
+        ],
+    )
+
 ## What the experts `ms` need for passes of `tm` tokens; none without experts.
 fn hyb_experts(dev gpu.Device, ms List[HybMoe], dim int, tm int) HybExperts? ! Fail
     if ms.is_empty()
@@ -120,13 +201,23 @@ fn hyb_experts(dev gpu.Device, ms List[HybMoe], dim int, tm int) HybExperts? ! F
     mut n := 1
     mut used := 1
     mut wide := 1
+    mut lat := 1
+    mut slots := 0
     for e in ms
-        for q in [e.gate, e.down]
+        mut qs := [e.gate, e.down]
+        if e.kind > 0 or e.before
+            slots = slots.max(e.shape.used * e.shape.dim)
+            qs.push(e.up)
+        if c := e.ch
+            wide = wide.max(c.shape.used * c.shape.ffn)
+            qs.extend([c.gate, c.down])
+        for q in qs
             if not fmts.contains(q.parts[0].fmt)
                 fmts.push(q.parts[0].fmt)
         n = n.max(e.shape.n)
         used = used.max(e.shape.used)
         wide = wide.max(e.shape.used * e.shape.ffn)
+        lat = lat.max(if e.lup == none then 1 else e.shape.dim)
     ks := kquant.open_experts(dev, fmts) else err
         return hyb_fail(err)
     HybExperts(
@@ -135,12 +226,30 @@ fn hyb_experts(dev gpu.Device, ms List[HybMoe], dim int, tm int) HybExperts? ! F
         ids: hyb_zeros(dev, tm * used)?,
         wt: hyb_zeros(dev, tm * used)?,
         a: hyb_zeros(dev, tm * wide)?,
+        li: hyb_zeros(dev, tm * lat)?,
+        lo: hyb_zeros(dev, tm * lat)?,
+        xs: hyb_zeros(dev, tm * slots)?,
+        ig: hyb_zeros(dev, tm * used)?,
+        iu: hyb_zeros(dev, tm * used)?,
+        u: hyb_zeros(dev, if slots > 0 then tm * wide else 1)?,
+        w1: fbuf(dev, [1.0 for _i in 0..(if slots > 0 then tm * used else 1)])?,
     )
 
-## The experts of `nt` tokens whose normed inputs `h` holds, into the residual.
-fn HybDev.moe_jobs(self, w HybMoe, b HybExperts, nt int, mut js HybJobs)
+## The experts of `nt` tokens whose normed inputs `h` (or `from`) holds, times `scale`, into the residual; with `keep` left in `y`.
+fn HybDev.moe_jobs(
+    self,
+    w HybMoe,
+    b HybExperts,
+    nt int,
+    mut js HybJobs,
+    scale float = 1.0,
+    keep bool = false,
+    from gpu.Buffer? = none,
+)
     e := w.shape
-    js.add("router", self.kp.prod(w.router, self.h, 0, b.lg, e.n, nt, false, false))
+    h := from else self.h
+    js.add("router", self.kp.prod(w.router, h, 0, b.lg, e.n, nt, false, false))
+    self.biased(b.lg, w.bias, e.n, nt, mut js)
     js.add("pick", [
         if w.own.is_empty() then b.ks.pick_job(e, b.lg, w.sel else self.ones, w.sel != none, b.ids, b.wt, nt) else self.each(
             "pick",
@@ -149,14 +258,100 @@ fn HybDev.moe_jobs(self, w HybMoe, b HybExperts, nt int, mut js HybJobs)
             nt,
         ),
     ])
+    if s := w.sc
+        js.add("pick", [self.each("wscale", [b.wt, b.ids, s], [], nt * e.used)])
     g := w.gate.parts[0]
     d := w.down.parts[0]
     no := self.ones
-    js.add("experts", [
-        b.ks.gu_job(e, g.fmt, g.w, w.up.parts[0].w, self.h, b.ids, b.a, no, no, false, nt),
-        b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, self.y, no, false, nt),
-    ])
-    js.hold(self.join(nt))
+    mut xi := h
+    mut xo := self.y
+    if q := w.ldown
+        js.add("experts in", self.kp.prod(q, h, 0, b.li, e.dim, nt, false, false))
+        xi = b.li
+        xo = b.lo
+    if w.kind > 0 or w.before
+        # A slot a token of its own: its input, the gate's and the up's products (a down product by one expert each), the activation.
+        k := nt * e.used
+        one := kquant.ExpertShape(n: e.n, used: 1, dim: e.ffn, ffn: e.dim, stride: e.ffn)
+        u := w.up.parts[0]
+        both := e.stride != e.ffn
+        if both
+            # A matrix of both is one of gates and ups by turns, each as an expert of its own.
+            for p in [(b.ig, e.goff), (b.iu, e.uoff)]
+                js.add("experts", [self.each(
+                    "ids",
+                    [b.ids, p.0],
+                    [e.stride / e.ffn, p.1 / e.ffn],
+                    k,
+                )])
+        js.add("experts", [
+            self.each(
+                "slots",
+                [xi, b.wt, b.xs],
+                [e.dim, e.used, if w.before then 1 else 0],
+                k * e.dim,
+            ),
+            b.ks.down_job(
+                one,
+                g.fmt,
+                g.w,
+                b.xs,
+                if both then b.ig else b.ids,
+                b.w1,
+                b.a,
+                no,
+                false,
+                k,
+            ),
+            b.ks.down_job(
+                one,
+                u.fmt,
+                u.w,
+                b.xs,
+                if both then b.iu else b.ids,
+                b.w1,
+                b.u,
+                no,
+                false,
+                k,
+            ),
+            self.each(
+                "xglu",
+                [b.a, b.u],
+                [if w.kind > 0 then w.kind else e.act, fbits(w.lim)],
+                k * e.ffn,
+            ),
+            b.ks.down_job(
+                e,
+                d.fmt,
+                d.w,
+                b.a,
+                b.ids,
+                if w.before then b.w1 else b.wt,
+                xo,
+                no,
+                false,
+                nt,
+            ),
+        ])
+    else
+        js.add("experts", [
+            b.ks.gu_job(e, g.fmt, g.w, w.up.parts[0].w, xi, b.ids, b.a, no, no, false, nt),
+            b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, xo, no, false, nt),
+        ])
+    if c := w.ch
+        cg := c.gate.parts[0]
+        cd := c.down.parts[0]
+        js.add("experts", [
+            self.each("chunks", [b.lg, b.ids, b.wt], c.consts, nt),
+            b.ks.gu_job(c.shape, cg.fmt, cg.w, c.up.parts[0].w, xi, b.ids, b.a, no, no, false, nt),
+            b.ks.down_job(c.shape, cd.fmt, cd.w, b.a, b.ids, b.wt, self.o2, no, false, nt),
+            self.each("add", [xo, self.o2], [fbits(1.0)], nt * e.dim),
+        ])
+    if q := w.lup
+        js.add("experts out", self.kp.prod(q, b.lo, 0, self.y, self.dim, nt, false, false))
+    if not keep
+        self.join_by(scale, nt, mut js)
 
 ## A token's experts as the CPU picks them (`moe_pick`), for the routers AIL's pick does not know.
 HYB_PICK_MSL := """
@@ -295,3 +490,92 @@ HYB_PICK_MSL := """
                     (gw[t * 6 + k] - ws[k]).abs() < 1e-5,
                     "router {c}: {gw[t * 6 + k]} for {ws[k]}",
                 )
+
+## `m` with more matrices of the sizes `sizes` (rows, columns), random in single precision.
+fn hyb_more(m0 Model, sizes List[(int, int)])(Model, List[QLin])
+    mut m := m0
+    mut raw := [m.d[i] for i in 0..m.d.len()]
+    mut qs := List[QLin]()
+    for i, n in sizes.enumerate()
+        mut q := m.head
+        q.woff = raw.len()
+        q.rows = n.0
+        q.cols = n.1
+        q.bias = []
+        k := 1.0 / n.1.to_float().sqrt()
+        for v in q35_noise(n.0 * n.1, 31 + i)
+            raw.push_f32_le(v * k)
+        qs.push(q)
+    m.d = bytes.from_list(raw)
+    (m, qs)
+
+## Made-up models whose experts AIL's own job does not run, or not alone.
+fn hyb_expert_models() List[(str, Model)]
+    base, qs := hyb_more(hyb_f32_model(test_model32(128, 2, 4, 2, 128, 96)), [
+        (4, 128),
+        (128, 128),
+        (128, 128),
+        (512, 32),
+        (32, 128),
+        (128, 32),
+        (128, 32),
+        (128, 32),
+        (128, 32),
+    ])
+    plain := Moe(
+        n: 4,
+        used: 2,
+        ffn: 32,
+        dim: 128,
+        router: Router(off: 0, dtype: "F32", rows: 4, cols: 128, q: [qs[0]], bias: []),
+        gate: qs[1],
+        up: qs[2],
+        down: qs[3],
+        gate_dt: "F32",
+        up_dt: "F32",
+        down_dt: "F32",
+        gstride: 32,
+        goff: 0,
+        uoff: 0,
+        gating: GATE_SOFTMAX,
+        norm: true,
+        scale: 0.0,
+        act: MOE_SILU,
+        sel_bias: [],
+        sh: [],
+        sh_inp: [],
+    )
+    mut out := List[(str, Model)]()
+    mut add := List[(str, Moe)]()
+    mut mo := plain
+    mo.weight_before = true
+    add.push(("weights on the input", mo))
+    mo = plain
+    mo.clamp = 0.2
+    add.push(("a limit after the SiLU", mo))
+    mo.clamp_gate = true
+    add.push(("a limit before the SiLU", mo))
+    mo = plain
+    mo.exp_scale = [0.5, 1.5, 2.0, 0.25]
+    add.push(("a scale an expert", mo))
+    mo = plain
+    mo.router.q[0].bias = [0.3, -0.2, 0.1, 0.0]
+    add.push(("a biased router", mo))
+    mo = plain
+    mo.act = MOE_RELU_SQR
+    mo.ungated = true
+    mo.gate = mo.up
+    add.push(("squares without a gate", mo))
+    mo = plain
+    mo.sh = [base.layers[0].gate, base.layers[0].up, base.layers[0].down]
+    mo.sh_scale = 0.5
+    add.push(("the mean with a shared expert", mo))
+    for a in add
+        mut m := base
+        m.cfg.clamp_kqv = 1000.0
+        m.layers[1].moe = a.1
+        out.push((a.0, m))
+    out
+
+@needs(fs) @test fn experts_give_the_cpus_logits()
+    hyb_like_the_cpu(hyb_expert_models())

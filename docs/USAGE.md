@@ -90,7 +90,8 @@ A prompt on the command line and `serve` start each model with the fastest setti
 |---|---|---|
 | Mac | Qwen 3.5, an MLX directory | `--gpu-token q35` |
 | Mac | Dory 2.0 | `--gpu-token dory` |
-| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2, Nemotron-H, MiniCPM3, LFM3, Spark-X 2.5, Nanbeige 4, K2-Horizon without gates, GGUF files of Qwen 3.5, its experts and Qwen3-Next, and the decoders named [there](#recurrent-and-hybrid-models-on-the-gpu) | the CPU until the GPU's times are in; `--gpu-token hyb` or `AIL_LLM_AUTO_HYB=1` runs them on the GPU |
+| Mac | LFM2 without experts, GGUF files of Qwen 3.5 without experts | `--gpu-token hyb` |
+| Mac | RWKV 6 and 7, Mamba, Mamba-2, Granite 4.0 H, Falcon-H1, LFM2 with experts, Nemotron-H, MiniCPM3, LFM3, Spark-X 2.5, Nanbeige 4, K2-Horizon without gates, GGUF files of Qwen 3.5 with experts and of Qwen3-Next, and the decoders named [there](#recurrent-and-hybrid-models-on-the-gpu) | the CPU until the GPU's times are in; `--gpu-token hyb` or `AIL_LLM_AUTO_HYB=1` runs them on the GPU |
 | Mac | Gemma 4 without experts (E2B, E4B), Gemma 3n | the same, with `--gpu-token gem` |
 | Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | mixtures of experts | the CPU, which generates more than twice as fast as the GPU forms ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
@@ -2655,11 +2656,13 @@ Nemotron-H, RWKV 6, RWKV 7 and ARWKV 7, and the latent attention of DeepSeek 2 a
 from `stdh`'s own plan (`src/llm/ghyb_attx.ail`, `src/llm/ghyb_opts.ail`): a sink a head, capped scores, windows in chunks, ALiBi, head counts a
 layer, clamped queries, keys and values, norms of them after the rotation or with a head's own weights, biased and weightless LayerNorms, ReLU and
 GELU MLPs. So Hunyuan, Maincoder, OLMo, OpenELM, MPT, DeciLM, Chameleon, DBRX, Ling 2, Flint, Laguna, MiMo 2, Muse Glimmer and SenseNova U1
-run there. What a layer has follows from the file. The recurrent states are in single precision and read and
+run there, and so do mixtures whose experts are of their own kind (`src/llm/ghyb_moe.ail`): with a bias on the router's logits, a limit on the
+gate, experts without a gate, in a latent width or in chunks, each scaled, or beside a dense MLP (Grok 2, Arctic, Llama 4, Cohere 2 MoE, Phi 3.5
+MoE, GroveMoE, Maion-Coder, Step 3.5, Nemotron-H with experts). What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, and
-biased matrices beside experts or recurrent layers stay on the CPU, which says why. It needs SIMD groups of 32 lanes and heads
+biased matrices beside recurrent layers stay on the CPU, which says why. It needs SIMD groups of 32 lanes and heads
 of 32, 64, 128 or 256 numbers.
 
 `AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
