@@ -23,7 +23,8 @@
 # `"guide_all": true` guides a chat's whole answer, not only its code blocks). The answer is a
 # line {"id": 1, "token": "PIECE"} per piece of text as it is generated, then
 # {"id": 1, "done": true, "text", "ids", "finish", "prompt_tokens",
-# "reused_tokens", "drafted_tokens", "accepted_tokens", "memo_tokens", "ms_first", "ms_total"}, or {"id": 1, "error": "..."}.
+# "reused_tokens", "drafted_tokens", "accepted_tokens", "memo_tokens", "ms_first", "ms_total"}, or {"id": 1, "error": "..."}
+# (also where a damaged model file gives no usable scores).
 # `"messages": [{"role", "content"}..]` instead of `"prompt"` is a chat: the
 # prompt is the model's chat template over them, with the assistant's turn
 # opened; `"think": false` turns thinking off (`--no-think`) and `"prefill":
@@ -381,6 +382,18 @@ fn chat_prompt(mut e llm.Engine, j Json, no_think bool) str ! Fail
     chat := llm.chat_of_json(j, no_think)?
     llm.render_chat_with(tpl, chat.0, chat.1)?
 
+## Whether `c` ended because the model's scores were none (`Finish.Damaged`):
+## the request is then answered with an error, and the server goes on.
+fn is_damaged(c llm.Completion) bool
+    c.gen.finish == Damaged
+
+fn damaged_text() str
+    "the model gave no usable scores: {llm.DAMAGED}"
+
+## The line that ends a request answered over standard output.
+fn done_line(id Json, c llm.Completion) str
+    if is_damaged(c) then error_json(id, damaged_text()) else done_json(id, c).to_text()
+
 ## The final line of a request answered over standard output.
 fn done_json(id Json, c llm.Completion) Json
     mut r := Json.Obj([])
@@ -444,7 +457,7 @@ fn serve_line(mut e llm.Engine, line str, f Flags, link List[llm.Shared])
         for gl in llm.gate_report(st)[0..1]
             io.eprint(gl)
         _ := stream(idt, gc.gen.text.to_bytes(), "")
-        send(done_json(id, gc).to_text())
+        send(done_line(id, gc))
         return
     # `--gpu-token` decodes on the device, which has no guided loop: unguided.
     guide_job := if e.model.dtok == none then job.guide else none
@@ -455,10 +468,10 @@ fn serve_line(mut e llm.Engine, line str, f Flags, link List[llm.Shared])
         gc := e.complete_guided(job.ids, gs.0, go, mut st, |piece| stream(idt, piece, cancel))
         for gl in llm.guide_report(st, gc.gen.ids.len())[0..1]
             io.eprint(gl)
-        send(done_json(id, gc).to_text())
+        send(done_line(id, gc))
         return
     c := e.complete_linked(job.ids, job.opts, |piece| stream(idt, piece, cancel), link)
-    send(done_json(id, c).to_text())
+    send(done_line(id, c))
 
 ## Removes `path`; a file already gone is no error here.
 fn forget(path str)
@@ -560,13 +573,31 @@ fn json_response(status int, j Json) net.Response
     net.Response(status: status, headers: {"content-type": "application/json"}, body: j.to_text())
 
 fn http_error(status int, msg str) net.Response
+    json_response(status, error_obj(status, msg))
+
+## The error member of an answer, also an event's of a stream that is open.
+fn error_obj(status int, msg str) Json
     mut err := Json.Obj([])
     err.set("message", Json.Str(msg))
-    err.set("type", Json.Str(if status == 404 then "not_found_error" else "invalid_request_error"))
+    kind := if status == 404
+        "not_found_error"
+    elif status >= 500
+        "server_error"
+    else
+        "invalid_request_error"
+    err.set("type", Json.Str(kind))
     err.set("code", num(status))
     mut r := Json.Obj([])
     r.set("error", err)
-    json_response(status, r)
+    r
+
+## The last events of a stream that ends with no usable scores.
+fn damaged_events() str
+    "{data_line(error_obj(500, damaged_text()))}data: [DONE]\n\n"
+
+## The answer to a chat, generated whole.
+fn chat_response(e llm.Engine, chat Chat, c llm.Completion) net.Response
+    if is_damaged(c) then http_error(500, damaged_text()) else json_response(200, chat_obj(e, chat, c))
 
 ## A completion request being decoded: the engine's id for it, the exchange
 ## to answer, its events (none or one: `"stream": true`), the request (with
@@ -632,7 +663,7 @@ fn start_completion(
                 ev.push(opened)
             c := e.complete_linked(job.ids, job.opts, drop_text, link)
             if ev.is_empty()
-                out.answer(ex, json_response(200, chat_obj(e, chat[0], c)))
+                out.answer(ex, chat_response(e, chat[0], c))
             else
                 _ := ev[0].write(chat[0].open(), b"")
                 ev[0].out.finish(chat[0].close(e, c, c.gen.text, 0))
@@ -697,11 +728,15 @@ fn send_pieces(mut e llm.Engine, mut pend List[Pending])
 ## The last events of a completion: `tail`, the text not sent yet, with why it
 ## ended, the ids and the usage, then `[DONE]`.
 fn last_event(e llm.Engine, c llm.Completion, tail str, told int, probs int) str
+    if is_damaged(c)
+        return damaged_events()
     lp := probs_json(e.tok, c.gen.probs[told..], if told < c.gen.probs.len() then probs else -1)
     "{data_line(completion_obj(e, c, tail, lp))}data: [DONE]\n\n"
 
 ## The OpenAI-style answer to a completion, generated whole.
 fn completion_json(e llm.Engine, c llm.Completion, probs int) net.Response
+    if is_damaged(c)
+        return http_error(500, damaged_text())
     json_response(200, completion_obj(e, c, c.gen.text, probs_json(e.tok, c.gen.probs, probs)))
 
 fn completion_obj(e llm.Engine, c llm.Completion, text str, lp Json) Json
@@ -802,7 +837,7 @@ fn give_done(mut e llm.Engine, mut pend List[Pending], d llm.Done, out Senders) 
         whole := if p.chat.is_empty()
             completion_json(e, d.c, p.probs)
         else
-            json_response(200, chat_obj(e, p.chat[0], d.c))
+            chat_response(e, p.chat[0], d.c)
         out.answer(p.ex, whole)
         return p
     tail := text_after(d.c.gen.text, p.ev[0].shown)
@@ -868,7 +903,7 @@ fn serve_http(mut e llm.Engine, srv net.Server, f Flags)
 fn give_all(mut e llm.Engine, mut pend List[Pending], done List[llm.Done], ahead int, out Senders)
     for d in done
         if p := give_done(mut e, mut pend, d, out)
-            if ahead > 0 and e.live_count() == 0
+            if ahead > 0 and e.live_count() == 0 and not is_damaged(d.c)
                 e.plan_ahead(accept_ids(e, p.req, p.ids, d.c), ahead)
     send_pieces(mut e, mut pend)
 

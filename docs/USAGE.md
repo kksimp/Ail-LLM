@@ -2961,7 +2961,9 @@ measures K clients, solo against shared).
 
 With `"stream": true` the answer comes as Server-Sent Events, in the OpenAI form: a `data:`
 line with the next piece of `choices[0].text` after each pass, a last one with
-`finish_reason`, `ids` and `usage`, then `data: [DONE]`. A request whose client leaves is
+`finish_reason`, `ids` and `usage`, then `data: [DONE]`. Where a damaged model file gives no usable
+scores, the answer is an error with status 500 (in a stream that is already open, an event with
+`error`, then `data: [DONE]`) and the server goes on. A request whose client leaves is
 stopped at the next piece, and a client that reads nothing for 2 seconds while its socket is
 full is dropped. A client that reads slowly or not at all holds up nobody else: what a stream
 has past its first 16 KB (some 80 tokens), and every other answer longer than that, a task of
@@ -2976,7 +2978,8 @@ One JSON object per line on standard input:
 `"ids": [..]` may replace `"prompt"`. The answer is a line `{"id": 1, "token": "..."}` per
 piece of text as it is generated, then `{"id": 1, "done": true, "text", "ids", "finish",
 "prompt_tokens", "reused_tokens", "ms_first", "ms_total"}`, or `{"id": 1, "error": "..."}`.
-`finish` is `eos`, `stop`, `length` or `cancelled`. The stop rules are those of the command
+`finish` is `eos`, `stop`, `length` or `cancelled`; a model file so damaged that it gives no usable
+scores is answered with `error` (a one-shot command says so and ends with exit code 1). The stop rules are those of the command
 line: `stop` strings, `stop_line` and `stop_block`. Decoding is greedy unless the request
 names `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` or `seed`; the others then
 come from `generation_config.json`; `"sample": true` samples with those defaults alone (the
