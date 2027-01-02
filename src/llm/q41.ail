@@ -12,9 +12,16 @@ use std.env
 # table's row dotted with `k * X` and `X` interleaved (`X` the block sums of
 # the inputs, `k` 8 or 16), read in place (`dot_f16_le`, type.bytes.22).
 # Dequantized rows (`dq_row`) ran about 25 times slower; `AIL_LLM_Q41=rows`
-# keeps them. In the 8-bit mode the file's blocks are read in place instead
-# (`q41_rows8`, AIL's `rows_q4_1` and `rows_q5_1`): the same sum as the copy
-# and table give there, to rounding, at Q4_0's speed.
+# keeps them.
+#
+# A run that starts in the 8-bit mode keeps its copy with one half a block,
+# `8 * d + m` (`q41_aux8`), and its products go the way of Q4_0's and Q5_0's
+# on every path (`q41_fast`, `dq_in`): the calls that take a whole prompt
+# block, then the offset term in single precision (`q41_fast_rows`). On the
+# x86 cloud box (4 threads, a 1.5B, 493 tokens) a Q4_1 prompt went from 76 to
+# 305 tok/s and writing from 24 to 30; Q5_1 from 78 to 105 and from 21 to 26.
+# A run that turns to the 8-bit mode later reads the file's blocks in place
+# (`q41_rows8`, AIL's `rows_q4_1` and `rows_q5_1`): the same sums to rounding.
 
 ## Whether Q4_1 and Q5_1 matrices load with their copies (`AIL_LLM_Q41`).
 pub fn q41_on() bool
@@ -25,8 +32,8 @@ fn is_q41(fmt int) bool
     fmt == FMT_Q4_1 or fmt == FMT_Q5_1
 
 ## Whether `m` is a Q4_1 or Q5_1 matrix the products here take: with its copy
-## and table (`q41_aux`), or in the 8-bit mode, which reads the file's blocks
-## in place (a run that starts in it loads no copy).
+## and table (`q41_aux`), or in the 8-bit mode, which can read the file's blocks
+## in place.
 fn has_q41(m QLin) bool
     is_q41(m.fmt) and (m.aux.len() == 2 or m.act8)
 
@@ -55,10 +62,192 @@ fn q41_rows(d bytes, m QLin, r0 int, r1 int) List[bytes]
         at := m.woff + r * nb * bs
         for g in 0..nb
             b := at + g * bs
-            copy.push_bytes(d[b..b + 2])
-            copy.push_bytes(d[b + 4..b + bs])
-            dm.push_bytes(d[b..b + 4])
+            # Words, not slices: a slice is a copy of its own, and a 1.5B file has 48 million blocks.
+            copy.push_u16_le(d.u16_le(b))
+            if bs == 24
+                copy.push_u32_le(d.u32_le(b + 4))
+            copy.push_u64_le(d.u64_le(b + bs - 16))
+            copy.push_u64_le(d.u64_le(b + bs - 8))
+            dm.push_u32_le(d.u32_le(b))
     [bytes.from_list(copy), bytes.from_list(dm)]
+
+## Whether `m`'s products in the 8-bit mode read its copy made for that mode (`q41_aux8`): Q4_0's or Q5_0's one-pass
+## kernels, which every path of those formats calls (`kfused_n`), plus the offset term (`q41_fast_rows`).
+fn q41_fast(m QLin) bool
+    m.act8 and m.aux.len() == 3 and is_q41(m.fmt)
+
+## Whether `m` is a matrix of the dequantized-row formats (`is_dq`) that the paths of the kernel formats do not take.
+pub fn dq_in(m QLin) bool
+    is_dq(m.fmt) and not q41_fast(m)
+
+## The `aux` for a run that starts in the 8-bit mode: the blocks without `m` (as `q41_aux`), each block's
+## `c = k * d + m` (`k` 8 or 16) as a half, row after row, each row filled up with zeros to whole sixteens (`q41_pad`),
+## and an empty third part that tells the two kinds apart. The copy is as long as the file's blocks but for the filling.
+## Rounding `c` to a half moves a weight by less than `|c| / 2048`, far below the block's step.
+fn q41_aux8(d bytes, m QLin) List[bytes]
+    step := 64
+    n := (m.rows + step - 1) / step
+    parts := [q41_rows_c(d, m, i * step, m.rows.min((i + 1) * step)) par for i in 0..n]
+    [join_copies(parts, 0, "q41-{m.woff}-c"), join_copies(parts, 1, "q41-{m.woff}-o"), b""]
+
+## The numbers of a row of `q41_aux8`'s table for `nb` blocks: whole sixteens, which the single-precision kernels take
+## with no rest.
+fn q41_pad(nb int) int
+    (nb + 15) / 16 * 16
+
+## Rows `r0` to `r1 - 1` of `q41_aux8`'s first two parts.
+fn q41_rows_c(d bytes, m QLin, r0 int, r1 int) List[bytes]
+    nb := m.cols / GBLOCK
+    two := q41_rows(d, m, r0, r1)
+    k := if m.fmt == FMT_Q5_1 then 16.0 else 8.0
+    hs := two[1].f16s_le(0, 2 * nb * (r1 - r0))
+    mut c := List[u8]()
+    c.reserve(2 * q41_pad(nb) * (r1 - r0))
+    for r in 0..r1 - r0
+        for b in 0..nb
+            i := 2 * (r * nb + b)
+            c.push_f16_le(k * hs[i] + hs[i + 1])
+        for _b in nb..q41_pad(nb)
+            c.push_f16_le(0.0)
+    [two[0], bytes.from_list(c)]
+
+## Rows `r0` to `r1 - 1` of `m` (`q41_fast`) against the packed tokens of one or more runs, as `rows_q4_0_s` pushes them
+## (type.bytes.98: run after run, in a run row after row, a row's tokens side by side): the copy's product, then each
+## run's offset term: each row's `c` against each block's sum of the token's inputs, `sx * S - 2 * cx` with `S` the exact
+## sum of the block's integers (`cx` is -0.5 times what the rounding left: `gmid`). `xt`, `sx` and `cx` are all runs' lanes, scales and corrections, `runs` each run's lanes, `panels` each run's
+## `q41_panel` or empty.
+fn q41_fast_rows(
+    mut ys List[float],
+    m QLin,
+    runs List[bytes],
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    panels List[bytes],
+    r0 int,
+    r1 int,
+)
+    nb := m.cols / GBLOCK
+    base := ys.len()
+    if m.fmt == FMT_Q5_1 and m.q8f
+        ys.rows_q5_0_s(m.aux[0], xt, sx, cx, nb, r0, r1)
+    elif m.fmt == FMT_Q5_1
+        ys.rows_q5_0(m.aux[0], xt, sx, cx, nb, r0, r1)
+    elif m.q8f
+        ys.rows_q4_0_s(m.aux[0], xt, sx, cx, nb, r0, r1)
+    else
+        ys.rows_q4_0(m.aux[0], xt, sx, cx, nb, r0, r1)
+    nt := sx.len() / nb
+    rows := r1 - r0
+    pad := q41_pad(nb)
+    mut f := List[float]()
+    mut ck := List[f32]()
+    for g in 0..runs.len()
+        n := nt.min(16 * (g + 1)) - 16 * g
+        o := base + 16 * g * rows
+        at := 16 * g * nb
+        f.clear()
+        if n <= Q41_FEW
+            # Each token's sums against the rows of `c` read in place.
+            h := q41_heads(runs[g], sx, cx, at, nb, n)
+            f.scores32_f16_singles(h, 0, n, m.aux[1], 2 * pad * r0, 2 * pad, pad, rows, 1.0)
+            for t in 0..n
+                for r in 0..rows
+                    ys[o + r * n + t] += f[t * rows + r]
+            continue
+        # Each row's `c` against a panel of the run's tokens: the numbers land as the rows do. The rows are widened and
+        # packed once for all runs.
+        if ck.is_empty()
+            ck.mm32_pack(m.aux[1].f16s_le(2 * pad * r0, pad * rows), 0, rows, pad)
+        if panels.is_empty()
+            f.mm32_panels_packed(ck, 0, rows, pad, q41_panel(runs[g], sx, cx, at, nb, n), 0, n)
+        else
+            f.mm32_panels_packed(ck, 0, rows, pad, panels[g], 0, n)
+        for i in 0..rows * n
+            ys[o + i] += f[i]
+
+## `q41_fast_rows` of one token packed by `gpack`, whose block sums (`GPack.sums`) are made once for all tasks.
+fn q41_token_rows(mut ys List[float], m QLin, p GPack, r0 int, r1 int)
+    if p.sums.is_empty()
+        q41_fast_rows(mut ys, m, [p.xt], p.xt, p.sx, p.cx, [], r0, r1)
+        return
+    nb := m.cols / GBLOCK
+    base := ys.len()
+    if m.fmt == FMT_Q5_1 and m.q8f
+        ys.rows_q5_0_s(m.aux[0], p.xt, p.sx, p.cx, nb, r0, r1)
+    elif m.fmt == FMT_Q5_1
+        ys.rows_q5_0(m.aux[0], p.xt, p.sx, p.cx, nb, r0, r1)
+    elif m.q8f
+        ys.rows_q4_0_s(m.aux[0], p.xt, p.sx, p.cx, nb, r0, r1)
+    else
+        ys.rows_q4_0(m.aux[0], p.xt, p.sx, p.cx, nb, r0, r1)
+    pad := q41_pad(nb)
+    mut f := List[float]()
+    f.scores32_f16_singles(p.sums, 0, 1, m.aux[1], 2 * pad * r0, 2 * pad, pad, r1 - r0, 1.0)
+    for r in 0..r1 - r0
+        ys[base + r] += f[r]
+
+## Each block's sum of each token's integers of the lanes `xt`, into `out`.
+fn q41_block_sums(mut out List[int], xt bytes, nb int)
+    out.clear()
+    if nb <= Q41_ONES_N
+        out.block_q8_0(Q41_ONES[0..34 * nb], xt, nb, 0, 1)
+    else
+        out.block_q8_0(q41_ones(nb), xt, nb, 0, 1)
+
+## The sums of the inputs of each block for `n` tokens of a run (lanes `xt`, scales and corrections from `at` of `sx`
+## and `cx`), token after token, each filled up with zeros (`q41_pad`).
+fn q41_heads(xt bytes, sx List[float], cx List[float], at int, nb int, n int) List[f32]
+    mut sums := List[int]()
+    q41_block_sums(mut sums, xt, nb)
+    tw := sums.len() / nb
+    mut h := List[f32]()
+    h.reserve(n * q41_pad(nb))
+    for t in 0..n
+        for b in 0..nb
+            i := at + b * n + t
+            h.push((sx[i] * sums[b * tw + t].to_float() - 2.0 * cx[i]).to_f32())
+        for _b in nb..q41_pad(nb)
+            h.push(0.0.to_f32())
+    h
+
+## The same as one panel for `mm32_panels`: block by block, sixteen singles, zeros past the last token and block.
+fn q41_panel(xt bytes, sx List[float], cx List[float], at int, nb int, n int) bytes
+    mut sums := List[int]()
+    q41_block_sums(mut sums, xt, nb)
+    tw := sums.len() / nb
+    mut w := List[u8]()
+    w.reserve(64 * q41_pad(nb))
+    for b in 0..nb
+        for t in 0..n
+            i := at + b * n + t
+            w.push_f32_le(sx[i] * sums[b * tw + t].to_float() - 2.0 * cx[i])
+        for _t in n..16
+            w.push_f32_le(0.0)
+    for _i in 0..16 * (q41_pad(nb) - nb)
+        w.push_f32_le(0.0)
+    bytes.from_list(w)
+
+## Every run's `q41_panel` of a joined block (`GBlock.op`), made once for all tasks: `sj` and `cj` are all runs' scales
+## and corrections, `ns` the runs' tokens.
+fn q41_all_panels(runs List[bytes], ns List[int], sj List[float], cj List[float], nb int) List[bytes]
+    [q41_panel(runs[g], sj, cj, 16 * g * nb, nb, ns[g]) par for g in 0..runs.len()]
+
+## Runs of at most this many tokens take `q41_fast_rows`' first way.
+Q41_FEW := 4
+
+## Q8_0 blocks whose every weight is 1: `block_q8_0` of a row of them is each block's sum of each token's integers.
+Q41_ONES_N := 512
+
+Q41_ONES := q41_ones(Q41_ONES_N)
+
+fn q41_ones(nb int) bytes
+    mut o := List[u8]()
+    for _b in 0..nb
+        o.push_f16_le(1.0)
+        for _i in 0..32
+            o.push_u8(1)
+    bytes.from_list(o)
 
 ## `m` as its copy is read: Q4_0 or Q5_0 at the copy's first byte.
 fn q41_as(m QLin) QLin
@@ -328,3 +517,49 @@ fn q41_part(m QLin, mq QLin, p GPack, v List[float], r0 int, r1 int) List[float]
             for j in 0..128
                 size += (w[j] * x[j]).abs()
             assert((got8[r] - x.dot(w)).abs() <= 2e-2 * size)
+
+@test fn q41_fast_matches_the_file_blocks()
+    # The 8-bit mode's copy and offset term (`q41_fast_rows`) against the file's blocks read in place (`q41_rows8`): the
+    # same sums to rounding, for every range of rows, any number of tokens, one run or many joined.
+    nb := 5
+    rows := 37
+    cols := nb * GBLOCK
+    for fmt in [FMT_Q4_1, FMT_Q5_1]
+        mut raw := List[u8]()
+        mut z := 12345
+        for i in 0..rows * nb
+            # Each block's `8 * d + m` (`16 * d + m`) is exact as a half, so only the folds round.
+            raw.push_f16_le((1 + i % 9).to_float() / 64.0)
+            raw.push_f16_le(-(1 + i % 11).to_float() / 8.0)
+            for _k in 0..(if fmt == FMT_Q5_1 then 20 else 16)
+                z = (z * 1103515245 + 12345) % 2147483648
+                raw.push_u8((z >> 16) & 255)
+        d := bytes.from_list(raw)
+        mut m := test_glin(0, rows, cols, fmt, 1, 0)
+        for q8f in [true, false]
+            m.q8f = q8f
+            m.aux = []
+            plain := m
+            m.aux = q41_aux8(d, m)
+            assert(q41_fast(m) and not q41_fast(plain) and not dq_in(m) and dq_in(plain))
+            for nt in [1, 2, 4, 5, 16, 17, 40]
+                xs := [[((j * 37 + t * 13 + j * t) % 101 - 40).to_float() / 7.0 for j in 0..cols] for t in 0..nt]
+                want := q41_rows8(d, plain, xs)
+                mut flat := List[float]()
+                for x in xs
+                    flat.extend(x)
+                rs := [grun(flat, r * 16, nt.min((r + 1) * 16), cols, m) for r in 0..(nt + 15) / 16]
+                for gb in [gblock_join(rs, nt, cols, m), gblock_all(rs, nt, cols, m)]
+                    for ab in [(0, 37), (16, 32), (3, 20), (30, 37), (36, 37)]
+                        n := ab.1 - ab.0
+                        mut ys := [7.0]
+                        krows_all(mut ys, d, m, ab.0, ab.1, gb)
+                        assert_eq(ys.len(), 1 + n * nt)
+                        for t in 0..nt
+                            g := t / 16
+                            c := nt.min(16 * g + 16) - 16 * g
+                            for r in 0..n
+                                y := ys[1 + 16 * g * n + r * c + t % 16]
+                                assert((y - want[t][ab.0 + r]).abs() <= 2e-2)
+                cut := glin_rows_aux(m, 5, 30)
+                assert_eq(cut[1], q41_aux8(d[5 * nb * (raw.len() / (rows * nb))..], test_glin(0, 25, cols, fmt, 1, 0))[1])
