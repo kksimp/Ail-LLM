@@ -29,6 +29,11 @@ for k in "${kinds[@]}"; do
         bienenelfe1 | ergo | grok | llada-moe | llama4 | maple | muse-spark | qwen4exp | ricursive | rnd1) size=(--size hd=32,used=8) ;;
         *) size=(--size used=8) ;;
     esac
+    # The kinds whose keys and values the GPU keeps in single precision (src/llm/ghyb_kv.ail): against the processor's whole ones.
+    case $k in
+        deepseek32 | dots3note | glm-dsa | hy_v4 | hy_v4_flash | glm5-next | kimi-k3 | kimi-k31 | maxwell-moe | minimax-m3 | mistral-large4) kv=f64 ;;
+        *) kv=f16 ;;
+    esac
     same=0 all=0 note=
     for s in $seeds; do
         python3 "$here/tiny_gguf.py" "$k" "$tmp/m.gguf" "$vocab" "${size[@]}" --seed "$s" > "$tmp/make" 2>&1 ||
@@ -46,7 +51,7 @@ for k in "${kinds[@]}"; do
                     mv "$tmp/off" "$tmp/c"; mv "$tmp/hyb" "$tmp/g"
                     ;;
                 *)
-                    "$exe" "$tmp/m.gguf" "$p" -n 24 --temp 0 --no-lookup --gpu-token off --act exact > "$tmp/c" 2> /dev/null
+                    "$exe" "$tmp/m.gguf" "$p" -n 24 --temp 0 --no-lookup --gpu-token off --act exact --kv $kv > "$tmp/c" 2> /dev/null
                     "$exe" "$tmp/m.gguf" "$p" -n 24 --temp 0 --no-lookup --gpu-token hyb --gpu-ctx 2048 > "$tmp/g" 2> "$tmp/e"
                     ;;
             esac
