@@ -812,7 +812,8 @@ so prompts that start alike (an app's instructions) are read from there on only:
 many tokens were not read again. The starts of up to four other kinds of prompt are kept in memory beside it, so
 requests of several kinds can take turns. `--prefix-file FILE` does the same for a program started anew for each prompt: the
 first run writes the states and the attention's keys and values to `FILE`, a run whose prompt leaves it earlier
-cuts it to what the two share, and one that starts with all of it only reads it. Use one file for each kind of
+cuts it to what the two share, and one that starts with all of it only reads it. A Qwen 3.5 or a Dory model
+reads that shared start once more in the run that cuts the file; the gain comes with the next run. Use one file for each kind of
 prompt. A file of other weights, of another precision or cut short is not used, and written anew. A prompt
 read from a copy goes in other passes than one read from the start, so a near tie between two tokens can fall the
 other way. On an M2, a 4B model and prompts of about 3,076 tokens that share 3,057 (2026-12-22): in `serve` the first
@@ -2658,7 +2659,9 @@ layer, clamped queries, keys and values, norms of them after the rotation or wit
 GELU MLPs. So Hunyuan, Maincoder, OLMo, OpenELM, MPT, DeciLM, Chameleon, DBRX, Ling 2, Flint, Laguna, MiMo 2, Muse Glimmer and SenseNova U1
 run there, and so do mixtures whose experts are of their own kind (`src/llm/ghyb_moe.ail`): with a bias on the router's logits, a limit on the
 gate, experts without a gate, in a latent width or in chunks, each scaled, or beside a dense MLP (Grok 2, Arctic, Llama 4, Cohere 2 MoE, Phi 3.5
-MoE, GroveMoE, Maion-Coder, Step 3.5, Nemotron-H with experts). What a layer has follows from the file. The recurrent states are in single precision and read and
+MoE, GroveMoE, Maion-Coder, Step 3.5, Nemotron-H with experts). Qwen 4 runs there too (`src/llm/ghyb_q4x.ail`): its residual
+streams, the attention over the blocks that each token picks, and the n-gram layer; the usual IQ4_XS files have no product on a Mac's GPU yet and
+stay on the CPU. What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, and
@@ -2668,12 +2671,13 @@ of 32, 64, 128 or 256 numbers.
 `AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
 a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the matrices that read the same input into one.
 `AIL_LLM_HYB_ATTP="HEADS PARTS"` sets how a written token's attention is spread: the query heads a threadgroup and the parts of the
-positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more (Metal; on CUDA and Vulkan the next
-paragraph's).
+positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more on
+Metal. On CUDA and Vulkan one query head is a threadgroup and the parts are as many as fill a card of 46 processors, 8 at most.
 On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`); `AIL_LLM_HYB_AHEAD=0` turns that off.
 On CUDA and Vulkan these plans, Gemma 4's and Dory's pack their matrices and multiply as the plan for NVIDIA cards does
 (`src/llm/gkprod_nv.ail`), gate, up and the activation in one product; the routed experts stay in the file's blocks. Hybrid kinds and
-Gemma 4 also make a pass's attention in that plan's tiles and take up to 1,024 tokens a pass there, not 256.
+Gemma 4 also make a pass's attention in that plan's tiles (`src/llm/gnv_attw.ail` for heads of 512 numbers), a token's in parts on all
+of the card, a delta net's pass with kernels of its own (`src/llm/gnv_gdn.ail`), and take up to 1,024 tokens a pass there, not 256.
 `AIL_LLM_NV_TILES=0` turns the attention's tiles off, `AIL_LLM_NV=0` all of it.
 
 ## Gemma 4 on the GPU
