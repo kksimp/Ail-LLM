@@ -96,6 +96,8 @@ pub struct HybDev
     ## The window layers' attention and frequencies, the output gates' values and their function (`hyb_agate`), and the MLP's: 0
     ## SiLU, 1 GELU in its tanh form, 2 GELU.
     wins GemAtt?
+    ## On CUDA and Vulkan the attention of every other layer, its gates a job of their own.
+    flat GemAtt?
     inv_swa gpu.Buffer
     gts gpu.Buffer
     gkind int
@@ -332,7 +334,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         return hyb_fail(err)
     if not dev.msl_simd()
         return Fail(msg: "{dev.name()} has no SIMD groups of 32 lanes for its kernels")
-    tm := hyb_int("AIL_LLM_HYB_PASS", HYB_PASS).max(1).min(512)
+    tm := hyb_int("AIL_LLM_HYB_PASS", if nv_on(dev) then KNV_PASS else HYB_PASS).max(1).min(2048)
     metal := not dev.spirv()
     rwkv := has_rwkv(m)
     atts := not rwkv and m.layers.any(|l| hyb_att(l))
@@ -533,13 +535,29 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         mix: mix,
         ex: hyb_experts(dev, moes, c.dim, tm)?,
         zaya: hyb_zaya(dev, m, how, tm)?,
-        mla: if mla > 0 then gem_att(dev, mla, c.n_heads, 0, tm)? else none,
+        mla: if mla > 0 then gem_att(
+            dev,
+            mla,
+            c.n_heads,
+            0,
+            tm,
+            nv: knv_wide(kp.nv, c.n_heads * mla),
+        )? else none,
         wins: if atts and m.layers.any(|l| l.swa) then gem_att(
             dev,
             c.hd,
             c.n_heads / c.n_kv,
             c.swa,
             tm,
+            nv: kp.nv,
+        )? else none,
+        flat: if atts and mla == 0 and kp.nv != none then gem_att(
+            dev,
+            c.hd,
+            c.n_heads / c.n_kv,
+            0,
+            tm,
+            nv: kp.nv,
         )? else none,
         inv_swa: fbuf(dev, if m.inv_swa.is_empty() then [0.0] else m.inv_swa)?,
         gts: hyb_zeros(dev, tm * gr)?,
@@ -1083,7 +1101,7 @@ fn HybDev.att_jobs(self, l HybLayer, qkv KMat, st DevState, pos0 int, nt int, mu
     )])
     if w := self.wins
         if l.win > 0
-            js.add("attn", [w.job(
+            js.add("attn", w.jobs(
                 self.qb,
                 st,
                 self.sc,
@@ -1092,12 +1110,36 @@ fn HybDev.att_jobs(self, l HybLayer, qkv KMat, st DevState, pos0 int, nt int, mu
                 self.kv.maxn,
                 self.att_scale,
                 nt,
-            )])
+            ))
             return
-    js.add("attn", [self.att_main(st, pos0, nt)])
+    js.add("attn", self.att_main(st, pos0, nt))
 
 ## The attention of `nt` tokens' queries `qb` over every position of `st`, into `o2`.
-fn HybDev.att_main(self, st DevState, pos0 int, nt int) gpu.Job
+fn HybDev.att_main(self, st DevState, pos0 int, nt int) List[gpu.Job]
+    if a := self.flat
+        mut js := a.jobs(
+            self.qb,
+            st,
+            self.sc,
+            self.o2,
+            [pos0, self.nh, self.nkv, self.hd],
+            self.kv.maxn,
+            self.att_scale,
+            nt,
+        )
+        if self.gates
+            n := nt * self.nh * self.hd
+            js.push(gpu.Job(
+                p: self.ps["agate"],
+                bufs: [self.o2, self.qb],
+                consts: [0, 1, n],
+                n: n,
+                offs: [0, self.qb.size() / 2],
+            ))
+        return js
+    [self.att_job(st, pos0, nt)]
+
+fn HybDev.att_job(self, st DevState, pos0 int, nt int) gpu.Job
     consts := [pos0, self.nh, self.nkv, self.hd, self.kv.maxn, fbits(self.att_scale)]
     # The gates are in the second half of the queries' buffer.
     bufs := [self.qb, st.s0, st.s1, self.qb, self.sc, self.o2]

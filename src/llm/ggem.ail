@@ -46,6 +46,9 @@ struct GemAtt
     pass gpu.Pipeline
     ## Whether `pass` is `q35_attn_fl`.
     fl bool
+    win int
+    ## On CUDA and Vulkan a pass is made in tiles (`KNv.att`).
+    nv KNv?
 
 pub struct GemDev
     dev gpu.Device
@@ -173,7 +176,7 @@ fn gem_small(dev gpu.Device, m Model, q QLin, kp KProd) KMat ! Fail
     KMat(parts: [KPart(w: w, fmt: std_fmt(FMT_BF16), rows: q.rows)], rows: q.rows, cols: q.cols)
 
 ## The attention's kernels for heads of `hd`, `nq` queries a key head and a window of `win`.
-fn gem_att(dev gpu.Device, hd int, nq int, win int, tm int) GemAtt ! Fail
+fn gem_att(dev gpu.Device, hd int, nq int, win int, tm int, nv KNv? = none) GemAtt ! Fail
     metal := not dev.spirv()
     # 32 numbers of queries and as many of sums a lane.
     most := nq.min((1024 / hd).max(1))
@@ -190,11 +193,15 @@ fn gem_att(dev gpu.Device, hd int, nq int, win int, tm int) GemAtt ! Fail
         return hyb_fail(err)
     pass := plib.pipeline(dev, if fl then "q35_attn_fl" else "q35_attn_pass") else err
         return hyb_fail(err)
-    GemAtt(one: one, nq: n, pass: pass, fl: fl)
+    mut tiles := nv
+    if v := nv
+        if not v.att_open(hd, win)?
+            tiles = none
+    GemAtt(one: one, nq: n, pass: pass, fl: fl, win: win, nv: tiles)
 
 ## The attention of `nt` tokens from the queries `qb` over the keys and values `st` of `maxn` positions into `out`; `shape`: the
 ## first position, query heads, key heads and a head's numbers. `sc` is a pass's scratch.
-fn GemAtt.job(
+fn GemAtt.jobs(
     self,
     qb gpu.Buffer,
     st DevState,
@@ -204,24 +211,26 @@ fn GemAtt.job(
     maxn int,
     scale float,
     nt int,
-) gpu.Job
+) List[gpu.Job]
     nh := shape[1]
     nkv := shape[2]
     if nt == 1
-        return gpu.Job(
+        return [gpu.Job(
             p: self.one,
             bufs: [qb, st.s0, st.s1, out],
             consts: shape.concat([fbits(scale)]),
             n: nh / self.nq * 32 * GEM_ATT,
             tg: 32 * GEM_ATT,
-        )
-    gpu.Job(
+        )]
+    if v := self.nv
+        return v.att(qb, st, out, shape, self.win, scale, nt)
+    [gpu.Job(
         p: self.pass,
         bufs: [qb, st.s0, st.s1, qb, sc, out],
         consts: shape.concat([maxn, fbits(scale), nt]),
         n: if self.fl then (nt * (nh / nkv) + 31) / 32 * nkv * 128 else (nt * nh + 31) / 32 * 32,
         tg: if self.fl then 128 else 32,
-    )
+    )]
 
 GEM_KERNELS := ["norm", "res", "resnorm", "glu", "gate", "pli", "prep", "last", "ban"]
 
@@ -235,7 +244,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         return hyb_fail(err)
     if not dev.msl_simd()
         return Fail(msg: "{dev.name()} has no SIMD groups of 32 lanes for its kernels")
-    tm := hyb_int("AIL_LLM_GEM_PASS", GEM_PASS).max(1).min(512)
+    tm := hyb_int("AIL_LLM_GEM_PASS", if nv_on(dev) then KNV_PASS else GEM_PASS).max(1).min(2048)
     mut mats := [m.head]
     if g.pl > 0
         mats.push(g.pl_proj)
@@ -277,7 +286,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         win := if l.swa then c.swa else 0
         name := gem_shape(hd, c.n_heads / nkv, win)
         if not atts.contains(name)
-            atts[name] = gem_att(dev, hd, c.n_heads / nkv, win, tm)?
+            atts[name] = gem_att(dev, hd, c.n_heads / nkv, win, tm, nv: kp.nv)?
         qkv := kmat(dev, m, if src == i then [l.q, l.k, l.v] else [l.q], how)?
         rs = rs.max(qkv.rows)
         wide = wide.max(c.n_heads * hd)
@@ -458,7 +467,7 @@ fn GemDev.layer_jobs(self, li int, pos0 int, nt int, at int, stride int, mut js 
     self.norm_x(l.ln, nt, mut js)
     js.add("att in", kp.prod(l.qkv, self.h, 0, self.raw, l.qkv.rows, nt, false, false))
     js.add("prep", [self.prep_job(l, li, st, pos0, nt)])
-    js.add("attn", [self.att_job(l, st, pos0, nt)])
+    js.add("attn", self.att_jobs(l, st, pos0, nt))
     js.add("att out", kp.prod(l.o, self.o, 0, self.y, self.dim, nt, false, false))
     js.hold(self.join(l.post1, 1.0, nt))
     self.norm_x(l.ln2, nt, mut js)
@@ -534,11 +543,11 @@ fn GemDev.mlp_jobs(self, l GemLayer, cut gpu.Pipeline?, nt int, mut js HybJobs)
     ])
     js.add("mlp down", kp.prod(l.down, self.ga, 0, self.y, self.dim, nt, false, true))
 
-fn GemDev.att_job(self, l GemLayer, st DevState, pos0 int, nt int) gpu.Job
+fn GemDev.att_jobs(self, l GemLayer, st DevState, pos0 int, nt int) List[gpu.Job]
     nq := self.nh / l.nkv
     a := self.atts[gem_shape(l.hd, nq, l.win)]
     scale := if self.att_scale > 0.0 then self.att_scale else 1.0 / l.hd.to_float().sqrt()
-    a.job(self.qb, st, self.sc, self.o, [pos0, self.nh, l.nkv, l.hd], self.kv.maxn, scale, nt)
+    a.jobs(self.qb, st, self.sc, self.o, [pos0, self.nh, l.nkv, l.hd], self.kv.maxn, scale, nt)
 
 ## The jobs of `nt` tokens at positions `pos0` on, their embedding rows in `x` and per-layer rows in `rows`; with `head` the last
 ## one's logits and argmax. Without it no layer from `full` on runs.
@@ -895,15 +904,12 @@ fn gem_att_far(dev gpu.Device, hd int, nkv int, win int, pos0 int, nt int) float
     kb := hyb_test_halves(dev, ks)?
     vb := hyb_test_halves(dev, vs)?
     nq := nh / nkv
-    job := if nt
-        == 1 then gpu.Job(p: a.one, bufs: [qb, kb, vb, out], consts: [pos0, nh, nkv, hd, fbits(scale)], n: nh / a.nq * 32 * GEM_ATT, tg: 32 * GEM_ATT) else gpu.Job(
-            p: a.pass,
-            bufs: [qb, kb, vb, qb, hyb_zeros(dev, nt * nh * hd)?, out],
-            consts: [pos0, nh, nkv, hd, maxn, fbits(scale), nt],
-            n: if a.fl then (nt * nq + 31) / 32 * nkv * 128 else (nt * nh + 31) / 32 * 32,
-            tg: if a.fl then 128 else 32,
-        )
-    hyb_test_run(dev, [job])?
+    nv := knv_open(dev, [test_glin(0, 64, 2048, FMT_Q4_K, 0, 0)], 128)?
+    b := gem_att(dev, hd, nq, win, 128, nv: knv_wide(nv, nh * hd))?
+    st := DevState(gdn: false, s0: kb, s1: vb)
+    shape := [pos0, nh, nkv, hd]
+    sc := hyb_zeros(dev, nt * nh * hd)?
+    hyb_test_run(dev, a.jobs(qb, st, sc, out, shape, maxn, scale, nt))?
     mut want := List[float]()
     for t in 0..nt
         pos := pos0 + t
@@ -918,4 +924,9 @@ fn gem_att_far(dev gpu.Device, hd int, nkv int, win int, pos0 int, nt int) float
             all := ws.sum()
             for j in 0..hd
                 want.push([ws[p - from] * vs[row(p) + j] for p in from..pos + 1].sum() / all)
-    q35_far(want, out.read_f32(nt * nh * hd))
+    far := q35_far(want, out.read_f32(nt * nh * hd))
+    if nt == 1 or b.nv == none
+        return far
+    # in tiles, as CUDA and Vulkan make a pass
+    hyb_test_run(dev, b.jobs(qb, st, sc, out, shape, maxn, scale, nt))?
+    far.max(q35_far(want, out.read_f32(nt * nh * hd)))
