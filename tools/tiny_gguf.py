@@ -569,7 +569,7 @@ def main():
 
 
 def inkling(arch, out, vocab_from, seed):
-    """Inkling 2 (and its looped form): 64 wide, 4 query heads of 16 and 2 key heads, a window of 8
+    """Inkling 2 (and its looped form): 64 wide, 4 query heads of 32 and 2 key heads, a window of 8
     on all but every third layer, relative biases of 4 numbers over 12 distances, residual blocks
     of 2 layers, 8 experts of 32 (2 used), a vocabulary padded by 64; the looped form 6 layers with
     layers 2 to 3 run 3 times."""
@@ -578,7 +578,7 @@ def inkling(arch, out, vocab_from, seed):
     vocab = len(src.fields["tokenizer.ggml.tokens"].data)
     vp = vocab + 64
     loop = arch == "inkling2_loop"
-    dim, nh, nkv, hd, nl, nrel, ext, swa, nconv, ne, fe = 64, 4, 2, 16, 6 if loop else 4, 4, 12, 8, 4, 8, 32
+    dim, nh, nkv, hd, nl, nrel, ext, swa, nconv, ne, fe = 64, 4, 2, 32, 6 if loop else 4, 4, 12, 8, 4, 8, 32
     pat = [(i + 1) % 3 != 0 for i in range(nl)]
     w = gguf.GGUFWriter(out, arch)
     k = lambda name, v: w.add_key_value(f"{arch}.{name}", v, kind(v))
@@ -599,7 +599,7 @@ def inkling(arch, out, vocab_from, seed):
     w.add_key_value(f"{arch}.attention.sliding_window_pattern", pat, gguf.GGUFValueType.ARRAY,
                     sub_type=gguf.GGUFValueType.BOOL)
     if loop:
-        for name, v in [("loop.start", 2), ("loop.end", 4), ("loop.count", 3), ("loop.gate_rank", 8)]:
+        for name, v in [("loop.start", 2), ("loop.end", 4), ("loop.count", 3), ("loop.gate_rank", 32)]:
             k(name, v)
         w.add_key_value(f"{arch}.loop.varying", False, gguf.GGUFValueType.BOOL)
     for name, f in src.fields.items():
@@ -660,9 +660,9 @@ def inkling(arch, out, vocab_from, seed):
         if loop and 2 <= i < 4:
             t(f"{p}.loop_msg_query.weight", 4, dim, sd=1.0)
             for c in ("q", "k", "v", "ffn"):
-                t(f"{p}.loop_{c}_ctrl_down.weight", 8, 2 * dim)
-                t(f"{p}.loop_{c}_ctrl_gain.weight", dim, 8)
-                t(f"{p}.loop_{c}_ctrl_forget.weight", dim, 8)
+                t(f"{p}.loop_{c}_ctrl_down.weight", 32, 2 * dim)
+                t(f"{p}.loop_{c}_ctrl_gain.weight", dim, 32)
+                t(f"{p}.loop_{c}_ctrl_forget.weight", dim, 32)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

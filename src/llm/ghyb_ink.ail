@@ -1,0 +1,821 @@
+use std.gpu
+
+# Inkling 2 and its looped form (inkling.ail) on the plan of ghyb.ail: attention over depth, short convolutions of keys, values and
+# outputs, scores with a learned bias by distance, and the loop's messages. Every state of a pass that a later mix reads (the kept
+# blocks, a loop pass's output, the current one) has a place of its own in one buffer, which `ink_plan` gives out at the start.
+
+## One run of a layer: the cache slot, the layer, the places of its input and its output and of what the attention's output is
+## added to (-1: nothing), and the lists (a start in `HybInk.ids` and a length) of the states its attention, its MLP and its
+## messages mix.
+struct InkRun
+    s int
+    ip int
+    cur int
+    next int
+    base int
+    att List[int]
+    mlp List[int]
+    msg List[int]
+
+struct InkPlan
+    runs List[InkRun]
+    ids List[int]
+    last List[int]
+    places int
+
+struct HybInkLayer
+    swa bool
+    ## What reads the queries' input (q, the distance products, the sinks, the gates), the keys' and the values' (each with the taps
+    ## of a full layer).
+    qs KMat
+    ks KMat
+    vs KMat
+    norms List[gpu.Buffer]
+    qclip gpu.Buffer
+    relb gpu.Buffer
+    relclip gpu.Buffer
+    ## Taps of the keys, values, attention's and MLP's outputs.
+    conv List[gpu.Buffer]
+    aq gpu.Buffer?
+    fq gpu.Buffer
+    fnorm gpu.Buffer
+    mq gpu.Buffer?
+    ctrl List[KMat]
+
+pub struct HybInk
+    ps Map[str, gpu.Pipeline]
+    layers List[HybInkLayer]
+    runs List[InkRun]
+    last List[int]
+    ## Each cache slot's inputs of the convolutions.
+    hist List[DevState]
+    ids gpu.Buffer
+    st gpu.Buffer
+    tokn gpu.Buffer
+    outq gpu.Buffer
+    ## The mixed inputs, those with their messages, the normed ones (three each), the messages and the products of their gates.
+    mixed gpu.Buffer
+    turned gpu.Buffer
+    normed gpu.Buffer
+    msg gpu.Buffer
+    z gpu.Buffer
+    low gpu.Buffer
+    gain gpu.Buffer
+    forget gpu.Buffer
+    raw gpu.Buffer
+    rs int
+    cv gpu.Buffer
+    rel gpu.Buffer
+    nq int
+    nrel int
+    nc int
+    hw int
+    clip float
+    rel_clip float
+    floor float
+    alpha float
+    extent int
+    win int
+
+## Which states each layer of `ik` reads and writes, in the order of `ink_step`.
+fn ink_plan(ik Ink) InkPlan
+    n := ik.layers.len()
+    mut ids := List[int]()
+    mut runs := List[InkRun]()
+    mut blocks := List[int]()
+    mut cur := 0
+    mut places := 1
+    passes := ik.passes.max(1)
+    mut pre := 0
+    mut first := List[int]()
+    mut prelude := -1
+    for p in 0..passes
+        mut bank := List[int]()
+        if p == 0
+            first = []
+        from := if p == 0 then 0 else ik.start
+        to := if p == passes - 1 then n else ik.end
+        if p > 0
+            bank = blocks[pre + 1..]
+            bank.push(cur)
+            cur = prelude
+            blocks = first
+        for ip in from..to
+            if ik.passes > 0 and p == 0 and ip == ik.start
+                prelude = cur
+                pre = blocks.len()
+                first = blocks
+            looped := ip >= ik.start and ip < ik.end
+            att := [ids.len(), blocks.len() + 1]
+            ids.extend(blocks)
+            ids.push(cur)
+            mut next := cur
+            mut base := cur
+            if ip % ik.block == 0
+                blocks.push(cur)
+                base = -1
+            if base < 0 or cur == prelude
+                next = places
+                places += 1
+            mlp := [ids.len(), blocks.len() + 1]
+            ids.extend(blocks)
+            ids.push(next)
+            mut msg := [0, 0]
+            if p > 0 and looped
+                msg = [ids.len(), bank.len()]
+                ids.extend(bank)
+            runs.push(InkRun(
+                s: if p == 0
+                    or not looped then ip else n + (p - 1) * (ik.end - ik.start) + ip - ik.start,
+                ip: ip,
+                cur: cur,
+                next: next,
+                base: base,
+                att: att,
+                mlp: mlp,
+                msg: msg,
+            ))
+            cur = next
+    last := [ids.len(), blocks.len() + 1]
+    ids.extend(blocks)
+    ids.push(cur)
+    InkPlan(runs: runs, ids: ids, last: last, places: places)
+
+## The states of a mix at most (`ink_mix`).
+INK_MIX := 64
+
+## Why the plan cannot run Inkling 2's graph, or "".
+fn hyb_ink_why(m Model, ik Ink) str
+    c := m.cfg
+    if m.fold != none or c.norm_ln or c.norm_groups > 1 or c.residual_scale != 1.0
+        return "the weights are folded or its norms are not the plan's"
+    if c.hd % 32 != 0 or c.hd > 256 or c.n_heads % c.n_kv != 0
+        return "{c.n_heads} heads of {c.hd} for {c.n_kv} key heads"
+    if ik.n_conv < 2 or ik.n_conv > 16 or ik.n_rel > 64
+        return "convolutions of {ik.n_conv} taps and {ik.n_rel} numbers a distance"
+    p := ink_plan(ik)
+    if p.runs.any(|r| r.att[1] > INK_MIX or r.mlp[1] > INK_MIX or r.msg[1] > INK_MIX)
+        or p.last[1] > INK_MIX
+        return "more than {INK_MIX} states in a mix"
+    for i, l in m.layers.enumerate()
+        if has_moe(l)
+            if why := nonempty(hyb_moe_why(m, l))
+                return why
+            if mo := l.moe
+                if not hyb_moe_sh(mo).is_empty()
+                    return "a shared expert is not the plan's"
+        for q in hyb_ink_mats(l, ik.layers[i])
+            if not q.bias.is_empty()
+                return "a matrix has a bias"
+    ""
+
+fn hyb_ink_mats(l Layer, il InkLayer) List[QLin]
+    [l.q, il.rel, il.sink, il.gate, l.k, l.v, l.o].concat(il.taps).concat(il.ctrl)
+
+## Inkling 2's parts on the device for passes of `tm` tokens; none for another model.
+fn hyb_ink(dev gpu.Device, m Model, tm int, apart bool) HybInk? ! Fail
+    ik := m.ink else return none
+    c := m.cfg
+    nk := c.n_kv * c.hd
+    plan := ink_plan(ik)
+    mut ls := List[HybInkLayer]()
+    mut low := 1
+    mut rs := 1
+    for i, il in ik.layers.enumerate()
+        l := m.layers[i]
+        mut ctrl := List[KMat]()
+        for q in il.ctrl
+            ctrl.push(kmat(dev, m, [q], true)?)
+            low = low.max(q.rows)
+        qs := [l.q, il.rel, il.sink, il.gate]
+        rs = rs.max(
+            [
+                q.rows
+                for q in hyb_ink_mats(l, il)[..4]
+            ].sum() + 2 * nk + [q.rows for q in il.taps].sum(),
+        )
+        norms := if l.swa then [il.an, il.an, il.an] else [il.qn, il.kn, il.vn]
+        ls.push(HybInkLayer(
+            swa: l.swa,
+            qs: kmat(dev, m, qs, apart)?,
+            ks: kmat(dev, m, if il.taps.len() == 2 then [l.k, il.taps[0]] else [l.k], apart)?,
+            vs: kmat(dev, m, if il.taps.len() == 2 then [l.v, il.taps[1]] else [l.v], apart)?,
+            norms: [fbuf(dev, norms[0])?, fbuf(dev, norms[1])?, fbuf(dev, norms[2])?],
+            qclip: fbuf(dev, il.qclip)?,
+            relb: fbuf(dev, il.relb)?,
+            relclip: fbuf(dev, il.relclip)?,
+            conv: [
+                fbuf(dev, il.kconv)?,
+                fbuf(dev, il.vconv)?,
+                fbuf(dev, il.aconv)?,
+                fbuf(dev, il.fconv)?,
+            ],
+            aq: hyb_floats(dev, il.aq)?,
+            fq: fbuf(dev, il.fq)?,
+            fnorm: fbuf(dev, il.fnorm)?,
+            mq: hyb_floats(dev, il.mq)?,
+            ctrl: ctrl,
+        ))
+    hw := 2 * nk + 2 * c.dim
+    mut hist := List[DevState]()
+    for _s in 0..ink_slots(ik)
+        hist.push(DevState(
+            gdn: true,
+            s0: hyb_zeros(dev, (ik.n_conv - 1) * hw)?,
+            s1: hyb_zeros(dev, 1)?,
+        ))
+    nq := c.n_heads / c.n_kv
+    most := nq.min((1024 / c.hd).max(1))
+    n := if nq % 4 == 0 and most >= 4 then 4 elif nq % 2 == 0 and most >= 2 then 2 else 1
+    loops := ik.passes > 1
+    lib := dev.library(hyb_ink_msl(n, c.hd, loops)) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in HYB_INK_KERNELS
+        ps[e] = lib.pipeline(dev, "ink_{e}") else err
+            return Fail(msg: "ink_{e}: {err}")
+    ids := dev.buffer(4 * plan.ids.len()) else err
+        return hyb_fail(err)
+    ids.write_i32(plan.ids)
+    HybInk(
+        ps: ps,
+        layers: ls,
+        runs: plan.runs,
+        last: plan.last,
+        hist: hist,
+        ids: ids,
+        st: hyb_zeros(dev, plan.places * tm * c.dim)?,
+        tokn: fbuf(dev, ik.tok_norm)?,
+        outq: fbuf(dev, ik.out_q)?,
+        mixed: hyb_zeros(dev, 3 * tm * c.dim)?,
+        turned: hyb_zeros(dev, if loops then 3 * tm * c.dim else 1)?,
+        normed: hyb_zeros(dev, 3 * tm * c.dim)?,
+        msg: hyb_zeros(dev, if loops then 4 * tm * c.dim else 1)?,
+        z: hyb_zeros(dev, if loops then 2 * tm * c.dim else 1)?,
+        low: hyb_zeros(dev, tm * low)?,
+        gain: hyb_zeros(dev, if loops then tm * c.dim else 1)?,
+        forget: hyb_zeros(dev, if loops then tm * c.dim else 1)?,
+        raw: hyb_zeros(dev, tm * rs)?,
+        rs: rs,
+        cv: hyb_zeros(dev, tm * 2 * nk)?,
+        rel: hyb_zeros(dev, tm * c.n_heads * ik.n_rel)?,
+        nq: n,
+        nrel: ik.n_rel,
+        nc: ik.n_conv,
+        hw: hw,
+        clip: ik.qk_clip,
+        rel_clip: ik.rel_clip,
+        floor: ik.floor,
+        alpha: ik.alpha,
+        extent: ik.extent,
+        win: c.swa,
+    )
+
+## The kernels for the attention of `n` heads of `hd` numbers a threadgroup, the caches in single precision or in half.
+fn hyb_ink_msl(n int, hd int, single bool) str
+    vec := if n == 1 then "float" else "float{n}"
+    at := if n == 1 then "(v)" else "(v)[e]"
+    "#define INK_KV {if single then "float" else "half"}\n#define GA_V {vec}\n#define GA_AT(v, e) {at}\n#define GA_NQ {n}\n#define GA_HP {hd / 32}\n#define GA_N {GEM_ATT}\n{HYB_INK_MSL}"
+
+# ---- Jobs ----
+
+## Bytes to place `p` of the states (or of three inputs or four messages) of passes of `tmax` tokens.
+fn HybDev.ink_at(self, p int) int
+    4 * p * self.tmax * self.dim
+
+## The mixes of the states `ls` of `nt` tokens from token `t0` on by the first `nq` queries of `qs`, into `out`.
+fn HybDev.ink_mix(
+    self,
+    k HybInk,
+    ls List[int],
+    qs gpu.Buffer,
+    nq int,
+    out gpu.Buffer,
+    t0 int,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: k.ps["mix"],
+        bufs: [k.st, k.ids, qs, out],
+        consts: [self.dim, self.tmax, ls[0], ls[1], nq, t0],
+        n: 256 * nt * nq,
+        tg: 256,
+    )
+
+## Message `j` into the input `x` (from byte `xo` on) of `nt` tokens: number `to` of the turned inputs.
+fn HybDev.ink_control(
+    self,
+    k HybInk,
+    l HybInkLayer,
+    j int,
+    x gpu.Buffer,
+    xo int,
+    to int,
+    nt int,
+    mut js HybJobs,
+)
+    js.add("message", [gpu.Job(
+        p: k.ps["pair"],
+        bufs: [x, k.msg, k.z],
+        offs: [xo, self.ink_at(j)],
+        consts: [self.dim],
+        n: 256 * 2 * nt,
+        tg: 256,
+    )])
+    js.add("message", self.kp.prod(
+        l.ctrl[3 * j],
+        k.z,
+        0,
+        k.low,
+        l.ctrl[3 * j].rows,
+        nt,
+        false,
+        false,
+    ))
+    js.add("message", self.kp.prod(l.ctrl[3 * j + 1], k.low, 0, k.gain, self.dim, nt, false, false))
+    js.add("message", self.kp.prod(
+        l.ctrl[3 * j + 2],
+        k.low,
+        0,
+        k.forget,
+        self.dim,
+        nt,
+        false,
+        false,
+    ))
+    js.add("message", [gpu.Job(
+        p: k.ps["control"],
+        bufs: [x, k.msg, k.gain, k.forget, k.turned],
+        offs: [xo, self.ink_at(j), 0, 0, self.ink_at(to)],
+        consts: [nt * self.dim],
+        n: nt * self.dim,
+    )])
+
+## The convolution of `nt` tokens' channels (`ch` from number `xc` of `x`'s rows of `xs` on), whose inputs before them are numbers
+## `hc` on of `h`'s rows, into `out` from byte `oo` on, rows of `os`, added to `base` (from byte `bo` on) where there is one. `dyn`: the
+## number in `raw`'s rows of the taps of `heads` heads, or -1.
+fn HybDev.ink_conv(
+    self,
+    k HybInk,
+    w gpu.Buffer,
+    h DevState,
+    x gpu.Buffer,
+    shape List[int],
+    out gpu.Buffer,
+    oo int,
+    bo int,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: k.ps["conv"],
+        bufs: [x, h.s0, w, k.raw, k.st, out],
+        offs: [0, 0, 0, 0, bo.max(0), oo],
+        consts: shape.concat([k.hw, k.nc, k.rs, if bo < 0 then 0 else 1, nt]),
+        n: shape[0],
+    )
+
+## Inkling 2's layers for `nt` tokens at positions `pos0` on, whose embedding rows `x` holds.
+fn HybDev.ink_layers(self, k HybInk, pos0 int, nt int, mut js HybJobs)
+    js.add("norm", [self.norm(self.x, 0, k.tokn, k.st, nt)])
+    for r in k.runs
+        self.ink_run(k, r, pos0, nt, mut js)
+
+fn HybDev.ink_norm(self, x gpu.Buffer, xo int, w gpu.Buffer, out gpu.Buffer, oo int, nt int) gpu.Job
+    j := self.norm(x, xo, w, out, nt)
+    gpu.Job(p: j.p, bufs: j.bufs, offs: [xo, 0, oo], consts: j.consts, n: j.n, tg: j.tg)
+
+fn HybDev.ink_run(self, k HybInk, r InkRun, pos0 int, nt int, mut js HybJobs)
+    l := k.layers[r.ip]
+    h := k.hist[r.s]
+    dim := self.dim
+    nk := self.nkv * self.hd
+    # The inputs of q, k and v: a window layer's are one, unless each takes a message.
+    mut x := k.st
+    mut at := [self.ink_at(r.cur) for _j in 0..3]
+    if aq := l.aq
+        js.add("depth", [self.ink_mix(k, r.att, aq, if l.swa then 1 else 3, k.mixed, 0, nt)])
+        x = k.mixed
+        at = [self.ink_at(if l.swa then 0 else j) for j in 0..3]
+    msgs := r.msg[1] > 0
+    if msgs
+        if q := l.mq
+            js.add("depth", [self.ink_mix(k, r.msg, q, 4, k.msg, 0, nt)])
+        for j in 0..3
+            self.ink_control(k, l, j, x, at[j], j, nt, mut js)
+        x = k.turned
+        at = [self.ink_at(j) for j in 0..3]
+    one := l.swa and not msgs
+    for j in 0..(if one then 1 else 3)
+        js.add("norm", [self.ink_norm(x, at[j], l.norms[j], k.normed, self.ink_at(j), nt)])
+    nat := [if one then 0 else self.ink_at(j) for j in 0..3]
+    kc := l.qs.rows
+    vc := kc + l.ks.rows
+    js.add("att in", self.kp.prod_at(l.qs, k.normed, nat[0], k.raw, 0, k.rs, nt, false, false))
+    js.add("att in", self.kp.prod_at(l.ks, k.normed, nat[1], k.raw, kc, k.rs, nt, false, false))
+    js.add("att in", self.kp.prod_at(l.vs, k.normed, nat[2], k.raw, vc, k.rs, nt, false, false))
+    taps := l.ks.rows > nk
+    js.add("conv", [
+        self.ink_conv(
+            k,
+            l.conv[0],
+            h,
+            k.raw,
+            [nk, k.rs, kc, 0, if taps then kc + nk else -1, self.nkv, 2 * nk],
+            k.cv,
+            0,
+            -1,
+            nt,
+        ),
+        self.ink_conv(
+            k,
+            l.conv[1],
+            h,
+            k.raw,
+            [nk, k.rs, vc, nk, if taps then vc + nk else -1, self.nkv, 2 * nk],
+            k.cv,
+            4 * nk,
+            -1,
+            nt,
+        ),
+    ])
+    st := self.kv.at.get(r.s) else return
+    js.add("prep", [
+        gpu.Job(
+            p: k.ps["kv"],
+            bufs: [k.cv, st.s0, st.s1],
+            consts: [pos0, self.nkv, self.hd, fbits(k.clip), fbits(self.eps)],
+            n: nt * 2 * self.nkv * self.hd,
+            tg: self.hd,
+        ),
+        gpu.Job(
+            p: k.ps["q"],
+            bufs: [k.raw, l.qclip, l.relclip, self.qb, k.rel],
+            consts: [
+                pos0,
+                k.rs,
+                self.nh,
+                self.hd,
+                k.nrel,
+                fbits(k.clip),
+                fbits(k.rel_clip),
+                fbits(k.floor),
+                fbits(if l.swa then 0.0 else k.alpha),
+            ],
+            n: nt * self.nh * self.hd,
+            tg: self.hd,
+        ),
+    ])
+    nq := self.nh * self.hd
+    js.add("attn", [gpu.Job(
+        p: k.ps["attn"],
+        bufs: [self.qb, st.s0, st.s1, k.rel, l.relb, k.raw, self.o2],
+        consts: [
+            pos0,
+            self.nh,
+            self.nkv,
+            self.hd,
+            if l.swa then k.win else 0,
+            if l.swa then k.win else k.extent,
+            k.nrel,
+            k.rs,
+            nq + self.nh * k.nrel,
+            fbits(1.0 / self.hd.to_float().sqrt()),
+        ],
+        n: nt * self.nh / k.nq * 32 * GEM_ATT,
+        tg: 32 * GEM_ATT,
+    )])
+    if o := self.layers[r.ip].o
+        js.add("att out", self.kp.prod(o, self.o2, 0, self.y, dim, nt, false, false))
+    out := self.ink_at(r.next)
+    js.add("conv", [self.ink_conv(
+        k,
+        l.conv[2],
+        h,
+        self.y,
+        [dim, dim, 0, 2 * nk, -1, 1, dim],
+        k.st,
+        out,
+        if r.base < 0 then -1 else self.ink_at(r.base),
+        nt,
+    )])
+    # Without experts the MLP adds nothing, and its convolution is one of zeros.
+    e := self.layers[r.ip].moe else return
+    b := self.ex else return
+    js.add("depth", [self.ink_mix(k, r.mlp, l.fq, 1, k.mixed, 0, nt)])
+    if msgs
+        self.ink_control(k, l, 3, k.mixed, 0, 0, nt, mut js)
+    js.add("norm", [self.norm(if msgs then k.turned else k.mixed, 0, l.fnorm, self.h, nt)])
+    self.moe_jobs(e, b, nt, mut js, keep: true)
+    js.add("conv", [self.ink_conv(
+        k,
+        l.conv[3],
+        h,
+        self.y,
+        [dim, dim, 0, 2 * nk + dim, -1, 1, dim],
+        k.st,
+        out,
+        out,
+        nt,
+    )])
+
+## The normed output of the last of `nt` tokens, into `h`.
+fn HybDev.ink_read(self, k HybInk, nt int, mut js HybJobs)
+    js.add("depth", [self.ink_mix(k, k.last, k.outq, 1, k.mixed, nt - 1, 1)])
+    js.add("norm", [self.norm(k.mixed, 0, self.lnf, self.h, 1)])
+
+HYB_INK_KERNELS := ["mix", "pair", "control", "conv", "kv", "q", "attn"]
+
+HYB_INK_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // For each token and each of nq queries of dim numbers, the softmax of the k RMS-normed states ids[off..] against it over
+    // sqrt(dim), and the normed states mixed by it: query j's rows from number j * tm * dim on. A threadgroup of 256 each.
+    kernel void ink_mix(device const float *st [[buffer(0)]], device const int *ids [[buffer(1)]], device const float *qs [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &dim [[buffer(4)]], constant int &tm [[buffer(5)]], constant int &off [[buffer(6)]],
+        constant int &k [[buffer(7)]], constant int &nq [[buffer(8)]], constant int &t0 [[buffer(9)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sa[8 * 64];
+        threadgroup float sb[8 * 64];
+        int j = int(g) % nq;
+        int row = int(g) / nq;
+        device const float *q = qs + j * dim;
+        for (int s = 0; s < k; s++) \{
+            device const float *x = st + (long(ids[off + s]) * long(tm) + long(t0 + row)) * long(dim);
+            float a = 0.0f;
+            float b = 0.0f;
+            for (int i = int(t); i < dim; i += 256) \{ float v = x[i]; a += v * v; b += v * q[i]; }
+            sa[int(sg) * 64 + s] = simd_sum(a);
+            sb[int(sg) * 64 + s] = simd_sum(b);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv[64];
+        float p[64];
+        float top = -1e30f;
+        for (int s = 0; s < k; s++) \{
+            float a = 0.0f;
+            float b = 0.0f;
+            for (int c = 0; c < 8; c++) \{ a += sa[c * 64 + s]; b += sb[c * 64 + s]; }
+            inv[s] = rsqrt(a / float(dim) + 1e-6f);
+            p[s] = b * inv[s] * rsqrt(float(dim));
+            top = max(top, p[s]);
+        }
+        float all = 0.0f;
+        for (int s = 0; s < k; s++) \{ p[s] = exp(p[s] - top); all += p[s]; }
+        long to = (long(j) * long(tm) + long(row)) * long(dim);
+        for (int i = int(t); i < dim; i += 256) \{
+            float y = 0.0f;
+            for (int s = 0; s < k; s++)
+                y += p[s] * inv[s] / all * st[(long(ids[off + s]) * long(tm) + long(t0 + row)) * long(dim) + long(i)];
+            out[to + long(i)] = y;
+        }
+    }
+
+    // A token's row of 2 dim: a and b, each RMS-normed. A threadgroup of 256 a half.
+    kernel void ink_pair(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *z [[buffer(2)]],
+        constant int &dim [[buffer(3)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        bool second = (int(g) & 1) != 0;
+        long from = long(int(g) / 2) * long(dim);
+        float s = 0.0f;
+        for (int i = int(t); i < dim; i += 256) \{ float v = second ? b[from + i] : a[from + i]; s += v * v; }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float all = 0.0f;
+        for (int c = 0; c < 8; c++) all += sh[c];
+        float inv = rsqrt(all / float(dim) + 1e-6f);
+        for (int i = int(t); i < dim; i += 256) z[long(g) * long(dim) + i] = (second ? b[from + i] : a[from + i]) * inv;
+    }
+
+    // out = x - tanh(f) x + tanh(g) m.
+    kernel void ink_control(device const float *x [[buffer(0)]], device const float *m [[buffer(1)]], device const float *g [[buffer(2)]],
+        device const float *f [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) out[i] = x[i] - tanh(f[i]) * x[i] + tanh(g[i]) * m[i];
+    }
+
+    // A thread a channel: the causal convolution of x's numbers xc on (rows of xs) after the nc - 1 rows of h, with taps w a channel
+    // and, where dc >= 0, taps a head from raw's numbers dc on (the newest first); the input added, the sum scaled.
+    kernel void ink_conv(device const float *x [[buffer(0)]], device float *h [[buffer(1)]], device const float *w [[buffer(2)]],
+        device const float *raw [[buffer(3)]], device const float *base [[buffer(4)]], device float *out [[buffer(5)]],
+        constant int &ch [[buffer(6)]], constant int &xs [[buffer(7)]], constant int &xc [[buffer(8)]], constant int &hc [[buffer(9)]],
+        constant int &dc [[buffer(10)]], constant int &heads [[buffer(11)]], constant int &os [[buffer(12)]], constant int &hw [[buffer(13)]],
+        constant int &nc [[buffer(14)]], constant int &rs [[buffer(15)]], constant int &adds [[buffer(16)]], constant int &nt [[buffer(17)]],
+        uint i [[thread_position_in_grid]]) \{
+        int c = int(i);
+        if (c >= ch) return;
+        float e[16];
+        for (int j = 0; j < nc - 1; j++) e[j] = h[j * hw + hc + c];
+        float sc = rsqrt((dc >= 0 ? 2.0f : 1.0f) * float(nc) + 1.0f);
+        int hb = c / (ch / heads) * nc;
+        for (int t = 0; t < nt; t++) \{
+            float v = x[long(t) * long(xs) + long(xc + c)];
+            e[nc - 1] = v;
+            float s = 0.0f;
+            for (int j = 0; j < nc; j++) s += w[c * nc + j] * e[j];
+            if (dc >= 0)
+                for (int j = 0; j < nc; j++) s += raw[long(t) * long(rs) + long(dc + hb + j)] * e[nc - 1 - j];
+            long at = long(t) * long(os) + long(c);
+            out[at] = (v + s) * sc + (adds != 0 ? base[at] : 0.0f);
+            for (int j = 0; j < nc - 1; j++) e[j] = e[j + 1];
+        }
+        for (int j = 0; j < nc - 1; j++) h[j * hw + hc + c] = e[j];
+    }
+
+    // The keys of a token within an L2 norm of th, its values RMS-normed a head, into the caches. A threadgroup of hd a head.
+    kernel void ink_kv(device const float *cv [[buffer(0)]], device INK_KV *kc [[buffer(1)]], device INK_KV *vc [[buffer(2)]],
+        constant int &pos0 [[buffer(3)]], constant int &nkv [[buffer(4)]], constant int &hd [[buffer(5)]], constant int &thb [[buffer(6)]],
+        constant int &epsb [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int tt = int(gid) / (2 * nkv);
+        int g = int(gid) % (2 * nkv);
+        float v = cv[long(gid) * long(hd) + long(t)];
+        sh[sg] = simd_sum(v * v);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s = 0.0f;
+        for (int k = 0; k < hd / 32; k++) s += sh[k];
+        float th = as_type<float>(thb);
+        long at = (long(pos0 + tt) * long(nkv) + long(g % nkv)) * long(hd) + long(t);
+        if (g < nkv) kc[at] = INK_KV(v * (th / max(sqrt(s), th)));
+        else vc[at] = INK_KV(v * rsqrt(s / float(hd) + as_type<float>(epsb)));
+    }
+
+    // The queries times their scales within an L2 norm of th, and the distance products within rth, each times the layer's
+    // temperature at the position. A threadgroup of hd a head.
+    kernel void ink_q(device const float *raw [[buffer(0)]], device const float *qclip [[buffer(1)]], device const float *rclip [[buffer(2)]],
+        device float *qo [[buffer(3)]], device float *ro [[buffer(4)]], constant int &pos0 [[buffer(5)]], constant int &rs [[buffer(6)]],
+        constant int &nh [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &nrel [[buffer(9)]], constant int &thb [[buffer(10)]],
+        constant int &rthb [[buffer(11)]], constant int &floorb [[buffer(12)]], constant int &alphab [[buffer(13)]],
+        uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int tt = int(gid) / nh;
+        int g = int(gid) % nh;
+        device const float *row = raw + long(tt) * long(rs);
+        float tau = 1.0f + as_type<float>(alphab) * log(max(1.0f, float(pos0 + tt + 1) / as_type<float>(floorb)));
+        float v = row[g * hd + int(t)] * qclip[g * hd + int(t)];
+        sh[sg] = simd_sum(v * v);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s = 0.0f;
+        for (int k = 0; k < hd / 32; k++) s += sh[k];
+        float th = as_type<float>(thb);
+        qo[long(gid) * long(hd) + long(t)] = v * (th / max(sqrt(s), th)) * tau;
+        if (t != 0) return;
+        device const float *r = row + nh * hd + g * nrel;
+        float a = 0.0f;
+        for (int j = 0; j < nrel; j++) \{ float z = r[j] * rclip[g * nrel + j]; a += z * z; }
+        float rth = as_type<float>(rthb);
+        float f = rth / max(sqrt(a), rth) * tau;
+        for (int j = 0; j < nrel; j++) ro[long(gid) * long(nrel) + long(j)] = r[j] * rclip[g * nrel + j] * f;
+    }
+
+    // `gem_attn` (ggem.ail) of each token: a head's scores plus the bias of their distance (relb's row by the head's products; none
+    // from extent on) less its sink (raw's number sc), one more score of 0 without a value, and the sums through the gates that
+    // follow the sinks in raw.
+    kernel void ink_attn(device const float *q0 [[buffer(0)]], device const INK_KV *kc [[buffer(1)]], device const INK_KV *vc [[buffer(2)]],
+        device const float *rel [[buffer(3)]], device const float *relb [[buffer(4)]], device const float *raw [[buffer(5)]],
+        device float *out [[buffer(6)]], constant int &pos0 [[buffer(7)]], constant int &nh [[buffer(8)]], constant int &nkv [[buffer(9)]],
+        constant int &hd [[buffer(10)]], constant int &win [[buffer(11)]], constant int &extent [[buffer(12)]], constant int &nrel [[buffer(13)]],
+        constant int &rs [[buffer(14)]], constant int &sc [[buffer(15)]], constant int &scaleb [[buffer(16)]],
+        uint gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup GA_V to[GA_N * 32];
+        threadgroup GA_V tm[GA_N];
+        threadgroup GA_V ts[GA_N];
+        int per = nh / GA_NQ;
+        int t = int(gid) / per;
+        int h0 = int(gid) % per * GA_NQ;
+        int kh = h0 / (nh / nkv);
+        int pos = pos0 + t;
+        device const float *q = q0 + long(t) * long(nh * hd);
+        device const float *rr = rel + (long(t) * long(nh) + long(h0)) * long(nrel);
+        device const float *row = raw + long(t) * long(rs);
+        float scale = as_type<float>(scaleb);
+        GA_V qv[GA_HP];
+        GA_V o[GA_HP];
+        for (int r = 0; r < GA_HP; r++) \{
+            for (int e = 0; e < GA_NQ; e++) GA_AT(qv[r], e) = q[(h0 + e) * hd + int(lane) + 32 * r] * scale;
+            o[r] = GA_V(0.0f);
+        }
+        GA_V sink = GA_V(0.0f);
+        for (int e = 0; e < GA_NQ; e++) GA_AT(sink, e) = row[sc + h0 + e];
+        GA_V m = GA_V(-1e30f);
+        GA_V sum = GA_V(0.0f);
+        int from = win > 0 ? max(0, pos + 1 - win) : 0;
+        long w = long(nkv * hd);
+        // Every SIMD group walks as far as the first, as in `gem_attn`.
+        for (int p0 = from; p0 <= pos; p0 += GA_N) \{
+            bool in = p0 + int(sg) <= pos;
+            int p = in ? p0 + int(sg) : pos;
+            long at = long(p) * w + long(kh * hd + int(lane));
+            device const INK_KV *k = kc + at;
+            device const INK_KV *v = vc + at;
+            GA_V d = GA_V(0.0f);
+            for (int r = 0; r < GA_HP; r++) d += qv[r] * float(k[32 * r]);
+            d = simd_sum(d) - sink;
+            if (pos - p < extent) \{
+                device const float *b = relb + (pos - p) * nrel;
+                for (int j = 0; j < nrel; j++) \{
+                    GA_V z = GA_V(0.0f);
+                    for (int e = 0; e < GA_NQ; e++) GA_AT(z, e) = rr[e * nrel + j];
+                    d += z * b[j];
+                }
+            }
+            if (!in) d = GA_V(-1e30f);
+            GA_V nm = max(m, d);
+            GA_V f = exp(m - nm);
+            GA_V x = exp(d - nm);
+            m = nm;
+            sum = sum * f + x;
+            for (int r = 0; r < GA_HP; r++) o[r] = o[r] * f + x * float(v[32 * r]);
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GA_V top = GA_V(0.0f);
+        for (int i = 0; i < GA_N; i++) top = max(top, tm[i]);
+        GA_V all = exp(-top);
+        for (int i = 0; i < GA_N; i++) all += ts[i] * exp(tm[i] - top);
+        GA_V fac = GA_V(0.0f);
+        if (lane < GA_N) fac = exp(tm[lane] - top) / all;
+        long oo = long(t) * long(nh * hd);
+        for (int r = 0; r < GA_HP; r++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[sg * 32 + lane] = o[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += GA_N) \{
+                GA_V a = GA_V(0.0f);
+                if (lane < GA_N) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0)
+                    for (int e = 0; e < GA_NQ; e++) \{
+                        int c = (h0 + e) * hd + j + 32 * r;
+                        out[oo + long(c)] = GA_AT(a, e) / (1.0f + exp(-row[sc + nh + c]));
+                    }
+            }
+        }
+    }
+"""
+
+## The mix over depth of four states for two queries, and the convolution of eight channels with taps of their own and a head, in
+## passes of two tokens and one that go on from each other, against `ink_mix` and `ink_conv`.
+@needs(fs) @test fn mixes_and_convolutions_are_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    f32s := |xs List[float]| [v.to_f32().to_float() for v in xs]
+    lib := dev.library(hyb_ink_msl(1, 32, false)) else err
+        return hyb_fail(err)
+    mix := lib.pipeline(dev, "ink_mix") else err
+        return hyb_fail(err)
+    conv := lib.pipeline(dev, "ink_conv") else err
+        return hyb_fail(err)
+    dim := 32
+    st := [3.0 * v for v in f32s(q35_noise(4 * 2 * dim, 3))]
+    qs := [5.0 * v for v in f32s(q35_noise(2 * dim, 5))]
+    ids := dev.buffer(16) else err
+        return hyb_fail(err)
+    ids.write_i32([2, 0, 3, 1])
+    out := hyb_zeros(dev, 2 * 2 * dim)?
+    hyb_test_run(dev, [gpu.Job(
+        p: mix,
+        bufs: [fbuf(dev, st)?, ids, fbuf(dev, qs)?, out],
+        consts: [dim, 2, 0, 4, 2, 0],
+        n: 256 * 4,
+        tg: 256,
+    )])?
+    got := out.read_f32(4 * dim)
+    for t in 0..2
+        row := |p int| st[(2 * p + t) * dim..(2 * p + t + 1) * dim]
+        want := ink_mix([row(2), row(0), row(3)], row(1), qs, dim)
+        for j in 0..2
+            for i in 0..dim
+                g := got[(2 * j + t) * dim + i]
+                assert(
+                    (g - want[j][i]).abs() < 1e-4,
+                    "query {j}, token {t}, {i}: {g} for {want[j][i]}",
+                )
+    # Three taps, two heads of four channels; a raw row is the channels, then three taps a head.
+    nt := 3
+    x := f32s(q35_noise(nt * 14, 7))
+    w := f32s(q35_noise(24, 9))
+    h := hyb_zeros(dev, 2 * 8)?
+    y := hyb_zeros(dev, nt * 8)?
+    mut ys := List[float]()
+    for part in [(0, 2), (2, 1)]
+        xs := fbuf(dev, x[part.0 * 14..(part.0 + part.1) * 14])?
+        hyb_test_run(dev, [gpu.Job(
+            p: conv,
+            bufs: [xs, h, fbuf(dev, w)?, xs, y, y],
+            consts: [8, 14, 0, 0, 8, 2, 8, 8, 3, 14, 0, part.1],
+            n: 8,
+        )])?
+        ys.extend(y.read_f32(part.1 * 8))
+    for t in 0..nt
+        r := x[t * 14..(t + 1) * 14]
+        want := ink_conv(x, t, 14, 0, r[..8], w, r[8..], 2, 3)
+        for c in 0..8
+            assert(
+                (ys[t * 8 + c] - want[c]).abs() < 1e-5,
+                "token {t}, channel {c}: {ys[t * 8 + c]} for {want[c]}",
+            )
