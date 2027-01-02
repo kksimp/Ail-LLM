@@ -1,0 +1,262 @@
+use std.gpu
+
+# What a few families' layers have beside ghyb.ail's, given in a file of their own on the processor (ergo.ail, spark.ail, beam.ail,
+# ricursive.ail, talkie.ail, bitnet.ail): residuals scaled number by number, experts whose outputs are each normed, heads normed before the output's gate,
+# values of a mix with the embedding, and queries scaled by their position.
+
+struct HybRes
+    ## The stream's and the branch's scales of the attention's sum and of the MLP's; none for 1.
+    aa gpu.Buffer? = none
+    ab gpu.Buffer? = none
+    fa gpu.Buffer? = none
+    fb gpu.Buffer? = none
+    ## What the MLP's output is scaled by before its norm.
+    y2 gpu.Buffer? = none
+    ## Ones, where each head of the attention's output is normed.
+    heads gpu.Buffer? = none
+    ## Ricursive's value matrix and its inputs' share of the normed state, the rest the embedding's.
+    val KMat? = none
+    share float = 1.0
+    ## Beam's scale by the position, of layers that do not rotate: its power and length.
+    power float = 0.0
+    length float = 1.0
+    ## Talkie's share of the embedding that each layer adds after its MLP.
+    skip float = 0.0
+    ## BitNet's norms before the output projection and before down.
+    sub1 gpu.Buffer? = none
+    sub2 gpu.Buffer? = none
+
+## Whether `m` is one of these.
+fn has_res(m Model) bool
+    is_ergo(m)
+        or is_spark(m)
+        or is_beam(m)
+        or is_ric(m)
+        or is_talkie(m)
+        or is_quark(m)
+        or m.layers.any(|l| has_sub(l))
+
+## `m` with what the plan's own layers take of such a family's file in the places where they look for it.
+fn hyb_model(m Model) Model
+    if not has_res(m)
+        and m.snl == none
+        and m.relay == none
+        and m.hrm == none
+        and m.gsw == none
+        and m.mm01 == none
+        return m
+    mut out := m
+    if d := m.mm01
+        return mm01_plain(m, d)
+    if g := m.gsw
+        if not g.rope
+            for i in 0..m.layers.len()
+                out.layers[i].rope = false
+    ones := [1.0 for _i in 0..m.cfg.dim]
+    if r := m.ergo
+        out.ergo = none
+        for i, e in r.layers.enumerate()
+            if mo := e.moe
+                mut k := mo
+                k.sh = e.sh
+                out.layers[i].moe = k
+    if r := m.spark
+        out.spark = none
+        for i in 0..m.layers.len()
+            out.layers[i].post1 = ones
+            out.layers[i].post2 = ones
+    if r := m.beam
+        out.beam = none
+        for i, l in r.layers.enumerate()
+            mut q := l.gate
+            q.bias = [l.gate_b[j * l.gate_b.len() / q.rows] for j in 0..q.rows]
+            out.layers[i].att_gate = [q]
+    if m.talkie != none
+        out.talkie = none
+        # A head's weights are its one gain over and over, whether the file has them as rows or not.
+        for i, l in m.layers.enumerate()
+            out.layers[i].qk_each = l.qn.len() == m.cfg.n_heads * m.cfg.hd
+    if h := m.hrm
+        out = hrm_unrolled(m, h)
+    if m.quark != none
+        # Its squares of a ReLU are its own code's on the processor.
+        out.cfg.act = ACT_RELU_SQR
+    out.ric = none
+    out.snl = none
+    out.relay = none
+    out
+
+## The limit of layer `li`'s SwiGLU, 0 for none.
+fn hyb_lim(m Model, li int) float
+    if r := m.ric
+        return r.clamp[li]
+    if g := mhc_of(m) then g.layers[li].lim else 0.0
+
+## The epsilon of the norms after a sublayer.
+fn hyb_post_eps(m Model) float
+    if g := m.glim
+        return g.post_eps
+    if s := m.spark then s.post_eps else m.cfg.eps
+
+## Layer `li`'s parts; none for other families.
+fn hyb_res(dev gpu.Device, m Model, li int) HybRes? ! Fail
+    if not has_res(m)
+        return none
+    c := m.cfg
+    l := m.layers[li]
+    mut out := HybRes()
+    if r := m.ergo
+        out.aa = fbuf(dev, r.layers[li].ares)?
+        out.fa = fbuf(dev, r.layers[li].fres)?
+    if r := m.spark
+        s := r.layers[li]
+        out.aa = fbuf(dev, s.ra)?
+        out.ab = fbuf(dev, s.rb)?
+        out.fa = fbuf(dev, s.fa)?
+        out.fb = fbuf(dev, s.fb)?
+        out.y2 = fbuf(dev, l.post2)?
+        out.heads = fbuf(dev, [1.0 for _i in 0..c.n_heads * c.hd])?
+    if is_beam(m) or is_quark(m)
+        # The sum of `i` branches.
+        part := |i int, s bool| [
+            if s then ((i - 1).to_float() / i.to_float()).sqrt() else 1.0 / i.to_float().sqrt()
+            for _k in 0..c.dim
+        ]
+        out.aa = fbuf(dev, part(2 * li + 2, true))?
+        out.ab = fbuf(dev, part(2 * li + 2, false))?
+        out.fa = fbuf(dev, part(2 * li + 3, true))?
+        out.fb = fbuf(dev, part(2 * li + 3, false))?
+    if r := m.beam
+        if not l.swa
+            out.power = r.temp_scale
+            out.length = r.temp_len
+    out.sub1 = hyb_floats(dev, l.sub1)?
+    out.sub2 = hyb_floats(dev, l.sub2)?
+    if r := m.talkie
+        out.ab = fbuf(dev, [r.o_s[li] for _i in 0..c.dim])?
+        out.fb = fbuf(dev, [r.down_s[li] for _i in 0..c.dim])?
+        out.skip = r.skip[li]
+    if r := m.ric
+        if not r.mix.is_empty()
+            out.val = kmat(dev, m, [l.v], true)?
+            out.share = r.mix[li]
+    out
+
+## The norms of `e`'s experts in layer `li` of `m`, and of their inputs.
+fn hyb_res_moe(dev gpu.Device, m Model, li int, e HybMoe) HybMoe ! Fail
+    mut out := e
+    if r := m.ergo
+        out.en = fbuf(dev, r.layers[li].exp_norm)?
+        out.en_each = true
+        out.en_eps = m.cfg.eps
+    if r := m.spark
+        out.ln = fbuf(dev, r.layers[li].pre_n)?
+        out.en = fbuf(dev, r.layers[li].post_n)?
+        out.en_before = true
+        out.en_eps = r.post_eps
+    out
+
+fn hyb_res_kernels(dev gpu.Device, mut ps Map[str, gpu.Pipeline]) ! Fail
+    lib := dev.library(HYB_RES_MSL) else err
+        return hyb_fail(err)
+    for e in ["resid", "times", "blend", "shift", "qpow", "ensum"]
+        ps[e] = lib.pipeline(dev, "hyb_{e}") else err
+            return Fail(msg: "hyb_{e}: {err}")
+
+## Whether the last layer adds a share of every token's embedding, which a pass cut to its last token does not hold in its place.
+fn HybDev.skips(self) bool
+    l := self.layers.last() else return false
+    if r := l.res then r.skip != 0.0 else false
+
+## The residual takes `y` in layer `l`, after its attention or (`second`) its MLP.
+fn HybDev.take(self, l HybLayer, second bool, scale float, nt int, mut js HybJobs)
+    r := l.res else
+        self.join_by(scale, nt, mut js)
+        return
+    a := if second then r.fa else r.aa
+    b := if second then r.fb else r.ab
+    if a == none and b == none
+        self.join_by(scale, nt, mut js)
+        return
+    js.add("add", [self.each(
+        "resid",
+        [self.x, self.y, a else self.ones, b else self.ones],
+        [self.dim, if a == none then 0 else 1, if b == none then 0 else 1],
+        nt * self.dim,
+    )])
+    if second and r.skip != 0.0
+        js.add("add", [self.each("add", [self.x, self.x0], [fbits(r.skip)], nt * self.dim)])
+
+## The post norm of the MLP's or the experts' output.
+fn HybDev.post_mlp(self, l HybLayer, nt int, mut js HybJobs)
+    if r := l.res
+        if w := r.y2
+            js.add("norm", [self.each("times", [self.y, w], [self.dim], nt * self.dim)])
+    if p := l.post2
+        js.add("norm", [self.post(self.y, p, nt)])
+
+HYB_RES_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // x = x a + y b, number by number of rows of w; without a (na 0) or b (nb 0) times 1.
+    kernel void hyb_resid(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *a [[buffer(2)]],
+        device const float *b [[buffer(3)]], constant int &w [[buffer(4)]], constant int &na [[buffer(5)]], constant int &nb [[buffer(6)]],
+        constant int &n [[buffer(7)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int f = int(i) % w;
+        x[i] = x[i] * (na != 0 ? a[f] : 1.0f) + y[i] * (nb != 0 ? b[f] : 1.0f);
+    }
+
+    // x's rows of w numbers times a.
+    kernel void hyb_times(device float *x [[buffer(0)]], device const float *a [[buffer(1)]], constant int &w [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] *= a[int(i) % w];
+    }
+
+    // out = a + (b - a) s.
+    kernel void hyb_blend(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &sb [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) out[i] = a[i] + (b[i] - a[i]) * as_type<float>(sb);
+    }
+
+    // out = y + b, rows of w numbers.
+    kernel void hyb_shift(device const float *y [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &w [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) out[i] = y[i] + b[int(i) % w];
+    }
+
+    // A token's w numbers times (1 + (its position + 1) / len) to the power p.
+    kernel void hyb_qpow(device float *x [[buffer(0)]], constant int &w [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &pb [[buffer(3)]], constant int &lenb [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        x[i] *= exp(as_type<float>(pb) * log(1.0f + float(pos0 + int(i) / w + 1) / as_type<float>(lenb)));
+    }
+
+    // out = the sum of a token's used experts' rows y of w numbers, each RMS-normed, times nw (a row an expert where each), before the
+    // norm where first, and by its weight. A threadgroup of 256 a token.
+    kernel void hyb_ensum(device const float *y [[buffer(0)]], device const float *wt [[buffer(1)]], device const int *ids [[buffer(2)]],
+        device const float *nw [[buffer(3)]], device float *out [[buffer(4)]], constant int &w [[buffer(5)]], constant int &used [[buffer(6)]],
+        constant int &each [[buffer(7)]], constant int &first [[buffer(8)]], constant int &epsb [[buffer(9)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        device float *o = out + long(g) * long(w);
+        for (int i = int(t); i < w; i += 256) o[i] = 0.0f;
+        for (int u = 0; u < used; u++) \{
+            int k = int(g) * used + u;
+            device const float *v = y + long(k) * long(w);
+            device const float *m = nw + (each != 0 ? long(ids[k]) * long(w) : 0L);
+            float s = 0.0f;
+            for (int i = int(t); i < w; i += 256) \{ float a = v[i] * (first != 0 ? m[i] : 1.0f); s += a * a; }
+            sh[sg] = simd_sum(s);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float a = 0.0f;
+            for (int i = 0; i < 8; i++) a += sh[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float q = rsqrt(a / float(w) + as_type<float>(epsb)) * wt[k];
+            for (int i = int(t); i < w; i += 256) o[i] += v[i] * m[i] * q;
+        }
+    }
+"""

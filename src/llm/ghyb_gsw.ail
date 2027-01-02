@@ -1,0 +1,224 @@
+use std.gpu
+
+# Granite Switch's adapters (gsw.ail) on the plan of ghyb.ail: a position's adapter slot follows from the activating tokens up to it,
+# and every product adds that slot's low-rank one.
+
+## A matrix's low-rank pairs of every slot, in half precision: `rank` rows of `cols` numbers, `outs` rows of `rank`.
+struct HybLora
+    a gpu.Buffer
+    b gpu.Buffer
+    rank int
+    cols int
+    outs int
+
+struct HybGsw
+    ## Which activating token each token of the pass is (-1: none), and its slot.
+    act gpu.Buffer
+    slot gpu.Buffer
+    ## What the first matrices make.
+    mid gpu.Buffer
+    n int
+    gain float
+    ps Map[str, gpu.Pipeline]
+
+fn hyb_gsw_why(g Gsw) str
+    for l in g.layers
+        for w in [l.q, l.k, l.v, l.o, l.g, l.u, l.dn]
+            if not w.a.bias.is_empty() or not w.b.bias.is_empty()
+                return "an adapter has a bias"
+    ""
+
+## The parts for passes of `tm` tokens, and the sums of the activating tokens up to each position among the caches; none for another
+## model.
+fn hyb_gsw(dev gpu.Device, m Model, kv ref HybKv, tm int, maxn int) HybGsw? ! Fail
+    g := m.gsw else return none
+    lib := dev.library(HYB_GSW_MSL) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in ["route", "down", "up"]
+        ps[n] = lib.pipeline(dev, "gsw_{n}") else err
+            return hyb_fail(err)
+    mut rank := 1
+    for l in g.layers
+        for w in [l.q, l.k, l.v, l.o, l.g, l.u, l.dn]
+            rank = rank.max(w.rank)
+    kv.at[m.layers.len()] = DevState(
+        gdn: false,
+        s0: hyb_zeros(dev, 2 * maxn)?,
+        s1: hyb_zeros(dev, 2 * maxn)?,
+        per: 8,
+    )
+    HybGsw(
+        act: hyb_zeros(dev, tm)?,
+        slot: hyb_zeros(dev, tm)?,
+        mid: hyb_zeros(dev, tm * rank)?,
+        n: g.act.len(),
+        gain: g.gain,
+        ps: ps,
+    )
+
+## Layer `li`'s adapters by `LORA_Q` and the others.
+fn hyb_loras(dev gpu.Device, m Model, li int) List[HybLora] ! Fail
+    mut out := List[HybLora]()
+    g := m.gsw else return out
+    l := g.layers[li]
+    for w in [l.q, l.k, l.v, l.o, l.g, l.u, l.dn]
+        out.push(HybLora(
+            a: hyb_halves(dev, m, [w.a])?,
+            b: hyb_halves(dev, m, [w.b])?,
+            rank: w.rank,
+            cols: w.a.cols,
+            outs: w.outs,
+        ))
+    out
+
+LORA_Q := 0
+LORA_O := 3
+LORA_GATE := 4
+LORA_UP := 5
+LORA_DOWN := 6
+
+## The pass's tokens `toks` for the router, and their embedding rows `xs` with each activating token's row its substitute's.
+fn HybDev.gsw_inputs(self, m Model, d HybGsw, toks List[int], xs List[float]) List[float]
+    g := m.gsw else return xs
+    mut ids := [-1 for _t in toks]
+    mut out := xs
+    for t in 0..toks.len()
+        for i in 0..g.act.len()
+            if g.act[i] == toks[t]
+                ids[t] = i
+        if ids[t] >= 0
+            e := embed_row(m, g.sub[ids[t]])
+            for j in 0..e.len()
+                out[t * self.dim + j] = e[j]
+    d.act.write_i32(ids)
+    out
+
+## The slots of a pass's `nt` tokens from position `pos0` on.
+fn HybDev.gsw_route(self, d HybGsw, pos0 int, nt int, mut js HybJobs)
+    h := self.kv.at.get(self.layers.len()) else return
+    js.add("adapter", [gpu.Job(
+        p: d.ps["route"],
+        bufs: [d.act, h.s0, d.slot],
+        consts: [pos0, nt, d.n, fbits(d.gain)],
+        n: 1,
+    )])
+
+## Adapters `k` to `k + n - 1` of `l` of the `nt` tokens' rows `x`, added to `out`'s rows of `stride` numbers one after the other.
+fn HybDev.loras(
+    self,
+    l HybLayer,
+    k int,
+    n int,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    stride int,
+    nt int,
+    mut js HybJobs,
+)
+    d := self.gsw else return
+    if l.lora.is_empty()
+        return
+    mut at := 0
+    for w in l.lora[k..k + n]
+        js.add("adapter", [
+            gpu.Job(
+                p: d.ps["down"],
+                bufs: [w.a, x, d.slot, d.mid],
+                consts: [w.rank, w.cols, nt * w.rank],
+                n: 32 * nt * w.rank,
+                tg: 32,
+            ),
+            gpu.Job(
+                p: d.ps["up"],
+                bufs: [w.b, d.mid, d.slot, out],
+                consts: [w.rank, w.outs, stride, at, nt * w.outs],
+                n: nt * w.outs,
+            ),
+        ])
+        at += w.outs
+
+HYB_GSW_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // The mean of the values of the positions so far by the softmax of their keys (gsw_slot): an activating token weighs 1, another
+    // exp(-2 gain); without any the slot is 0. h: the count of activating tokens up to each position and the sum of their values.
+    kernel void gsw_route(device const int *act [[buffer(0)]], device float *h [[buffer(1)]], device int *slot [[buffer(2)]],
+        constant int &pos0 [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &na [[buffer(5)]], constant int &gainb [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (i > 0) return;
+        float c = pos0 > 0 ? h[2 * pos0 - 2] : 0.0f;
+        float s = pos0 > 0 ? h[2 * pos0 - 1] : 0.0f;
+        float e = exp(-2.0f * as_type<float>(gainb));
+        for (int t = 0; t < nt; t++) \{
+            if (act[t] >= 0) \{
+                c += 1.0f;
+                s += float(act[t] + 1);
+            }
+            h[2 * (pos0 + t)] = c;
+            h[2 * (pos0 + t) + 1] = s;
+            float v = c > 0.0f ? s / (c + (float(pos0 + t + 1) - c) * e) : 0.0f;
+            slot[t] = int(floor(clamp(v, 0.0f, float(na)) + 0.5f));
+        }
+    }
+
+    // mid[t] = A_slot . x[t], a SIMD group a row.
+    kernel void gsw_down(device const half *a [[buffer(0)]], device const float *x [[buffer(1)]], device const int *slot [[buffer(2)]],
+        device float *mid [[buffer(3)]], constant int &rank [[buffer(4)]], constant int &cols [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int e = int(tid) / 32;
+        if (e >= n) return;
+        int t = e / rank;
+        device const half *w = a + long(slot[t] * rank + e % rank) * long(cols);
+        device const float *v = x + long(t) * long(cols);
+        float s = 0.0f;
+        for (int c = int(lane); c < cols; c += 32) s += float(w[c]) * v[c];
+        s = simd_sum(s);
+        if (lane == 0) mid[e] = s;
+    }
+
+    // out[t] += B_slot . mid[t], from number `at` of each row on.
+    kernel void gsw_up(device const half *b [[buffer(0)]], device const float *mid [[buffer(1)]], device const int *slot [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &rank [[buffer(4)]], constant int &outs [[buffer(5)]], constant int &stride [[buffer(6)]],
+        constant int &at [[buffer(7)]], constant int &n [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int t = int(i) / outs;
+        int r = int(i) % outs;
+        device const half *w = b + long(slot[t] * outs + r) * long(rank);
+        device const float *v = mid + long(t) * long(rank);
+        float s = 0.0f;
+        for (int c = 0; c < rank; c++) s += float(w[c]) * v[c];
+        out[long(t) * long(stride) + long(at + r)] += s;
+    }
+"""
+
+## Skipped where there is no GPU. The router's slots against `gsw_slot`, a pass after another.
+@needs(fs) @test fn the_routers_slots_are_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    p := dev.library(HYB_GSW_MSL)?.pipeline(dev, "gsw_route")?
+    g := Gsw(layers: [], act: [7, 9, 11], sub: [1, 2, 3], gain: 15.0, rope: true)
+    h := hyb_zeros(dev, 64)?
+    slot := hyb_zeros(dev, 8)?
+    mut seen := List[float]()
+    for toks in [[1, 2, 3], [7], [4, 9, 5, 6], [7, 11, 11, 2], [11, 11]]
+        ids := dev.buffer(4 * toks.len())?
+        ids.write_i32([
+            if t == 7 then 0 elif t == 9 then 1 elif t == 11 then 2 else -1
+            for t in toks
+        ])
+        hyb_test_run(dev, [gpu.Job(
+            p: p,
+            bufs: [ids, h, slot],
+            consts: [seen.len(), toks.len(), 3, fbits(g.gain)],
+            n: 1,
+        )])?
+        mut want := List[int]()
+        for t in toks
+            seen.push(t.to_float())
+            want.push(gsw_slot(g, seen))
+        assert_eq(slot.read_i32(toks.len()), want)
