@@ -2685,7 +2685,8 @@ On CUDA and Vulkan these plans, Gemma 4's and Dory's pack their matrices and mul
 Gemma 4 also make a pass's attention in that plan's tiles (`src/llm/gnv_attw.ail` for heads of 512 numbers), a token's in parts on all
 of the card, a delta net's pass with kernels of its own (`src/llm/gnv_gdn.ail`), and take up to 1,024 tokens a pass there, not 256. The card unpacks a pass's rows of the embedding table
 and of Gemma 4's per-layer table (`src/llm/gkrows.ail`), where they are in Q4_K, Q5_K, Q6_K or Q8_0.
-`AIL_LLM_NV_TILES=0` turns the attention's tiles off, `AIL_LLM_NV=0` all of it.
+`AIL_LLM_NV_TILES=0` turns the attention's tiles off, `AIL_LLM_NV=0` all of it. With `AIL_LLM_NV_FOLD=1` the product after
+a token's attention adds the attention's parts itself (off until it is timed).
 
 ## Gemma 4 on the GPU
 
