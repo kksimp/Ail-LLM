@@ -2641,8 +2641,8 @@ to 1,536 tokens.
   later norms and soft caps, OLMo 2, Granite, MiniCPM), those with LayerNorms and plain feed-forwards, also both sublayers of one
   input (GPT-2, GPT-NeoX, StarCoder 2, Falcon, StableLM 2), and matrices in Q2_K to Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4, F16 and BF16.
   Q4_0, IQ4_NL and IQ4_XS stay at 4.5 bits a weight on the card.
-  With experts too (`src/llm/gnv_moe.ail`): Granite 3.1's, OLMoE's, Qwen 3's, with a shared expert where the file has one. It
-  does not take a shared expert with a gate (Qwen 2 MoE), groups of experts, experts with a norm after them, ALiBi, heads that
+  With experts too (`src/llm/gnv_moe.ail`): Granite 3.1's, OLMoE's, Qwen 3's, with a shared expert where the file has one, also
+  one with a gate (Qwen 2 MoE), and gpt-oss's with its sinks. It does not take groups of experts, experts with a norm after them, ALiBi, heads that
   are no multiple of 32 numbers wide (Phi 2), IQ1 to IQ3 or MLX directories. `AIL_LLM_NV=1` says why a model is not taken, `AIL_LLM_NV=0` turns the plan off.
 - The cache starts with room for 4,096 positions (`AIL_LLM_GPU_START`) and grows with the text, up to what `--gpu-ctx`'s
   default allows. Where the card has no memory left the generation goes on on the CPU.

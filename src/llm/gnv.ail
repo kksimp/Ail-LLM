@@ -36,7 +36,7 @@ struct NvLayer
     post2 gpu.Buffer
     ## The layer turns by the second table and, with a window, looks at its last positions only.
     alt bool
-    ## The weights of q's norm and k's, a head each.
+    ## The weights of q's norm and k's, a head each; without those norms the heads' sinks, where the model has them.
     qkn gpu.Buffer
     qkv NvMat
     o NvMat
@@ -95,6 +95,8 @@ pub struct NvDev
     scores gpu.Buffer
     ## The norms of q and k are over all heads (`nv_qkall`).
     qkall bool
+    ## A sink a head (`NvLayer.qkn`).
+    sinks bool
     logits gpu.Buffer
     part gpu.Buffer
     none gpu.Buffer
@@ -175,7 +177,7 @@ fn nv_why(m Model) str
     c := m.cfg
     if m.head.fmt == FMT_MLX
         return "its weights are not GGUF's"
-    p := std_plan(m) else err
+    p := std_plan(m, sinks: true) else err
         return err.msg
     if p.swa > 0 and c.swa_chunked
         return "attention windows in chunks"
@@ -207,6 +209,11 @@ fn nv_why(m Model) str
             return "its layers' shapes"
         if not l.qn.is_empty() and not nv_qk_heads(c, l) and not nv_qk_all(c, l)
             return "q and k norms of {l.qn.len()} numbers"
+        if l.sinks.is_empty() != m.layers[0].sinks.is_empty()
+            or not (l.sinks.is_empty() or l.qn.is_empty())
+            return "sinks in some layers or beside q and k norms"
+        if nv_oai(l) != nv_oai(m.layers[0])
+            return "gpt-oss's activation in some layers"
         if l.qn.is_empty() != m.layers[0].qn.is_empty()
             return "q and k norms in some layers"
         for q in nv_mats(l)
@@ -214,9 +221,14 @@ fn nv_why(m Model) str
                 return why
     nv_mat_why(m.d, m.head)
 
-## The define of the soft cap on the attention's scores (Gemma 2), "" for none.
-fn nv_cap(c Config) str
-    if c.att_softcap == 0.0 then "" else "#define NV_CAP {c.att_softcap}f\n"
+## The defines of the soft cap on the attention's scores (Gemma 2) and of a sink a head (gpt-oss), "" for none.
+fn nv_cap(m Model) str
+    cap := if m.cfg.att_softcap == 0.0 then "" else "#define NV_CAP {m.cfg.att_softcap}f\n"
+    if m.layers[0].sinks.is_empty() then cap else "{cap}#define NV_SINK 1\n"
+
+## Whether the experts of `l` have gpt-oss's clamped activation.
+fn nv_oai(l Layer) bool
+    if mo := l.moe then mo.act == MOE_OAI else false
 
 ## The matrices of `l` but for its routed experts'.
 fn nv_mats(l Layer) List[QLin]
@@ -367,7 +379,7 @@ fn nv_open(m Model, limit int, passes bool = true) NvDev ! Fail
         return nv_fail(err)
     if not nv_on(dev)
         return Fail(msg: "{dev.name()} keeps std.gpu.token's plan")
-    mut plan := std_plan(m)?
+    mut plan := std_plan(m, sinks: true)?
     if plan.pairs
         # a file in llama.cpp's rotation order: our kernels turn the halves of a head, so the rows of q and k move
         plan.perm = [if j < c.hd / 2 then 2 * j else 2 * (j - c.hd / 2) + 1 for j in 0..c.hd]
@@ -385,7 +397,7 @@ fn nv_open(m Model, limit int, passes bool = true) NvDev ! Fail
     qg := nv_share(c.n_heads, c.n_kv, c.hd)
     gp := (46 * qg / c.n_heads).max(1)
     sgs := if qg * c.hd > 512 then 12 else NV_ATT
-    at := "#define NV_PP {nv_parts(c.n_heads)}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n{nv_cap(c)}"
+    at := "#define NV_PP {nv_parts(c.n_heads)}\n#define NV_HD {c.hd}\n#define NV_VS {vs}\n#define NV_VN {c.hd / 32 / vs}\n#define NV_HV half{vt}\n#define NV_FV float{vt}\n#define NV_QKN {if qk then 1 else 0}\n{nv_cap(m)}"
     windows := if plan.swa > 0 then [0, plan.swa] else [0]
     if qg > 1
         src := "{at}#define NV_SG {sgs}\n#define NV_QG {qg}\n#define NV_GP {gp}\n{GNV_HEAD_MSL}\n{GNV_ATTN_MSL}\n{GNV_ATTG_MSL}"
@@ -432,7 +444,7 @@ fn nv_open(m Model, limit int, passes bool = true) NvDev ! Fail
                 qkn: if qk or qkall then fbuf(
                     dev,
                     std_norm_w(plan, l.qn, c.n_heads).concat(std_norm_w(plan, l.kn, c.n_kv)),
-                )? else zero,
+                )? elif l.sinks.is_empty() then zero else fbuf(dev, l.sinks)?,
                 qkv: up.mat(m, [l.q, l.k, l.v], [ph, ph, 0])?,
                 o: up.mat(m, [l.o], [0])?,
                 gu: if ff.is_empty() then no_mat else up.mat(m, ff[..ff.len() - 1], [0, 0])?,
@@ -478,6 +490,7 @@ fn nv_open(m Model, limit int, passes bool = true) NvDev ! Fail
         pick: if moe then nv_own(dev, 4 * 2 * NV_PICKS)? else zero,
         scores: if moe then nv_own(dev, 4 * 512)? else zero,
         qkall: qkall,
+        sinks: not m.layers[0].sinks.is_empty(),
         logits: nv_own(dev, 4 * (m.head.rows + 3))?,
         part: nv_own(dev, 8 * 64)?,
         none: zero,
@@ -489,7 +502,7 @@ fn nv_open(m Model, limit int, passes bool = true) NvDev ! Fail
         gp: gp,
         sgs: sgs,
         hd: c.hd,
-        act: std_act(m),
+        act: if nv_oai(m.layers[0]) then NV_OAI else std_act(m),
         eps: c.eps,
         scale: if plan.att_scale > 0.0 then plan.att_scale else 1.0 / c.hd.to_float().sqrt(),
         emb_scale: c.emb_scale,
@@ -498,7 +511,7 @@ fn nv_open(m Model, limit int, passes bool = true) NvDev ! Fail
         upload_ms: 0,
     )
     if passes
-        d.pass = nv_pass(d, if dev.coop_matrix() then 1 else 0, qk, nv_cap(c))?
+        d.pass = nv_pass(d, if dev.coop_matrix() then 1 else 0, qk, nv_cap(m))?
     if post
         ps.m["post"] = dev.pipeline(
             "#define NV_WIN 0\n#define NV_COOP 0\n#define NV_HD {c.hd}\n#define NV_QKN 0\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}",
@@ -915,6 +928,9 @@ fn nv_pair(a NvMat) bool
 fn nv_rows8(a NvMat) bool
     a.parts.len() > 0 and (env.get("AIL_LLM_NV_R8") else "") == "1"
 
+## gpt-oss's activation in `nv_gluf`.
+NV_OAI := 5
+
 ## 1.0's bits, given to the kernels as a constant.
 NV_ONE := 1065353216
 
@@ -1277,7 +1293,13 @@ fn NvDev.pass_jobs(
         ))
         js.push(gpu.Job(
             p: self.ps.m[(if l.alt and self.swa > 0 then "pass att win" else "pass att")],
-            bufs: [p.q, self.kv.kc[li], self.kv.vc[li], p.att],
+            bufs: if self.sinks then [
+                p.q,
+                self.kv.kc[li],
+                self.kv.vc[li],
+                p.att,
+                l.qkn,
+            ] else [p.q, self.kv.kc[li], self.kv.vc[li], p.att],
             consts: [self.nh, self.nkv, pos0, nt],
             n: (nt + 16 * p.asg / p.ah - 1) / (16 * p.asg / p.ah) * (self.nh / p.ah) * 32 * p.asg,
             tg: 32 * p.asg,
@@ -1299,6 +1321,9 @@ fn NvDev.pass_jobs(
                 continue
         if not self.parallel
             self.mid_jobs(p, l, nt, mut js)?
+        if e := l.moe
+            if w := e.shg
+                js.push(self.sh_gate(w, p.h, none, p.mid, nv_ffn(l.gu), nt))
         # nv_act leaves a sixteenth: half precision holds the largest products then
         if self.post
             self.gemm(l.down, p.mid, p.y, nt, false, 16.0, mut js)?

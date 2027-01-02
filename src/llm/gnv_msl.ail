@@ -29,6 +29,18 @@ GNV_HEAD_MSL := """
         return int(b << (24u - 8u * (z & 3u))) >> 24;
     }
     // an attention score under its soft cap
+    // a head's sink: one more score `s`, of no value, beside the score `m` the sums start with
+    #ifndef NV_SINK
+    #define NV_SINK 0
+    #endif
+    #define NV_SINKS(s, m, sum, n, o) \{ \\
+            float sk = s; \\
+            float mx = max(m, sk); \\
+            float e0 = exp(m - mx); \\
+            sum = e0 + exp(sk - mx); \\
+            m = mx; \\
+            for (int i = 0; i < n; i++) o[i] = o[i] * e0; \\
+        }
     #ifdef NV_CAP
     #define NV_SOFT(x) (NV_CAP * tanh((x) / NV_CAP))
     #else
@@ -36,6 +48,13 @@ GNV_HEAD_MSL := """
     #endif
     // a plain feed-forward's activation (`std_act`): SiLU, GELU in its tanh form, ReLU squared, GELU in its erf form (from a
     // Chebyshev fit, within 1.2e-7), ReLU
+    // a gated feed-forward's: the gate `g` by SiLU, by GELU (1) or gpt-oss's clamped form (5), times the up `u`
+    static inline float nv_gluf(int act, float g, float u) \{
+        if (act == 0) return g / (1.0f + exp(-g)) * u;
+        if (act == 1) return 0.5f * g * (1.0f + tanh(0.79788456f * g * (1.0f + 0.044715f * g * g))) * u;
+        float c = min(g, 7.0f);
+        return c / (1.0f + exp(-1.702f * c)) * (clamp(u, -7.0f, 7.0f) + 1.0f);
+    }
     static inline float nv_actf(int act, float v) \{
         if (act == 0) return v / (1.0f + exp(-v));
         if (act == 1) return 0.5f * v * (1.0f + tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
@@ -1141,8 +1160,7 @@ GNV_MV_END_MSL := """
                     e += bias[n0 * 4u + at];
                 }
     #endif
-                float a = act == 0 ? v / (1.0f + exp(-v)) : 0.5f * v * (1.0f + tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
-                out[at] = a * e;
+                out[at] = nv_gluf(act, v, e);
             }
     #else
             if (lane == 0u && (r < 4 || two != 0u)) \{
@@ -1263,6 +1281,9 @@ GNV_ATTN_MSL := """
         // the position itself starts the sums of part 0's SIMD group 0
         float m = NV_SOFT(simd_sum(d0) * scale);
         float sum = 1.0f;
+    #if NV_SINK
+        NV_SINKS(qkn[h], m, sum, NV_VN, o)
+    #endif
         if (sg != 0u || part != 0) \{
             m = -1e30f;
             sum = 0.0f;
@@ -1457,6 +1478,9 @@ GNV_ATTG_MSL := """
                 }
                 m[z] = NV_SOFT(simd_sum(d) * scale);
                 sum[z] = 1.0f;
+    #if NV_SINK
+                NV_SINKS(qkn[h0 + z], m[z], sum[z], NV_VN, (o + z * NV_VN))
+    #endif
             }
         }
     #if NV_WIN
@@ -2050,8 +2074,7 @@ GNV_GEMM_MSL := """
                             e += bias[up + uint(r)];
                         }
     #endif
-                        float a = add == 0 ? g / (1.0f + exp(-g)) : 0.5f * g * (1.0f + tanh(0.79788456f * g * (1.0f + 0.044715f * g * g)));
-                        out[uint(t) * uint(rows) + uint(r)] = half(a * e * 0.0625f);
+                        out[uint(t) * uint(rows) + uint(r)] = half(nv_gluf(add, g, e) * 0.0625f);
                     }
                 }
             }
@@ -2159,8 +2182,7 @@ GNV_PASS_MSL := """
         long c = long(int(i) % n4);
         float4 v = gu[t * long(2 * n4) + c];
         float4 e = gu[t * long(2 * n4) + c + long(n4)];
-        float4 a = act == 0 ? v / (1.0f + exp(-v)) : 0.5f * v * (1.0f + tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
-        mid[i] = half4(a * e * 0.0625f);
+        mid[i] = half4(float4(nv_gluf(act, v.x, e.x), nv_gluf(act, v.y, e.y), nv_gluf(act, v.z, e.z), nv_gluf(act, v.w, e.w)) * 0.0625f);
     }
 
     // Each token's queries, normed, rotated and scaled, to qb, its keys and values to the caches: a SIMD group a head.
@@ -2250,8 +2272,13 @@ GNV_PASS_MSL := """
     #else
         device half *out [[buffer(3)]],
     #endif
+    #if NV_SINK
+        device const float *sinks [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]],
+        constant int &pos0 [[buffer(7)]], constant int &ntok [[buffer(8)]], uint g
+    #else
         constant int &nh [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &pos0 [[buffer(6)]],
         constant int &ntok [[buffer(7)]], uint g
+    #endif
     #endif
         [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
@@ -2320,9 +2347,15 @@ GNV_PASS_MSL := """
         }
         threadgroup float *mo = ss + s0 * (16 * NV_AK);
         // above a masked score, so that a block wholly before the window adds nothing
+    #if NV_SINK
+        float m = sinks[h0 + s0 / ts];
+        float sum = ln < 16 ? 1.0f : 0.0f;
+        bool fresh = false;
+    #else
         float m = -1e20f;
         float sum = 0.0f;
         bool fresh = true;
+    #endif
         NV_ACCS(o, NV_HS)
         uint4 kn[NV_AR];
         uint4 vn[NV_AR];

@@ -22,6 +22,8 @@ struct NvMoe
     gating int
     norm bool
     scale float
+    ## The weights of the shared expert's gate.
+    shg gpu.Buffer? = none
 
 ## The most picks a token may have, and the numbers a token's picks take: their experts, then their weights.
 NV_PICKS := 32
@@ -37,13 +39,13 @@ fn nv_moe_why(d bytes, c Config, l Layer) str
         return why
     if c.norm_ln or c.parallel
         return "experts behind LayerNorms and in parallel blocks are"
-    if mo.router_raw or mo.sh_inp.len() > 0 or mo.xo.len() > 0
-        return "a router of the layer's input and a gate of the shared expert are"
+    if mo.router_raw or mo.xo.len() > 0
+        return "a router of the layer's input is"
     if mo.gating == GATE_SQRT_SOFTPLUS or mo.used > NV_PICKS or mo.router.rows != mo.n
         return "this router is"
     if mo.gstride != mo.ffn or mo.goff != 0 or mo.uoff != 0
         return "gates and ups in one tensor are"
-    if mo.act != (if c.act == ACT_GELU_TANH then MOE_GELU else MOE_SILU)
+    if mo.act != MOE_OAI and mo.act != (if c.act == ACT_GELU_TANH then MOE_GELU else MOE_SILU)
         return "experts of another activation are"
     if mo.dpad > 0 or not mo.exp_scale.is_empty() or mo.xin != none or mo.xdn != none
         return "folded or scaled experts are"
@@ -73,6 +75,7 @@ fn NvUp.experts(self, m Model, l Layer) NvMoe? ! Fail
         gating: mo.gating,
         norm: mo.norm,
         scale: if mo.scale == 0.0 then 1.0 else mo.scale,
+        shg: if mo.sh_inp.is_empty() or mo.sh.is_empty() then none else fbuf(self.dev, mo.sh_inp)?,
     )
 
 ## The numbers of a router, whatever its format.
@@ -237,6 +240,29 @@ GNV_MOE_MSL := """
         x[i] = x[i] + v * as_type<float>(scaleb);
     }
 
+    // The shared expert's gate: a threadgroup a token.
+    #define NV_SHG(NAME, NV_T4, NORMED) \\
+    kernel void NAME(device const float4 *w [[buffer(0)]], device const NV_T4 *x [[buffer(1)]], device const float4 *gw [[buffer(2)]], \\
+        device NV_T4 *mid [[buffer(3)]], constant int &d4 [[buffer(4)]], constant int &n4 [[buffer(5)]], constant int &epsb [[buffer(6)]], \\
+        uint g [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], \\
+        uint lane [[thread_index_in_simdgroup]]) \{ \\
+        threadgroup float2 part[4]; \\
+        float2 s = float2(0.0f); \\
+        for (int i = int(ti); i < d4; i += 128) \{ \\
+            float4 y = float4(x[long(g) * long(d4) + long(i)]); \\
+            s += NORMED ? float2(dot(w[i], y), 0.0f) : float2(dot(w[i], y * gw[i]), dot(y, y)); \\
+        } \\
+        s = simd_sum(s); \\
+        if (lane == 0u) part[sg] = s; \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        s = (part[0] + part[1]) + (part[2] + part[3]); \\
+        float z = NORMED ? s.x : s.x * rsqrt(s.y / float(4 * d4) + as_type<float>(epsb)); \\
+        z = 1.0f / (1.0f + exp(-z)); \\
+        for (int i = int(ti); i < n4; i += 128) mid[long(g) * long(n4) + long(i)] = NV_T4(float4(mid[long(g) * long(n4) + long(i)]) * z); \\
+    }
+    NV_SHG(nv_shg, float4, false)
+    NV_SHG(nv_shgh, half4, true)
+
     // The RMSNorm over all heads of the queries (even threadgroups) and keys (odd ones) of each token's `raw`, in place.
     kernel void nv_qkall(device float4 *raw [[buffer(0)]], device const float4 *w [[buffer(1)]], constant int &nq [[buffer(2)]],
         constant int &nk [[buffer(3)]], constant int &epsb [[buffer(4)]], uint tid [[thread_position_in_threadgroup]],
@@ -266,7 +292,7 @@ fn NvDev.need_experts(self, e NvMoe) ! Fail
             "nv_pick",
         ) else err
             return Fail(msg: "nv_pick: {err}")
-        for k in ["route", "score", "plan", "gather"]
+        for k in ["route", "score", "plan", "gather", "shg", "shgh"]
             self.ps.m[k] = lib.pipeline(self.dev, "nv_{k}") else err
                 return Fail(msg: "nv_{k}: {err}")
     for z in [(e.gu, 1), (e.down, 2)]
@@ -347,9 +373,30 @@ fn NvDev.expert_step(self, l NvLayer, e NvMoe, mut js List[gpu.Job])
     # the shared expert reads the residual before the others add to it
     if l.gu.parts.len() > 0
         js.push(self.mv(l.gu, self.x, l.ln2, self.mids, 2))
+        if w := e.shg
+            js.push(self.sh_gate(w, self.x, l.ln2, self.mids, nv_ffn(l.gu), 1))
     js.push(self.slots(e, self.mid, self.none, self.x, 2))
     if l.gu.parts.len() > 0
         js.push(self.mv(l.down, self.mids, none, self.x, 1))
+
+## `mid`, `n` numbers of each of `nt` tokens, times the sigmoid of the token's product by `w`: of the residual `x` normed by
+## `norm`, or of a pass's normed halves and `mid` in halves.
+fn NvDev.sh_gate(
+    self,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    norm gpu.Buffer?,
+    mid gpu.Buffer,
+    n int,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: self.ps.m[(if norm == none then "shgh" else "shg")],
+        bufs: [w, x, norm else self.none, mid],
+        consts: [self.dim / 4, (n + 3) / 4, fbits(self.eps)],
+        n: nt * 128,
+        tg: 128,
+    )
 
 ## The tiles of tokens that `nt` tokens' picks of `e` make at most.
 fn nv_tiles_most(e NvMoe, nt int) int
