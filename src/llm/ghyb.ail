@@ -70,6 +70,8 @@ struct HybLayer
     ## The numbers of a head that turn, its first.
     nr int = 0
     loop bool = false
+    ## The gate and up matrices packed for one product (`KNv.mlp`), in place of `gate` and `up`.
+    gu NvMat? = none
 
 pub struct HybDev
     dev gpu.Device
@@ -351,7 +353,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             mats.extend(hyb_mats(l))
     if z := m.zaya
         mats.extend(z.layers.map(|l| l.r_in))
-    kp := kprod_open(dev, mats, "HYB", more: hyb_router_fmts(m))?
+    kp := kprod_open(dev, mats, "HYB", more: hyb_router_fmts(m), nv: tm)?
     gates := m.layers.any(|l| l.qgate)
     mut ps := hyb_kernels(dev, m, if gates then tm * nh_hd(c) else 0)?
     if l := m.layers.find(|l| has_gdn(l))
@@ -375,6 +377,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     # Each matrix is the file's own pages on Metal (a product each), as in gdory.ail; `AIL_LLM_HYB_STACK=1` stacks the ones
     # that read the same input in a copy.
     apart := (env.get("AIL_LLM_HYB_STACK") else (if metal then "0" else "1")) == "0"
+    how := kp.how(apart)
     mut layers := List[HybLayer]()
     mut moes := List[HybMoe]()
     mut gr := 1
@@ -413,7 +416,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         if not l.post2.is_empty()
             y.post2 = fbuf(dev, l.post2)?
         if g := l.att_gate.first()
-            y.agate = kmat(dev, m, [g], apart)?
+            y.agate = kmat(dev, m, [g], how)?
             gr = gr.max(g.rows)
         if r := m.rwkv
             w := r.layers[li]
@@ -423,9 +426,9 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 r,
                 w,
                 li == 0,
-                apart,
-            )? else hyb_rwkv6(dev, m, r, w, li, apart)?
-            y.o = kmat(dev, m, [w.o], apart)?
+                how,
+            )? else hyb_rwkv6(dev, m, r, w, li, how)?
+            y.o = kmat(dev, m, [w.o], how)?
             y.ln2 = fbuf(dev, w.ln2)?
             y.rec = DevState(
                 gdn: true,
@@ -433,14 +436,13 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 s1: hyb_zeros(dev, c.dim * r.hs)?,
             )
             if r.mlp
-                y.gate = kmat(dev, m, [w.f_gate], apart)?
-                y.up = kmat(dev, m, [w.f_up], apart)?
-                y.down = kmat(dev, m, [w.f_down], apart)?
+                hyb_gated(dev, m, [w.f_gate, w.f_up, w.f_down], how, 0, mut y)?
+                y.down = kmat(dev, m, [w.f_down], how)?
             ffn = ffn.max(if r.mlp then w.f_up.rows else w.c_k.rows)
             layers.push(y)
             continue
         if s := l.ssm
-            h := hyb_ssm(dev, m, s, apart)?
+            h := hyb_ssm(dev, m, s, how)?
             y.rec = DevState(
                 gdn: true,
                 s0: hyb_zeros(dev, (s.d_conv - 1) * h.ch)?,
@@ -455,7 +457,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         if v := l.conv
             if v.l > 0
                 y.conv = fbuf(dev, v.w)?
-                y.qkv = kmat(dev, m, [l.q], apart)?
+                y.qkv = kmat(dev, m, [l.q], how)?
                 y.rec = DevState(
                     gdn: true,
                     s0: hyb_zeros(dev, (v.l - 1) * c.dim)?,
@@ -463,7 +465,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 )
                 rs = rs.max(l.q.rows)
         if g := l.gdn
-            w := hyb_gdn(dev, m, l, g, apart)?
+            w := hyb_gdn(dev, m, l, g, how)?
             y.rec = DevState(
                 gdn: true,
                 s0: hyb_zeros(dev, 3 * w.conv)?,
@@ -475,20 +477,20 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             y.gd = w
         if a := l.mla
             if a.nh > 0
-                w := hyb_mla(dev, m, a)?
+                w := hyb_mla(dev, m, a, how)?
                 y.mla = w
                 ch = ch.max(a.rank + a.rope)
                 rs = rs.max(a.nh * (a.nope + a.rope))
                 di = di.max(w.q.rows)
         elif hyb_att(l)
-            y.qkv = kmat(dev, m, [l.q, l.k, l.v], apart)?
+            y.qkv = kmat(dev, m, [l.q, l.k, l.v], how)?
             if not l.qn.is_empty()
                 y.qk = fbuf(dev, l.qn.concat(l.kn))?
         if hyb_att(l)
             n := (2 * maxn * nkv * hd + 3) / 4
             kv.at[li] = DevState(gdn: false, s0: hyb_zeros(dev, n)?, s1: hyb_zeros(dev, n)?)
         if hyb_att(l) or has_conv(l) or has_gdn(l)
-            y.o = kmat(dev, m, [l.o], apart)?
+            y.o = kmat(dev, m, [l.o], how)?
         if is_zaya(m)
             # The raw rows of the last two positions.
             y.rec = DevState(
@@ -512,10 +514,8 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 if has_moe(l)
                     ff = mo.sh
             if not ff.is_empty()
-                if ff.len() == 3
-                    y.gate = kmat(dev, m, [ff[0]], apart)?
-                y.up = kmat(dev, m, [ff[ff.len() - 2]], apart)?
-                y.down = kmat(dev, m, [ff[ff.len() - 1]], apart)?
+                hyb_gated(dev, m, ff, how, hyb_act(c), mut y)?
+                y.down = kmat(dev, m, [ff[ff.len() - 1]], how)?
                 ffn = ffn.max(ff[ff.len() - 2].rows)
         layers.push(y)
     qs := if atts then c.n_heads * hd else 1
@@ -525,14 +525,14 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         kp: kp,
         layers: layers,
         kv: kv,
-        head: kmat(dev, m, [m.head], apart)?,
+        head: kmat(dev, m, [m.head], how)?,
         lnf: fbuf(dev, m.norm)?,
         lnfb: if m.norm_b.is_empty() then none else fbuf(dev, m.norm_b)?,
         emb: if m.embd_norm.is_empty() then none else fbuf(dev, m.embd_norm)?,
         embb: if m.embd_norm_b.is_empty() then none else fbuf(dev, m.embd_norm_b)?,
         mix: mix,
         ex: hyb_experts(dev, moes, c.dim, tm)?,
-        zaya: hyb_zaya(dev, m, tm)?,
+        zaya: hyb_zaya(dev, m, how, tm)?,
         mla: if mla > 0 then gem_att(dev, mla, c.n_heads, 0, tm)? else none,
         wins: if atts and m.layers.any(|l| l.swa) then gem_att(
             dev,
@@ -544,7 +544,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         inv_swa: fbuf(dev, if m.inv_swa.is_empty() then [0.0] else m.inv_swa)?,
         gts: hyb_zeros(dev, tm * gr)?,
         gkind: if c.gate_log2 then 2 elif c.gate_softplus then 1 else 0,
-        act: if c.act == ACT_GELU_TANH then 1 elif c.act == ACT_GELU_ERF then 2 else 0,
+        act: if rwkv then 0 else hyb_act(c),
         rope_mag: if c.rope_mscale > 0.0 then c.rope_mscale else 1.0,
         inv: fbuf(dev, if m.inv_freq.is_empty() then [0.0] else m.inv_freq)?,
         ones: hyb_zeros(dev, 1)?,
@@ -562,7 +562,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         sc: hyb_zeros(dev, if att > 0 then 1 else tm * qs)?,
         ga: hyb_zeros(dev, tm * ffn)?,
         up: hyb_zeros(dev, tm * ffn)?,
-        logits: hyb_zeros(dev, m.head.rows)?,
+        logits: hyb_zeros(dev, m.head.rows + 3)?,
         tok: hyb_zeros(dev, 2)?,
         dim: c.dim,
         ffn: ffn,
@@ -581,6 +581,21 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     )
     out.upload_ms = time.now_ms() - t0
     out
+
+## The gated MLP's function: 0 SiLU, 1 GELU in its tanh form, 2 GELU.
+fn hyb_act(c Config) int
+    if c.act == ACT_GELU_TANH then 1 elif c.act == ACT_GELU_ERF then 2 else 0
+
+## The MLP's matrices `qs` (gate, up and down, or the last two) but the down one, for layer `y`.
+fn hyb_gated(dev gpu.Device, m Model, qs List[QLin], how KHow, act int, mut y HybLayer) ! Fail
+    if v := how.nv
+        if qs.len() == 3 and act < 2 and nv_mat_why(qs[2]) == ""
+            if a := v.mat(m, qs[..2], true)?
+                y.gu = a
+                return
+    if qs.len() == 3
+        y.gate = kmat(dev, m, [qs[0]], how)?
+    y.up = kmat(dev, m, [qs[qs.len() - 2]], how)?
 
 ## The plan's own kernels by name, in `m`'s shapes.
 fn hyb_kernels(dev gpu.Device, m Model, qg int) Map[str, gpu.Pipeline] ! Fail
@@ -672,7 +687,7 @@ fn hyb_halves(dev gpu.Device, m Model, qs List[QLin]) gpu.Buffer ! Fail
     b
 
 ## Mixer `s` on the device.
-fn hyb_ssm(dev gpu.Device, m Model, s Ssm, apart bool) HybSsm ! Fail
+fn hyb_ssm(dev gpu.Device, m Model, s Ssm, how KHow) HybSsm ! Fail
     ones := |n int| [1.0 for _i in 0..n]
     HybSsm(
         v2: s.v2,
@@ -681,9 +696,9 @@ fn hyb_ssm(dev gpu.Device, m Model, s Ssm, apart bool) HybSsm ! Fail
         rank: s.rank,
         ng: s.n_group,
         ch: ssm_channels(s),
-        inp: kmat(dev, m, [s.inp], apart)?,
-        out: kmat(dev, m, [s.out], apart)?,
-        xproj: if s.v2 then none else kmat(dev, m, [s.xproj], apart)?,
+        inp: kmat(dev, m, [s.inp], how)?,
+        out: kmat(dev, m, [s.out], how)?,
+        xproj: if s.v2 then none else kmat(dev, m, [s.xproj], how)?,
         dt: if s.v2 then none else hyb_halves(dev, m, [s.dt])?,
         cw: fbuf(dev, s.conv)?,
         cb: fbuf(dev, s.conv_b)?,
@@ -856,7 +871,7 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
         and l.qkv != none
         and l.post1 == none
         and l.agate == none
-        and (m == 1 or self.kp.tiled)
+        and (m == 1 or self.kp.tiled or (if o := l.o then o.nv != none else false))
     if s := l.ssm
         if r := l.rec
             self.ssm_jobs(s, r, nt, m, mut js)
@@ -927,25 +942,38 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
 ## The MLP of `nt` tokens whose normed inputs `h` holds, into the residual: SwiGLU, or without a gate the squares of a ReLU;
 ## nothing in a layer without one.
 fn HybDev.mlp_jobs(self, l HybLayer, nt int, mut js HybJobs)
-    up := l.up else return
     down := l.down else return
-    n := nt * up.rows
-    if gate := l.gate
-        js.add("mlp gate", self.kp.prod(gate, self.h, 0, self.ga, up.rows, nt, false, false))
-        js.add("mlp up", self.kp.prod(up, self.h, 0, self.up, up.rows, nt, false, false))
-        js.add("swiglu", [
-            if self.act == 0 then self.each(
-                "swiglu",
-                [self.ga, self.up, self.ga],
-                [],
-                n,
-            ) else self.each("geglu", [self.ga, self.up], [self.act], n),
-        ])
-    else
-        js.add("mlp up", self.kp.prod(up, self.h, 0, self.ga, up.rows, nt, false, false))
-        js.add("relu", [self.each("relusq", [self.ga], [], n)])
-    # Squares can pass half's range.
-    js.add("mlp down", self.kp.prod(down, self.ga, 0, self.y, self.dim, nt, false, l.gate == none))
+    if v := self.kp.nv
+        if gu := l.gu
+            if d := down.nv
+                js.add("mlp", v.mlp(gu, d, self.h, self.ga, self.y, self.act, nt, false))
+    if up := l.up
+        n := nt * up.rows
+        if gate := l.gate
+            js.add("mlp gate", self.kp.prod(gate, self.h, 0, self.ga, up.rows, nt, false, false))
+            js.add("mlp up", self.kp.prod(up, self.h, 0, self.up, up.rows, nt, false, false))
+            js.add("swiglu", [
+                if self.act == 0 then self.each(
+                    "swiglu",
+                    [self.ga, self.up, self.ga],
+                    [],
+                    n,
+                ) else self.each("geglu", [self.ga, self.up], [self.act], n),
+            ])
+        else
+            js.add("mlp up", self.kp.prod(up, self.h, 0, self.ga, up.rows, nt, false, false))
+            js.add("relu", [self.each("relusq", [self.ga], [], n)])
+        # Squares can pass half's range.
+        js.add("mlp down", self.kp.prod(
+            down,
+            self.ga,
+            0,
+            self.y,
+            self.dim,
+            nt,
+            false,
+            l.gate == none,
+        ))
     if w := l.shg
         js.add("sh gate", [gpu.Job(
             p: self.ps["shgate"],

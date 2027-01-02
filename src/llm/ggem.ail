@@ -19,9 +19,12 @@ struct GemLayer
     o KMat
     post1 gpu.Buffer?
     ln2 gpu.Buffer
-    gate KMat
-    up KMat
+    ## The gate and up matrices, or both packed for one product (`KNv.mlp`).
+    gate KMat?
+    up KMat?
+    gu NvMat?
     down KMat
+    ffn int
     post2 gpu.Buffer?
     ## The per-layer input's gate, its projection back and that one's norm.
     ig KMat?
@@ -163,7 +166,7 @@ fn gem_mats(m Model, g G4, i int) List[QLin]
 fn gem_small(dev gpu.Device, m Model, q QLin, kp KProd) KMat ! Fail
     b := g4_bf16(m.d, q)
     if b.len() == 0
-        return kmat(dev, m, [q], true)
+        return kmat(dev, m, [q], kp.how(true))
     w := dev.buffer(b.len()) else err
         return kp_fail(err)
     w.put_range(0, b, 0, b.len())
@@ -245,6 +248,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         mats,
         "GEM",
         more: [std_fmt(FMT_BF16)].concat(if g.pl > 0 then [std_fmt(g.pl_proj.fmt)] else []),
+        nv: tm,
     )?
     mut ps := Map[str, gpu.Pipeline]()
     lib := dev.library(GEM_MSL) else err
@@ -257,6 +261,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
     ps["argmax"] = qlib.pipeline(dev, "q35_argmax") else err
         return hyb_fail(err)
     apart := (env.get("AIL_LLM_GEM_STACK") else (if dev.spirv() then "1" else "0")) == "0"
+    how := kp.how(apart)
     ones := |n int| [1.0 for _i in 0..n]
     mut atts := Map[str, GemAtt]()
     mut layers := List[GemLayer]()
@@ -273,10 +278,18 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         name := gem_shape(hd, c.n_heads / nkv, win)
         if not atts.contains(name)
             atts[name] = gem_att(dev, hd, c.n_heads / nkv, win, tm)?
-        qkv := kmat(dev, m, if src == i then [l.q, l.k, l.v] else [l.q], apart)?
+        qkv := kmat(dev, m, if src == i then [l.q, l.k, l.v] else [l.q], how)?
         rs = rs.max(qkv.rows)
         wide = wide.max(c.n_heads * hd)
         ffn = ffn.max(l.up.rows)
+        # Gemma 3n's first layers keep a part of the gate alone
+        sparse := m.g3n != none and i < SPARSE_LAYERS
+        gu := if c.act != ACT_GELU_ERF and not sparse and nv_mat_why(l.down) == "" then knv_mat(
+            how.nv,
+            m,
+            [l.gate, l.up],
+            true,
+        )? else none
         layers.push(GemLayer(
             ln: fbuf(dev, l.ln1)?,
             qkv: qkv,
@@ -284,12 +297,14 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
                 dev,
                 (if l.qn.is_empty() then ones(hd) else l.qn).concat(if l.kn.is_empty() then ones(hd) else l.kn),
             )?,
-            o: kmat(dev, m, [l.o], apart)?,
+            o: kmat(dev, m, [l.o], how)?,
             post1: if l.post1.is_empty() then none else fbuf(dev, l.post1)?,
             ln2: fbuf(dev, l.ln2)?,
-            gate: kmat(dev, m, [l.gate], apart)?,
-            up: kmat(dev, m, [l.up], apart)?,
-            down: kmat(dev, m, [l.down], apart)?,
+            gate: if gu == none then kmat(dev, m, [l.gate], how)? else none,
+            up: if gu == none then kmat(dev, m, [l.up], how)? else none,
+            gu: gu,
+            ffn: l.up.rows,
+            down: kmat(dev, m, [l.down], how)?,
             post2: if l.post2.is_empty() then none else fbuf(dev, l.post2)?,
             ig: if g.pl > 0 then gem_small(dev, m, gl.inp_gate, kp)? else none,
             proj: if g.pl > 0 then gem_small(dev, m, gl.proj, kp)? else none,
@@ -318,7 +333,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
     full := g.kv_from.min(c.n_layers)
     bans := gem_bans(m)
     pln := tm * c.n_layers * g.pl
-    plp := if g.pl > 0 then kmat(dev, m, [g.pl_proj], true)? else none
+    plp := if g.pl > 0 then kmat(dev, m, [g.pl_proj], kp_file())? else none
     some := if p := plp then KMat(
         parts: [KPart(w: p.parts[0].w, fmt: p.parts[0].fmt, rows: full * g.pl)],
         rows: full * g.pl,
@@ -333,7 +348,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         kv: kv,
         n3: n3,
         pl_embd: g.pl_embd,
-        head: kmat(dev, m, [m.head], apart)?,
+        head: kmat(dev, m, [m.head], how)?,
         lnf: fbuf(dev, m.norm)?,
         pl_proj: plp,
         pl_some: some,
@@ -355,7 +370,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         rows: hyb_zeros(dev, pln)?,
         pj: hyb_zeros(dev, pln)?,
         pli: hyb_zeros(dev, pln)?,
-        logits: hyb_zeros(dev, m.head.rows)?,
+        logits: hyb_zeros(dev, m.head.rows + 3)?,
         tok: hyb_zeros(dev, 2)?,
         dim: c.dim,
         nh: c.n_heads,
@@ -491,9 +506,24 @@ fn GemDev.gate_job(self, nt int, at int, stride int) gpu.Job
 ## The MLP of `h` into `y`; `cut`: the kernel of its activation where that is not the plan's own.
 fn GemDev.mlp_jobs(self, l GemLayer, cut gpu.Pipeline?, nt int, mut js HybJobs)
     kp := self.kp
-    ff := l.up.rows
-    js.add("mlp gate", kp.prod(l.gate, self.h, 0, self.ga, ff, nt, false, false))
-    js.add("mlp up", kp.prod(l.up, self.h, 0, self.up, ff, nt, false, false))
+    ff := l.ffn
+    if v := kp.nv
+        if gu := l.gu
+            if d := l.down.nv
+                js.add("mlp", v.mlp(
+                    gu,
+                    d,
+                    self.h,
+                    self.ga,
+                    self.y,
+                    if self.silu then 0 else 1,
+                    nt,
+                    false,
+                ))
+    gate := l.gate else return
+    up := l.up else return
+    js.add("mlp gate", kp.prod(gate, self.h, 0, self.ga, ff, nt, false, false))
+    js.add("mlp up", kp.prod(up, self.h, 0, self.up, ff, nt, false, false))
     js.add("glu", [
         if p := cut then gpu.Job(p: p, bufs: [self.ga, self.up], consts: [ff], n: 256 * nt, tg: 256) else gpu.Job(
             p: self.ps["glu"],

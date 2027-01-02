@@ -1,0 +1,384 @@
+use std.env
+use std.gpu
+
+# The matrix products of gkprod.ail on CUDA and Vulkan: the NVIDIA plan's packed matrices and kernels (gnv.ail, gnv_msl.ail),
+# one matrix stack at a time, for the plans whose layers that plan does not run (ghyb.ail, ggem.ail).
+
+## What a `KProd` has for packed matrices.
+struct KNv
+    dev gpu.Device
+    ps ref NvPipes
+    ## 1: tensor cores sum a pass's tiles; the columns whose sums they keep in halves first ("0": none).
+    coop int
+    hs str
+    up NvUp
+    ## A pass's inputs in half precision, the gated MLP's output, and the sums of a product's pieces.
+    h gpu.Buffer
+    mid gpu.Buffer
+    part gpu.Buffer
+
+## How `kmat` makes matrices: each one apart or neighbours stacked, and packed for the kernels here where `nv` runs them.
+struct KHow
+    apart bool
+    nv KNv? = none
+
+## Matrices by numbers in the file's own blocks, each apart.
+fn kp_file() KHow
+    KHow(apart: true)
+
+KNV_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    // y = s x in halves, four numbers a thread.
+    kernel void kp_half(device const float4 *x [[buffer(0)]], device half4 *y [[buffer(1)]], constant int &s [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        y[i] = half4(x[i] * as_type<float>(s));
+    }
+"""
+
+## The packed products for `mats` in passes of up to `tm` tokens, or none where the device keeps the others.
+fn knv_open(dev gpu.Device, mats List[QLin], tm int) KNv? ! Fail
+    if not nv_on(dev)
+        return none
+    some := mats.filter(|q| nv_mat_why(q) == "")
+    if some.is_empty()
+        return none
+    mut wide := 1
+    mut most := 32 * 1024 * 1024
+    for q in some
+        wide = wide.max(q.cols)
+        most = most.max(nv_size(nv_fmt(q.fmt), q.rows, q.cols).min(64 * 1024 * 1024))
+    ps := ref NvPipes(m: Map[str, gpu.Pipeline](), runs: Map[int, List[gpu.Job]]())
+    pk := dev.library("{GNV_HEAD_MSL}\n{GNV_PACK_MSL}") else err
+        return nv_fail(err)
+    for k in ["pack4", "pack6", "pack8"]
+        ps.m[k] = pk.pipeline(dev, "nv_{k}") else err
+            return Fail(msg: "nv_{k}: {err}")
+    coop := if dev.coop_matrix() then 1 else 0
+    ps.coop = coop
+    lib := dev.library("#define NV_WIN 0\n#define NV_COOP {coop}\n#define NV_HD 32\n#define NV_QKN 0\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}") else err
+        return nv_fail(err)
+    ps.m["pass sum"] = lib.pipeline(dev, "nv_sum") else err
+        return Fail(msg: "nv_sum: {err}")
+    ps.m["half"] = dev.pipeline(KNV_MSL, "kp_half") else err
+        return Fail(msg: "kp_half: {err}")
+    zero := dev.buffer(16) else err
+        return nv_fail(err)
+    # a product's tiles read whole strips of tokens
+    tt := (tm + 127) / 128 * 128
+    KNv(
+        dev: dev,
+        ps: ps,
+        coop: coop,
+        hs: if coop == 1
+            and dev.coop_half_sums() then (env.get("AIL_LLM_NV_HALF") else "256") else "0",
+        up: NvUp(dev: dev, ps: ps, stage: nv_buf(dev, most)?, most: most, perm: zero, none: zero),
+        h: nv_own(dev, 2 * tt * wide)?,
+        mid: nv_own(dev, 2 * tt * wide)?,
+        part: nv_own(dev, 4 * 64 * 64 * NV_TILES)?,
+    )
+
+## `qs` stacked and packed with the kernels of one token and of a pass, or none where these kernels do not run one of them.
+## `glu`: a gate and its up matrix, multiplied in one product (`KNv.glu`).
+fn KNv.mat(self, m Model, qs List[QLin], glu bool) NvMat? ! Fail
+    for i, q in qs.enumerate()
+        if nv_mat_why(q) != "" or i + 1 < qs.len() and q.rows % 4 != 0 or glu and q.rows % 4 != 0
+            return none
+    if glu and (qs[0].rows != qs[1].rows or nv_fmt(qs[0].fmt) != nv_fmt(qs[1].fmt))
+        return none
+    a := self.up.mat(m, qs, [0 for _ in qs])?
+    for out in (if glu then [2] else [0, 1])
+        self.need(a, out)?
+    for p in a.parts
+        for gt in [32, 64]
+            self.tile(p.fmt, gt, glu)?
+    a
+
+## `KNv.mat` where there are packed products.
+fn knv_mat(nv KNv?, m Model, qs List[QLin], glu bool) NvMat? ! Fail
+    v := nv else return none
+    v.mat(m, qs, glu)?
+
+## Compiles one token's kernel for `a`: to an output (0), added to it (1) or act(gate) times up (2).
+fn KNv.need(self, a NvMat, out int) ! Fail
+    k := nv_mv_name(a, false, out)
+    if self.ps.m.contains(k)
+        return
+    self.ps.m[k] = self.dev.pipeline(
+        "{nv_mv_head(a, false, out)}#define NV_MEAN 0\n#define NV_PP 0\n{GNV_HEAD_MSL}\n{nv_mv_msl(a)}",
+        "nv_mv",
+    ) else err
+        return Fail(msg: "nv_mv: {err}")
+
+## The tile of a product of `rows` rows and `nt` tokens: `NvDev.shape`.
+fn knv_shape(rows int, nt int, glu bool)(int, int, int)
+    (if nt <= 32 or (not glu and rows * nt <= 1536 * 128) then 32 else 64, 64, 32)
+
+fn knv_tile(f int, gt int, glu bool) str
+    "gemm {f} {gt} {glu}"
+
+fn KNv.tile(self, f int, gt int, glu bool) ! Fail
+    if self.ps.m.contains(knv_tile(f, gt, glu))
+        return
+    self.ps.m[knv_tile(f, gt, glu)] = self.dev.pipeline(
+        nv_tile_msl(self.coop, self.hs, f, gt, 64, 32, glu),
+        "nv_gemm",
+    ) else err
+        return Fail(msg: "nv_gemm: {err}")
+
+## One token's product by `a` of `x` from byte `xo` on, into `out` from number `at` on; `mode` as `need`'s `out`.
+fn KNv.one(self, a NvMat, x gpu.Buffer, xo int, out gpu.Buffer, at int, mode int, act int) gpu.Job
+    # what is added to `out` is scaled by the third
+    mut consts := [a.cols, NV_ONE, NV_ONE, 0, act]
+    mut groups := 0
+    for i in 0..3
+        if i < a.parts.len()
+            p := a.parts[i]
+            consts.extend([p.fmt, p.off, (p.rows + 3) / 4])
+            if mode != 2 or i == 0
+                groups += if mode != 2 and nv_rows8(a) then (p.rows + 7) / 8 else (p.rows + 3) / 4
+        else
+            consts.extend([0, 0, 0])
+    gpu.Job(
+        p: self.ps.m[nv_mv_name(a, false, mode)],
+        bufs: [a.w, x, self.up.none, self.up.none, out],
+        consts: consts,
+        n: (groups + 3) / 4 * 128,
+        tg: 128,
+        offs: [0, xo, 0, 0, 4 * at],
+    )
+
+## `h` = `s` times `n` numbers of `x` from byte `xo` on.
+fn KNv.half(self, x gpu.Buffer, xo int, n int, s float) gpu.Job
+    gpu.Job(p: self.ps.m["half"], bufs: [x, self.h], consts: [fbits(s)], n: (n + 3) / 4, offs: [xo])
+
+## `out[t * stride + to ..] (+)= mul a x[t]` for the `nt` tokens of `x`, which is in half precision (`NvDev.gemm`).
+fn KNv.pass(
+    self,
+    a NvMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    to0 int,
+    stride0 int,
+    nt int,
+    add bool,
+    mul float,
+) List[gpu.Job]
+    mut js := List[gpu.Job]()
+    mut at := to0
+    mut i := 0
+    while i < a.parts.len()
+        p := a.parts[i]
+        mut ps := [p]
+        while i + ps.len() < a.parts.len() and a.parts[i + ps.len()].fmt == p.fmt
+            ps.push(a.parts[i + ps.len()])
+        mut rows := 0
+        for q in ps
+            rows += q.rows
+        gt, gr, k := knv_shape(rows, nt, false)
+        mut tiles := 0
+        for q in ps
+            tiles += (q.rows + gr - 1) / gr
+        tiles *= (nt + gt - 1) / gt
+        alone := a.parts.len() == 1 and p.rows % 4 == 0 and to0 == 0 and stride0 == p.rows
+        np0 := if alone then (NV_TILES / tiles.max(1)).min(a.cols / 512).max(1) else 1
+        cs := ((a.cols + 255) / 256 + np0 - 1) / np0 * 256
+        np := if np0 == 1 then 1 else (a.cols + cs - 1) / cs
+        dst := if np > 1 then self.part else out
+        js.push(gpu.Job(
+            p: self.ps.m[knv_tile(p.fmt, gt, false)],
+            bufs: [a.w, x, dst, self.up.none],
+            consts: [
+                a.cols,
+                p.rows,
+                nt,
+                NV_ONE,
+                if add and np == 1 then 1 else 0,
+                if np > 1 then p.rows else stride0,
+                at,
+                0,
+                fbits(mul),
+                if np > 1 then cs else (a.cols + 255) / 256 * 256,
+                if ps.len() > 1 then ps[1].rows else 0,
+                if ps.len() > 1 then (ps[1].off - p.off) / 4 else 0,
+                if ps.len() > 2 then ps[2].rows else 0,
+                if ps.len() > 2 then (ps[2].off - ps[1].off) / 4 else 0,
+            ],
+            n: np * tiles * (gr * k / 32),
+            tg: gr * k / 32,
+            offs: [p.off],
+        ))
+        if np > 1
+            js.push(gpu.Job(
+                p: self.ps.m["pass sum"],
+                bufs: [dst, out],
+                consts: [nt * p.rows / 4, np, if add then 1 else 0],
+                n: nt * p.rows / 4,
+            ))
+        for q in ps
+            at += q.rows
+        i += ps.len()
+    js
+
+## `mid[t] = act(gate x[t]) * (up x[t])` of the stack `a` (act 0: SiLU, 1: GELU's tanh form), and `down` times it into `out`, or
+## added to it: one token's through `ga`, whose numbers are single precision; a pass's in halves.
+fn KNv.mlp(
+    self,
+    a NvMat,
+    down NvMat,
+    x gpu.Buffer,
+    ga gpu.Buffer,
+    out gpu.Buffer,
+    act int,
+    nt int,
+    add bool,
+) List[gpu.Job]
+    if nt == 1
+        return [
+            self.one(a, x, 0, ga, 0, 2, act),
+            self.one(down, ga, 0, out, 0, if add then 1 else 0, 0),
+        ]
+    g := a.parts[0]
+    gt, gr, k := knv_shape(g.rows, nt, true)
+    mut js := [self.half(x, 0, nt * a.cols, 1.0)]
+    js.push(gpu.Job(
+        p: self.ps.m[knv_tile(g.fmt, gt, true)],
+        bufs: [a.w, self.h, self.mid, self.up.none],
+        consts: [
+            a.cols,
+            g.rows,
+            nt,
+            NV_ONE,
+            act,
+            g.rows,
+            0,
+            0,
+            (a.parts[1].off - g.off) / 4,
+            (a.cols + 255) / 256 * 256,
+            0,
+            0,
+            0,
+            0,
+        ],
+        n: (g.rows + gr - 1) / gr * ((nt + gt - 1) / gt) * (gr * k / 16),
+        tg: gr * k / 16,
+        offs: [g.off],
+    ))
+    # the product leaves a sixteenth: half precision holds the largest numbers then
+    js.extend(self.pass(down, self.mid, out, 0, down.rows, nt, add, 16.0))
+    js
+
+# ---- Tests ----
+
+fn knv_dot(a List[float], b List[float]) float
+    mut s := 0.0
+    for c in 0..a.len()
+        s += a[c] * b[c]
+    s
+
+## The packed products against plain sums: stacks of one to three formats, one token and passes, set and added, halves past
+## their range, and a gated MLP. Nothing is checked without CUDA or Vulkan (`AIL_GPU=vulkan AIL_GPU_VK_SPLIT=1` has a container's).
+@needs(fs) @test fn packed_stacks_of_three_formats_are_plain_sums()
+    knv_test([0, 1, 2], [1, 5], false)?
+
+@needs(fs) @test fn packed_tiles_of_64_tokens_are_plain_sums()
+    knv_test([3], [70], false)?
+
+@needs(fs) @test fn packed_mlps_are_plain_sums()
+    knv_test([4], [1, 40, 70], true)?
+
+fn knv_test(set List[int], nts List[int], glu bool) !
+    dev := gpu.open() else return
+    if not nv_on(dev)
+        return
+    cols := 1280
+    dim := 64
+    mut m := nvt_model([FMT_Q4_K for _ in 0..8], 256, 2)
+    mut all := b""
+    mut qs := List[QLin]()
+    for s in [
+        (FMT_Q4_K, 96),
+        (FMT_Q6_K, 64),
+        (FMT_Q8_0, 132),
+        (FMT_Q4_K, 99),
+        (FMT_Q4_K, 64),
+        (FMT_Q6_K, 96),
+    ]
+        qs.push(test_glin(all.len(), s.1, cols, s.0, 0, 0))
+        all = all + nvt_blocks(
+            s.0,
+            s.1 * cols / (if s.0 == FMT_Q8_0 then 32 else 256),
+            7 * qs.len(),
+        )
+    # a gate and its up matrix of `dim` inputs, a down matrix of 1280
+    mdim := 256
+    for s in [(FMT_Q4_K, 1280), (FMT_Q4_K, 1280)]
+        qs.push(test_glin(all.len(), s.1, mdim, s.0, 0, 0))
+        all = all + nvt_blocks(s.0, s.1 * mdim / 256, 7 * qs.len())
+    m.d = all
+    kp := kprod_open(dev, [qs[i] for i in (if glu then [4, 6, 7] else set)], "HYB", nv: 130)?
+    v := kp.nv else
+        assert(false, "no packed products")
+        return
+    rows := [[dequant_row(m.d, q, m.bf, r) for r in 0..q.rows] for q in qs]
+    for nt in nts
+        x := [(3.0 * z).to_f32().to_float() for z in q35_noise(nt * cols, nt)]
+        bx := fbuf(dev, x)?
+        if not glu
+            a := kmat(dev, m, [qs[i] for i in set], kp.how(false))?
+            assert(a.nv != none)
+            for wide in [false, true]
+                # `to` numbers ahead of the product and `gap` after each token's stay as they are
+                to := if set.len() > 1 then 8 else 0
+                gap := if nt > 1 and set.len() > 1 then 16 else 0
+                add := wide
+                st := a.rows + gap
+                out := fbuf(dev, [0.25 for _ in 0..to + nt * st + 4])?
+                f := if wide then 30000.0 else 1.0
+                bw := if wide then fbuf(dev, [f * z for z in x])? else bx
+                dev.run_all(kp.prod_at(a, bw, 0, out, to, st, nt, add, wide))?
+                got := out.read_f32(to + nt * st)
+                mut top := 0.0
+                mut far := 0.0
+                for t in 0..nt
+                    xt := x[t * cols..(t + 1) * cols]
+                    mut r := 0
+                    for i in set
+                        for w in rows[i]
+                            if r % 7 == t % 7 or nt == 1
+                                y := f * knv_dot(w, xt) + (if add then 0.25 else 0.0)
+                                top = top.max(y.abs())
+                                far = far.max((y - got[to + t * st + r]).abs())
+                            r += 1
+                assert(far < 0.002 * top, "stack {set}, {nt} tokens, wide {wide}: {far} of {top}")
+                if to > 0
+                    assert_eq(got[to - 1], 0.25)
+            continue
+        y := x[..nt * mdim]
+        gu := v.mat(m, [qs[6], qs[7]], true)?
+        down := v.mat(m, [qs[4]], false)?
+        g := gu else continue
+        d := down else continue
+        for act in [0, 1]
+            ga := hyb_zeros(dev, nt * 1280)?
+            out := fbuf(dev, [0.25 for _ in 0..nt * dim])?
+            dev.run_all(v.mlp(g, d, fbuf(dev, y)?, ga, out, act, nt, true))?
+            got := out.read_f32(nt * dim)
+            mut top := 0.0
+            mut far := 0.0
+            for t in [0, nt - 1]
+                yt := y[t * mdim..(t + 1) * mdim]
+                mut mid := List[float]()
+                for r in 0..1280
+                    z := knv_dot(rows[6][r], yt)
+                    mid.push(
+                        (if act == 0 then z / (1.0 + (-z).exp()) else gelu_tanh(z)) * knv_dot(
+                            rows[7][r],
+                            yt,
+                        ),
+                    )
+                for r in 0..dim
+                    s := 0.25 + knv_dot(rows[4][r], mid)
+                    top = top.max(s.abs())
+                    far = far.max((s - got[t * dim + r]).abs())
+            assert(far < 0.003 * top, "MLP of act {act}, {nt} tokens: {far} of {top}")
