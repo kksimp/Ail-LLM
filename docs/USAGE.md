@@ -2668,7 +2668,7 @@ of 32, 64, 128 or 256 numbers.
 
 `tools/gpu_kinds.sh` makes a small file of random weights for each of these kinds and compares the GPU's text with the exact CPU mode's.
 
-`AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
+`AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_TAIL=0` multiplies a pass's last tokens in a tile of 64 too instead of a small one, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
 a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the matrices that read the same input into one.
 `AIL_LLM_HYB_ATTP="HEADS PARTS"` sets how a written token's attention is spread: the query heads a threadgroup and the parts of the
 positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more.
@@ -2683,7 +2683,7 @@ CPU. Gemma 3n (`src/llm/ggem3n.ail`) runs on the same plan, with its four stream
 per-layer embeddings stays in the file and is read a row a token by the CPU. Cache, `--prefix-file` and kept
 starts are `--gpu-token hyb`'s. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-gemma-4)). It
-needs SIMD groups of 32 lanes. `AIL_LLM_GEM_PROF`, `_PASS`, `_TILES`, `_STACK` and `_AHEAD` are the `AIL_LLM_HYB_` switches above.
+needs SIMD groups of 32 lanes. `AIL_LLM_GEM_PROF`, `_PASS`, `_TAIL`, `_TILES`, `_STACK` and `_AHEAD` are the `AIL_LLM_HYB_` switches above.
 
 ## Loop counts (Dory 2.0)
 

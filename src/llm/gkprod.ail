@@ -26,6 +26,8 @@ struct KProd
     tiled bool
     ## The tile of passes of more than 32 tokens (`AIL_LLM_<plan>_GX`, in the words of `quant.gemm_x_parse`).
     big quant.GemmX
+    ## Whether the last few tokens of a pass get a tile of their own (`kp_runs`; `AIL_LLM_<plan>_TAIL=0`: not).
+    tail bool
     ## A pass's tiled products elsewhere (`quant.gemm_k_pipeline`) by format.
     gks Map[int, gpu.Pipeline]
     ## Rows a SIMD group of a token's products makes (`AIL_LLM_<plan>_ROWS`).
@@ -82,10 +84,33 @@ fn kprod_open(dev gpu.Device, mats List[QLin], plan str, more List[int] = []) KP
         ].contains(f) and (env.get("AIL_LLM_{plan}_TILES") else "") != "0"
             # A device that cannot make them multiplies token by token.
             gks[f] = quant.gemm_k_pipeline(dev, f, 32, false) else continue
-    KProd(ps: ps, kq: kqs, tiled: tiled, big: big, gks: gks, nr: nr)
+    KProd(
+        ps: ps,
+        kq: kqs,
+        tiled: tiled,
+        big: big,
+        tail: (env.get("AIL_LLM_{plan}_TAIL") else "") != "0",
+        gks: gks,
+        nr: nr,
+    )
 
 ## The tiles of a prompt's products in tokens; the last pass takes the smallest that holds it.
 KP_TILES := [8, 16, 32]
+
+## The runs in which a pass of `nt` tokens is multiplied: with tiles of `bm`, up to 32 tokens that are left over go in a smaller
+## tile. A tile costs the same however few tokens it holds: 70 tokens as 64 and 6 cost 72, in two tiles of 64 128.
+fn kp_runs(nt int, bm int) List[int]
+    rest := if bm > 32 then nt % bm else 0
+    if nt > bm and rest > 0 and rest <= 32 then [nt - rest, rest] else [nt]
+
+@test fn left_over_tokens_get_a_small_tile()
+    assert_eq(kp_runs(70, 64), [64, 6])
+    assert_eq(kp_runs(88, 64), [64, 24])
+    assert_eq(kp_runs(224, 64), [192, 32])
+    for nt in [2, 32, 33, 64, 97, 127, 256]
+        assert_eq(kp_runs(nt, 64), [nt])
+    assert_eq(kp_runs(70, 0), [70])
+    assert_eq(kp_runs(70, 32), [70])
 
 ## The tile of `bm` tokens for format `f`: "res" adds the product to what is there, "xf" keeps the activations in single
 ## precision (the MLP's squares can pass half's range).
@@ -159,10 +184,11 @@ fn tq_rows_q4_0(d bytes, off int, nb int, r0 int, r1 int) List[u8]
         b[66 * blk + 64] = 0.to_u8()
         b[66 * blk + 65] = (60 - blk).to_u8()
     d := bytes.from_list(b)
-    assert_eq(
-        tq_rows_q4_0(d, 0, 1, 0, 2),
-        tq_as_q4_0(d, TensorInfo(dtype: "TQ2_0", shape: [2, 256], off: 0, nbytes: 132), FMT_TQ2_0),
-    )
+    assert_eq(tq_rows_q4_0(d, 0, 1, 0, 2), tq_as_q4_0(
+        d,
+        TensorInfo(dtype: "TQ2_0", shape: [2, 256], off: 0, nbytes: 132),
+        FMT_TQ2_0,
+    ))
 
 ## The matrices `qs` stacked, neighbours of one format in one buffer. A lone matrix is the file's own pages where the device
 ## can map them; a stacked one is a copy, whose pages of the file then leave memory;
@@ -176,7 +202,10 @@ fn kmat(dev gpu.Device, m Model, qs List[QLin], apart bool) KMat ! Fail
         rb := kquant.row_bytes(f, qs[i].cols)
         mut j := i
         mut n := 0
-        while j < qs.len() and kp_fmt(qs[j].fmt) == f and qs[j].fmt == qs[i].fmt and (j == i or not apart)
+        while j < qs.len()
+            and kp_fmt(qs[j].fmt) == f
+            and qs[j].fmt == qs[i].fmt
+            and (j == i or not apart)
             n += qs[j].rows
             j += 1
         if qs[i].fmt == FMT_TQ2_0
@@ -238,26 +267,29 @@ fn KProd.prod_at(
     for p in a.parts
         blk := quant.gemm_x_block(p.fmt)
         if self.tiled and nt > 1 and blk > 0
-            tile := KP_TILES.find(|t| t >= nt) else 32
             kind := if res then "res" elif wide then "xf" else ""
-            name := if nt > 32 then "big" else "{tile}"
-            js.push(quant.gemm_x_job_k(
-                self.ps["x {p.fmt} {name} {kind}"],
-                if nt > 32 then kp_kind(self.big, p.fmt, kind) else kp_tile(p.fmt, tile, kind),
-                p.w,
-                p.w,
-                x,
-                x,
-                out,
-                out,
-                p.rows,
-                a.cols,
-                nt,
-                false,
-                ostride,
-                at,
-                [0, 0, 0, xo],
-            ))
+            mut t0 := 0
+            for n in kp_runs(nt, if self.tail then self.big.bm else 0)
+                tile := KP_TILES.find(|t| t >= n) else 32
+                name := if n > 32 then "big" else "{tile}"
+                js.push(quant.gemm_x_job_k(
+                    self.ps["x {p.fmt} {name} {kind}"],
+                    if n > 32 then kp_kind(self.big, p.fmt, kind) else kp_tile(p.fmt, tile, kind),
+                    p.w,
+                    p.w,
+                    x,
+                    x,
+                    out,
+                    out,
+                    p.rows,
+                    a.cols,
+                    n,
+                    false,
+                    ostride,
+                    t0 * ostride + at,
+                    [0, 0, 0, xo + 4 * t0 * a.cols],
+                ))
+                t0 += n
         elif nt > 1 and not res and self.gks.contains(p.fmt)
             js.push(quant.gemm_k_job(
                 self.gks[p.fmt],
