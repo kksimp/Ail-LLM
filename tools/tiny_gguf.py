@@ -240,6 +240,8 @@ def main():
         return maxwell(out, vocab_from, seed)
     if arch == "raon1nano":
         return rnano(out, vocab_from, seed)
+    if arch == "qwen4exp":
+        return qwen4(out, vocab_from, seed, "--apart" in sys.argv)
     if arch == "nemochonk":
         return nemochonk(out, vocab_from, seed, "logit" if "--logit-bias" in sys.argv else "score")
     if arch == "dory2":
@@ -688,7 +690,7 @@ class Tiny:
 
     def t(self, name, *shape, one=False, size=1.0):
         a = self.rng.standard_normal(shape)
-        a = (size * (1.0 + 0.1 * a) if one else a / np.sqrt(shape[-1])).astype(np.float32)
+        a = (size * (1.0 + 0.1 * a if one else a / np.sqrt(shape[-1]))).astype(np.float32)
         if "--experts" in sys.argv and "_exps" in name:
             from gguf import quants
             qt = getattr(gguf.GGMLQuantizationType, sys.argv[sys.argv.index("--experts") + 1])
@@ -1316,6 +1318,83 @@ def qwen35_kin(arch, out, vocab_from, seed):
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+
+
+def qwen4(out, vocab_from, seed, apart):
+    """Qwen4-Exp: 6 layers of 128 in 2 streams; attention of 4 heads and 2 key heads of 32 on layers 2 (blocks of
+    4 positions, the best 4 of them) and 5 (every position), delta nets on the others, the n-gram layer before
+    layer 1, 8 experts of 64 (2 picked) and a shared one. `apart`: the streams' weights in matrices of their own."""
+    f = Tiny("qwen4exp", out, vocab_from, seed)
+    dim, nl, hc, lr, rot, hd, hk = 128, 6, 2, 32, 16, 32, 32
+    att = [i in (2, 5) for i in range(nl)]
+    f.k(context_length=32768, embedding_length=dim, block_count=nl, feed_forward_length=128, attention__head_count=4,
+        attention__head_count_kv=2, attention__key_length=hd, attention__value_length=hd,
+        attention__layer_norm_rms_epsilon=1e-6, rope__dimension_count=rot, rope__freq_base=10000.0,
+        ssm__conv_kernel=4, ssm__state_size=hk, ssm__group_count=2, ssm__time_step_rank=4, ssm__inner_size=128,
+        full_attention_interval=3, hyper_connection__count=hc, hyper_connection__low_rank=lr,
+        attention__indexer__head_count=2, attention__indexer__key_length=hd, attention__indexer__top_k=16,
+        expert_count=8, expert_used_count=2, expert_feed_forward_length=64, expert_shared_feed_forward_length=64,
+        expert_shared_count=1, ple__ngram_size=3, ple__heads_per_ngram=2, ple__eos_token_id=2, ple__conv_kernel=4)
+    arr = lambda name, v, ty: f.w.add_key_value(f"qwen4exp.{name}", v, gguf.GGUFValueType.ARRAY, sub_type=ty)
+    i32, u64 = gguf.GGUFValueType.INT32, gguf.GGUFValueType.UINT64
+    arr("rope.dimension_sections", [3, 3, 2, 0], i32)
+    arr("attention.compress_ratios", [4 if i == 2 else 0 for i in range(nl)], i32)
+    arr("ple.layers", [1], i32)
+    arr("ple.layer_multipliers", [0x9E3779B97F4A7C15, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9], u64)
+    arr("ple.head_offsets", [0, 101, 204, 311], i32)
+    arr("ple.head_vocab_sizes", [101, 103, 107, 109], i32)
+
+    def streams(p, inject):
+        f.t(f"{p}_norm.weight", hc * dim, one=True)
+        f.t(f"{p}_up.weight", hc * dim, lr, size=3.0)
+        if inject and not apart:
+            f.t(f"{p}_down_inject.weight", lr + hc, hc * dim, size=3.0)
+            return
+        f.t(f"{p}_down.weight", lr, hc * dim, size=3.0)
+        if inject:
+            f.t(f"{p}_inject.weight", hc, hc * dim, size=3.0)
+
+    f.t("token_embd.weight", f.vocab, dim)
+    f.t("output.weight", f.vocab, dim, size=6.0)
+    f.t("per_layer_token_embd.weight", 420, dim, size=11.0)
+    streams("output_hc", False)
+    for i in range(nl):
+        p = f"blk.{i}"
+        streams(f"{p}.hc_attn", True)
+        streams(f"{p}.hc_ffn", True)
+        if i == 1:
+            f.t(f"{p}.ple_key.weight", hc * dim, 4 * dim)
+            f.t(f"{p}.ple_value.weight", dim, 4 * dim)
+            for n in ("key", "query", "conv"):
+                f.t(f"{p}.ple_norm_{n}.weight", hc * dim, one=True)
+            f.t(f"{p}.ple_conv1d.weight", hc * dim, 4)
+        if att[i]:
+            f.t(f"{p}.attn_q.weight", 2 * 4 * hd, dim)
+            f.t(f"{p}.attn_k.weight", 2 * hd, dim)
+            f.t(f"{p}.attn_v.weight", 2 * hd, dim)
+            f.t(f"{p}.attn_output.weight", dim, 4 * hd)
+            f.t(f"{p}.attn_q_norm.weight", hd, one=True)
+            f.t(f"{p}.attn_k_norm.weight", hd, one=True)
+            if i == 2:
+                f.t(f"{p}.indexer.q_proj.weight", 2 * hd, dim)
+                f.t(f"{p}.indexer.k_proj.weight", hd, dim)
+                f.t(f"{p}.indexer.q_norm.weight", hd, one=True)
+                f.t(f"{p}.indexer.k_norm.weight", hd, one=True)
+        else:
+            f.t(f"{p}.attn_qkv.weight", 2 * 2 * hk + 128, dim)
+            f.t(f"{p}.attn_gate.weight", 128, dim)
+            f.t(f"{p}.ssm_beta_alpha.weight", 8, dim)
+            f.t(f"{p}.ssm_conv1d.weight", 2 * 2 * hk + 128, 4)
+            f.t(f"{p}.ssm_out.weight", dim, 128)
+            f.t(f"{p}.ssm_dt.bias", 4)
+            f.w.add_tensor(f"{p}.ssm_a", -(0.05 + 4.0 * f.rng.random(4)).astype(np.float32))
+            f.t(f"{p}.ssm_norm.weight", hk, one=True)
+        f.t(f"{p}.ffn_gate_inp.weight", 8, dim)
+        for n, a, b in (("gate", 64, dim), ("up", 64, dim), ("down", dim, 64)):
+            f.t(f"{p}.ffn_{n}_exps.weight", 8, a, b)
+            f.t(f"{p}.ffn_{n}_shexp.weight", a, b)
+        f.t(f"{p}.ffn_gate_inp_shexp.weight", 1, dim)
+    f.end()
 
 
 def rnano(out, vocab_from, seed):

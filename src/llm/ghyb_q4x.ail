@@ -1,0 +1,804 @@
+use std.gpu
+
+# Qwen4-Exp (q4x.ail) on the plan of ghyb.ail: its residual streams, the attention over picked blocks of positions (QSA) and the
+# hashed n-gram layer (PLE). The delta nets, the gated attention and the experts are ghyb.ail's.
+
+## A read of the streams on the device (`Q4xHc`).
+struct HybHc
+    norm gpu.Buffer
+    down KMat
+    inj KMat?
+    up KMat
+
+## The n-gram layer's matrices, norms and taps, and its states: the rows of the convolution, the tokens before.
+struct HybPle
+    key KMat
+    val KMat
+    nk gpu.Buffer
+    nq gpu.Buffer
+    nc gpu.Buffer
+    w gpu.Buffer
+    st DevState
+
+struct HybQ4xLayer
+    att HybHc
+    ffn HybHc
+    ratio int
+    iq KMat?
+    ik KMat?
+    iqn gpu.Buffer
+    ikn gpu.Buffer
+    ple HybPle?
+
+## The scores of a pass's tokens over the blocks, whose room grows with the cache.
+struct HybQ4xRoom
+    sc gpu.Buffer
+
+pub struct HybQ4x
+    ps Map[str, gpu.Pipeline]
+    layers List[HybQ4xLayer]
+    head HybHc
+    hc int
+    lr int
+    nih int
+    idim int
+    top int
+    ## The positions of a block, one number for every layer that picks; 0 without one.
+    ratio int
+    ## Query heads the attention's kernel takes at once.
+    nq int
+    ein gpu.Buffer
+    flat gpu.Buffer
+    li gpu.Buffer
+    ij gpu.Buffer
+    lo gpu.Buffer
+    w gpu.Buffer
+    gate gpu.Buffer
+    iqr gpu.Buffer
+    ikr gpu.Buffer
+    iqb gpu.Buffer
+    sel gpu.Buffer
+    room ref HybQ4xRoom
+    ## A pass's rows of the n-gram table, its keys, values and rows of the convolution.
+    emb gpu.Buffer
+    kb gpu.Buffer
+    vb gpu.Buffer
+    rows gpu.Buffer
+    ngram int
+    pk int
+
+## Why the plan cannot run Qwen4-Exp's own parts, or "".
+fn hyb_q4x_why(m Model, d Q4x) str
+    c := m.cfg
+    if c.norm_ln
+        or c.parallel
+        or c.rope_perm
+        or c.norm_groups > 1
+        or c.residual_scale != 1.0
+        or c.hd % 32 != 0
+        or c.hd > 256
+        return "its norms' or attention's options are not the plan's"
+    if d.idim > 0 and (d.idim % 32 != 0 or d.idim > 256 or d.nih > 16)
+        return "{d.nih} indexer heads of {d.idim}"
+    mut r := 0
+    for i, l in d.layers.enumerate()
+        if l.ratio > 0
+            if r != 0 and r != l.ratio
+                return "blocks of {r} and of {l.ratio} positions"
+            r = l.ratio
+        if has_sub(m.layers[i])
+            return "a norm of the attention's output is not in the plan"
+        for h in [l.att, l.ffn]
+            if h.norm.len() != d.hc * c.dim
+                return "the streams' norms have another shape"
+            for q in hyb_hc_mats(h)
+                if not q.bias.is_empty()
+                    return "a matrix has a bias"
+    ""
+
+fn hyb_hc_mats(h Q4xHc) List[QLin]
+    mut qs := [h.down, h.up]
+    if q := h.inj
+        qs.push(q)
+    qs
+
+## The matrices of Qwen4-Exp's own parts.
+fn hyb_q4x_mats(d Q4x) List[QLin]
+    mut qs := hyb_hc_mats(d.head)
+    for l in d.layers
+        qs.extend(hyb_hc_mats(l.att))
+        qs.extend(hyb_hc_mats(l.ffn))
+        for o in [l.iq, l.ik, l.pkey, l.pval]
+            if q := o
+                qs.push(q)
+    qs
+
+fn hyb_hc(dev gpu.Device, m Model, h Q4xHc) HybHc ! Fail
+    HybHc(
+        norm: fbuf(dev, h.norm)?,
+        down: kmat(dev, m, [h.down], true)?,
+        inj: if q := h.inj then kmat(dev, m, [q], true)? else none,
+        up: kmat(dev, m, [h.up], true)?,
+    )
+
+fn hyb_opt(dev gpu.Device, m Model, q0 QLin?) KMat? ! Fail
+    q := q0 else return none
+    kmat(dev, m, [q], true)?
+
+## The query heads `q4_attn` takes at once, of `nq` a key head of `hd` numbers.
+fn q4_lanes(nq int, hd int) int
+    most := nq.min((1024 / hd).max(1))
+    if nq % 4 == 0 and most >= 4 then 4 elif nq % 2 == 0 and most >= 2 then 2 else 1
+
+## What `HYB_Q4X_MSL` needs defined for `n` query heads at once of `hd` numbers and indexer heads of `p` times 32.
+fn q4_defs(n int, hd int, p int) str
+    vec := if n == 1 then "float" else "float{n}"
+    "#define GA_V {vec}\n#define GA_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define GA_NQ {n}\n#define GA_HP {hd / 32}\n#define GA_N {GEM_ATT}\n#define Q4_P {p}\n"
+
+## Qwen4-Exp's parts on the device for passes of `tm` tokens and `maxn` positions; none for another model.
+fn hyb_q4x(dev gpu.Device, m Model, tm int, maxn int) HybQ4x? ! Fail
+    d := m.q4x else return none
+    c := m.cfg
+    tw := d.hc * c.dim
+    mut ratio := 0
+    mut ls := List[HybQ4xLayer]()
+    mut ew := 1
+    for l in d.layers
+        ratio = ratio.max(l.ratio)
+        mut ple := none
+        if pk := l.pkey
+            if pv := l.pval
+                ew = pk.cols
+                ple = HybPle(
+                    key: kmat(dev, m, [pk], true)?,
+                    val: kmat(dev, m, [pv], true)?,
+                    nk: fbuf(dev, l.pnk)?,
+                    nq: fbuf(dev, l.pnq)?,
+                    nc: fbuf(dev, l.pnc)?,
+                    w: fbuf(dev, l.pw)?,
+                    st: DevState(
+                        gdn: true,
+                        s0: hyb_zeros(dev, (d.pk - 1) * d.ngram * tw)?,
+                        s1: hyb_zeros(dev, d.ngram)?,
+                    ),
+                )
+        ls.push(HybQ4xLayer(
+            att: hyb_hc(dev, m, l.att)?,
+            ffn: hyb_hc(dev, m, l.ffn)?,
+            ratio: l.ratio,
+            iq: hyb_opt(dev, m, l.iq)?,
+            ik: hyb_opt(dev, m, l.ik)?,
+            iqn: fbuf(dev, l.iqn)?,
+            ikn: fbuf(dev, l.ikn)?,
+            ple: ple,
+        ))
+    nq := c.n_heads / c.n_kv
+    n := q4_lanes(nq, c.hd)
+    lib := dev.library("#define Q4_OUT(a, g, i) ((a) / (1.0f + exp(-((g)[i]))))\n{q4_defs(n, c.hd, (d.idim / 32).max(1))}{HYB_Q4X_MSL}") else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in HYB_Q4X_KERNELS
+        ps[e] = lib.pipeline(dev, "q4_{e}") else err
+            return Fail(msg: "q4_{e}: {err}")
+    has_ple := ew > 1
+    HybQ4x(
+        ps: ps,
+        layers: ls,
+        head: hyb_hc(dev, m, d.head)?,
+        hc: d.hc,
+        lr: d.lr,
+        nih: d.nih,
+        idim: d.idim,
+        top: d.top,
+        ratio: ratio,
+        nq: n,
+        ein: hyb_zeros(dev, tm * c.dim)?,
+        flat: hyb_zeros(dev, tm * tw)?,
+        li: hyb_zeros(dev, tm * (d.lr + d.hc))?,
+        ij: hyb_zeros(dev, tm * d.hc)?,
+        lo: hyb_zeros(dev, tm * d.lr)?,
+        w: hyb_zeros(dev, tm * d.hc)?,
+        gate: hyb_zeros(dev, tm * tw)?,
+        iqr: hyb_zeros(dev, tm * d.nih * d.idim)?,
+        ikr: hyb_zeros(dev, tm * d.idim)?,
+        iqb: hyb_zeros(dev, tm * d.nih * d.idim)?,
+        sel: hyb_zeros(dev, if ratio > 0 then tm * (d.top / ratio) else 1)?,
+        room: ref HybQ4xRoom(sc: hyb_zeros(dev, if ratio > 0 then tm * (maxn / ratio + 1) else 1)?),
+        emb: hyb_zeros(dev, if has_ple then tm * ew else 1)?,
+        kb: hyb_zeros(dev, if has_ple then tm * tw else 1)?,
+        vb: hyb_zeros(dev, if has_ple then tm * c.dim else 1)?,
+        rows: hyb_zeros(dev, if has_ple then tm * tw else 1)?,
+        ngram: d.ngram,
+        pk: d.pk,
+    )
+
+## The states of a layer that picks blocks: its indexer's raw keys a position, and the blocks' pooled keys, each at its block's
+## last position.
+fn hyb_q4x_keys(dev gpu.Device, d Q4x, maxn int) DevState ! Fail
+    per := 2 * d.idim
+    DevState(
+        gdn: false,
+        s0: hyb_zeros(dev, maxn * per / 4)?,
+        s1: hyb_zeros(dev, maxn * per / 4)?,
+        per: per,
+    )
+
+## Room for the scores of `n` positions; what went wrong, or "".
+fn HybDev.q4_grow(self, n int) str
+    d := self.q4 else return ""
+    if d.ratio == 0
+        return ""
+    sc := self.dev.buffer(4 * self.tmax * (n / d.ratio + 1)) else err
+        return "{err}"
+    d.room.sc.release()
+    d.room.sc = sc
+    ""
+
+# ---- Jobs ----
+
+## Every stream takes `y` of `nt` tokens by its weight.
+fn HybDev.q4_add(self, d HybQ4x, nt int) gpu.Job
+    gpu.Job(
+        p: d.ps["add"],
+        bufs: [self.x, self.y, d.w],
+        consts: [self.dim, d.hc, nt * d.hc * self.dim],
+        n: nt * d.hc * self.dim,
+    )
+
+## What a sublayer reads of the streams of `nt` tokens into `h`, and the weights of its output.
+fn HybDev.q4_read(self, d HybQ4x, h HybHc, nt int, mut js HybJobs)
+    tw := d.hc * self.dim
+    js.normed(
+        gpu.Job(
+            p: self.ps["norm"],
+            bufs: [self.x, h.norm, d.flat],
+            consts: [self.dim, fbits(self.eps), d.hc],
+            n: 256 * nt * d.hc,
+            tg: 256,
+        ),
+        gpu.Job(
+            p: d.ps["addnorm"],
+            bufs: [self.x, self.y, d.w, h.norm, d.flat],
+            consts: [self.dim, fbits(self.eps), d.hc],
+            n: 256 * nt * d.hc,
+            tg: 256,
+        ),
+    )
+    js.add("streams down", self.kp.prod(h.down, d.flat, 0, d.li, h.down.rows, nt, false, false))
+    if q := h.inj
+        js.add("streams down", self.kp.prod(q, d.flat, 0, d.ij, d.hc, nt, false, false))
+    js.add("streams lo", [gpu.Job(
+        p: d.ps["lo"],
+        bufs: [d.li, d.ij, d.lo, d.w],
+        consts: [h.down.rows, d.lr, d.hc, if h.inj == none then 0 else 1, nt * (d.lr + d.hc)],
+        n: nt * (d.lr + d.hc),
+    )])
+    js.add("streams up", self.kp.prod(h.up, d.lo, 0, d.gate, tw, nt, false, false))
+    js.add("streams mix", [gpu.Job(
+        p: d.ps["mix"],
+        bufs: [d.flat, d.gate, self.h],
+        consts: [self.dim, d.hc, nt * self.dim],
+        n: nt * self.dim,
+    )])
+
+## Layer `li` of `nt` tokens at positions `pos0` on.
+fn HybDev.q4_layer(self, d HybQ4x, li int, pos0 int, nt int, mut js HybJobs)
+    l := self.layers[li]
+    w := d.layers[li]
+    if e := w.ple
+        self.q4_ple(d, e, nt, mut js)
+    self.q4_read(d, w.att, nt, mut js)
+    if g := l.gd
+        if r := l.rec
+            self.gdn_jobs(g, r, nt, mut js)
+    if qkv := l.qkv
+        if k := self.kv.at.get(li)
+            self.att_jobs(l, qkv, k, pos0, nt, li, mut js)
+    if o := l.o
+        js.add("att out", self.kp.prod(o, self.o2, 0, self.y, self.dim, nt, false, false))
+    js.hold(self.join(nt))
+    self.q4_read(d, w.ffn, nt, mut js)
+    if e := l.moe
+        if b := self.ex
+            self.moe_jobs(e, b, nt, mut js)
+    self.mlp_jobs(l, nt, mut js)
+
+## The n-gram layer of `nt` tokens, whose table rows `emb` holds.
+fn HybDev.q4_ple(self, d HybQ4x, e HybPle, nt int, mut js HybJobs)
+    tw := d.hc * self.dim
+    js.add("ngram key", self.kp.prod(e.key, d.emb, 0, d.kb, tw, nt, false, false))
+    js.add("ngram value", self.kp.prod(e.val, d.emb, 0, d.vb, self.dim, nt, false, false))
+    js.add("ngram gate", [gpu.Job(
+        p: d.ps["ngate"],
+        bufs: [self.x, d.kb, d.vb, e.nk, e.nq, e.nc, d.rows],
+        consts: [self.dim, fbits(self.eps), d.hc],
+        n: 256 * nt * d.hc,
+        tg: 256,
+    )])
+    js.add("ngram conv", [gpu.Job(
+        p: d.ps["nconv"],
+        bufs: [self.x, d.rows, e.st.s0, e.w],
+        consts: [tw, nt, d.pk, d.ngram],
+        n: tw,
+    )])
+
+## The attention of `nt` tokens over the blocks each picks, and the positions after the last whole block: the indexer's keys join
+## `ix`, and the sums leave through the gates. With `keys` the keys alone.
+fn HybDev.q4_attn(
+    self,
+    d HybQ4x,
+    w HybQ4xLayer,
+    st DevState,
+    ix DevState,
+    pos0 int,
+    nt int,
+    keys bool,
+    mut js HybJobs,
+)
+    iq := w.iq else return
+    ik := w.ik else return
+    nr := (self.inv.size() / 4) * 2
+    js.add("index key", self.kp.prod(ik, self.h, 0, d.ikr, d.idim, nt, false, false))
+    js.add("index put", [gpu.Job(
+        p: d.ps["iput"],
+        bufs: [d.ikr, ix.s0],
+        consts: [pos0, d.idim, nt * d.idim],
+        n: nt * d.idim,
+    )])
+    js.add("index pool", [gpu.Job(
+        p: d.ps["ipool"],
+        bufs: [ix.s0, ix.s1, w.ikn, self.inv],
+        consts: [pos0, d.idim, d.ratio, nt, nr, fbits(self.eps)],
+        n: (nt / d.ratio + 1) * d.idim,
+        tg: d.idim,
+    )])
+    if keys
+        return
+    js.add("index query", self.kp.prod(iq, self.h, 0, d.iqr, iq.rows, nt, false, false))
+    js.add("index query", [gpu.Job(
+        p: d.ps["iturn"],
+        bufs: [d.iqr, d.iqb, w.iqn, self.inv],
+        consts: [pos0, d.idim, d.nih, nr, fbits(self.eps)],
+        n: nt * d.nih * d.idim,
+        tg: d.idim,
+    )])
+    nb := self.kv.maxn / d.ratio + 1
+    js.add("index score", [gpu.Job(
+        p: d.ps["iscore"],
+        bufs: [d.iqb, ix.s1, d.room.sc],
+        consts: [pos0, d.idim, d.nih, d.ratio, nb],
+        n: nt * nb * 32,
+        tg: 32,
+    )])
+    k := d.top / d.ratio
+    js.add("index pick", [gpu.Job(
+        p: d.ps["ipick"],
+        bufs: [d.room.sc, d.sel],
+        consts: [pos0, d.ratio, nb, k],
+        n: nt * 256,
+        tg: 256,
+    )])
+    js.add("attn", [gpu.Job(
+        p: d.ps["attn"],
+        bufs: [self.qb, st.s0, st.s1, d.sel, self.qb, self.o2],
+        offs: [0, 0, 0, 0, self.qb.size() / 2],
+        consts: [pos0, self.nh, self.nkv, self.hd, d.ratio, k, fbits(self.att_scale), 0],
+        n: nt * self.nh / d.nq * 32 * GEM_ATT,
+        tg: 32 * GEM_ATT,
+    )])
+
+## The embedding rows `xs` of `toks` at `pos` for the next run, with their rows of the n-gram table.
+fn HybDev.q4_inputs(self, m Model, d HybQ4x, toks List[int], xs List[float])
+    d.ein.write_f32(xs)
+    q := m.q4x else return
+    for l in d.layers
+        if e := l.ple
+            # The tokens before, one more than their number, the newest last; 0 where there is none.
+            n := q.ngram - 1
+            old := e.st.s1.read_f32(n)
+            mut all := [v.round().to_int() - 1 for v in old]
+            all.extend(toks)
+            d.emb.write_f32([q4x_ngram_rows(m, q, all, n + t) for t in 0..toks.len()].flatten())
+            e.st.s1.write_f32([(v + 1).to_float() for v in all[all.len() - n..]])
+
+HYB_Q4X_KERNELS := [
+    "spread",
+    "add",
+    "addnorm",
+    "lo",
+    "mix",
+    "ngate",
+    "nconv",
+    "iput",
+    "ipool",
+    "iturn",
+    "iscore",
+    "ipick",
+    "attn",
+]
+
+HYB_Q4X_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Each of ng streams of a token's n numbers starts as its embedding row.
+    kernel void q4_spread(device const float *e [[buffer(0)]], device float *x [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &ng [[buffer(3)]], constant int &all [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        int s = int(i) / n;
+        x[i] = e[long(s / ng) * long(n) + long(int(i) % n)];
+    }
+
+    // x += y by the stream's weight.
+    kernel void q4_add(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *w [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &ng [[buffer(4)]], constant int &all [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        int s = int(i) / n;
+        x[i] += y[long(s / ng) * long(n) + long(int(i) % n)] * w[s];
+    }
+
+    // q4_add, and out = the RMS norm of each stream by its row of nw; a threadgroup of 256 a stream.
+    kernel void q4_addnorm(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *w [[buffer(2)]],
+        device const float *nw [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], constant int &epsb [[buffer(6)]],
+        constant int &ng [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        long o = long(g) * long(n);
+        long yo = long(int(g) / ng) * long(n);
+        int wo = (int(g) % ng) * n;
+        float c = w[g];
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float v = x[o + i] + y[yo + i] * c;
+            x[o + i] = v;
+            s += v * v;
+        }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float inv = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) out[o + i] = x[o + i] * inv * nw[wo + i];
+    }
+
+    // The low-rank numbers of a token over the count of streams through SiLU, then the weights of each stream: twice the sigmoid of
+    // the rows after the low-rank ones, or of ij's (apart 1).
+    kernel void q4_lo(device const float *li [[buffer(0)]], device const float *ij [[buffer(1)]], device float *lo [[buffer(2)]],
+        device float *w [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &lr [[buffer(5)]], constant int &ng [[buffer(6)]],
+        constant int &apart [[buffer(7)]], constant int &all [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        int t = int(i) / (lr + ng);
+        int r = int(i) % (lr + ng);
+        if (r < lr) \{
+            float v = li[t * rows + r] / float(ng);
+            lo[t * lr + r] = v / (1.0f + exp(-v));
+            return;
+        }
+        if (apart == 0 && rows == lr) return;
+        float v = (apart != 0 ? ij[t * ng + r - lr] : li[t * rows + r]) / float(ng);
+        w[t * ng + r - lr] = 2.0f / (1.0f + exp(-v));
+    }
+
+    // out = the mean over the streams of the normed stream times the sigmoid of its gate.
+    kernel void q4_mix(device const float *f [[buffer(0)]], device const float *gt [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &ng [[buffer(4)]], constant int &all [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        long at = long(int(i) / n) * long(n * ng) + long(int(i) % n);
+        float s = 0.0f;
+        for (int k = 0; k < ng; k++) s += f[at + k * n] / (1.0f + exp(-gt[at + k * n]));
+        out[i] = s / float(ng);
+    }
+
+    // The n-gram layer's gate of each stream: x += v g, and the convolution's row, the RMS norm of v g.
+    kernel void q4_ngate(device float *x [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+        device const float *nk [[buffer(3)]], device const float *nq [[buffer(4)]], device const float *nc [[buffer(5)]],
+        device float *rows [[buffer(6)]], constant int &n [[buffer(7)]], constant int &epsb [[buffer(8)]], constant int &ng [[buffer(9)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float4 sh[8];
+        long o = long(g) * long(n);
+        long vo = long(int(g) / ng) * long(n);
+        int wo = (int(g) % ng) * n;
+        float4 s = float4(0.0f);
+        for (int i = int(t); i < n; i += 256) \{
+            float a = k[o + i];
+            float b = x[o + i];
+            float c = v[vo + i];
+            s += float4(a * a, b * b, c * c, a * nk[wo + i] * b * nq[wo + i]);
+        }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 a = float4(0.0f);
+        for (int j = 0; j < 8; j++) a += sh[j];
+        float m = float(n);
+        float eps = as_type<float>(epsb);
+        float d = a.w * rsqrt(a.x / m + eps) * rsqrt(a.y / m + eps) * rsqrt(m);
+        float mag = sqrt(max(fabs(d), 0.000001f));
+        float gt = 1.0f / (1.0f + exp(d < 0.0f ? mag : -mag));
+        float inv = gt * rsqrt(gt * gt * a.z / m + eps);
+        for (int i = int(t); i < n; i += 256) \{
+            float c = v[vo + i];
+            x[o + i] += c * gt;
+            rows[o + i] = c * inv * nc[wo + i];
+        }
+    }
+
+    // x += SiLU of the convolution of pk taps, step positions apart, over the rows; hist the (pk - 1) * step rows before these,
+    // oldest first.
+    kernel void q4_nconv(device float *x [[buffer(0)]], device const float *rows [[buffer(1)]], device float *hist [[buffer(2)]],
+        device const float *w [[buffer(3)]], constant int &n [[buffer(4)]], constant int &nt [[buffer(5)]], constant int &pk [[buffer(6)]],
+        constant int &step [[buffer(7)]], uint c [[thread_position_in_grid]]) \{
+        if (int(c) >= n) return;
+        int H = (pk - 1) * step;
+        for (int t = 0; t < nt; t++) \{
+            float s = 0.0f;
+            for (int k = 0; k < pk; k++) \{
+                int p = t - (pk - 1 - k) * step;
+                s += (p < 0 ? hist[long(H + p) * long(n) + long(c)] : rows[long(p) * long(n) + long(c)]) * w[int(c) * pk + k];
+            }
+            x[long(t) * long(n) + long(c)] += s / (1.0f + exp(-s));
+        }
+        for (int i = 0; i < H; i++) \{
+            int p = i + nt;
+            hist[long(i) * long(n) + long(c)] = p < H ? hist[long(p) * long(n) + long(c)] : rows[long(p - H) * long(n) + long(c)];
+        }
+    }
+
+    // The indexer's raw keys of a pass, kept by position.
+    kernel void q4_iput(device const float *k [[buffer(0)]], device half *raw [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &w [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) raw[long(pos0) * long(w) + long(i)] = half(k[i]);
+    }
+
+    // y = feature t of v (w numbers, RMS-normed by nw) turned at p, its first nr in halves. sh: a sum a SIMD group.
+    #define Q4_TURN(y, v, w, nw, p) \\
+        sh[sg] = simd_sum(v[t] * v[t]); \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        float a_ = 0.0f; \\
+        for (int k = 0; k < w / 32; k++) a_ += sh[k]; \\
+        float r_ = rsqrt(a_ / float(w) + as_type<float>(epsb)); \\
+        float y = v[t] * r_ * nw[t]; \\
+        if (int(t) < nr) \{ \\
+            int h_ = nr / 2; \\
+            bool low = int(t) < h_; \\
+            int i_ = low ? int(t) : int(t) - h_; \\
+            float o_ = low ? v[t + uint(h_)] * nw[t + uint(h_)] : v[i_] * nw[i_]; \\
+            float an = float(p) * inv[i_]; \\
+            y = low ? y * cos(an) - o_ * r_ * sin(an) : y * cos(an) + o_ * r_ * sin(an); \\
+        }
+
+    // The pooled key of each block a pass completes: the mean of its raw keys, normed and turned at its first position.
+    kernel void q4_ipool(device const half *raw [[buffer(0)]], device half *pool [[buffer(1)]], device const float *nw [[buffer(2)]],
+        device const float *inv [[buffer(3)]], constant int &pos0 [[buffer(4)]], constant int &w [[buffer(5)]], constant int &r [[buffer(6)]],
+        constant int &nt [[buffer(7)]], constant int &nr [[buffer(8)]], constant int &epsb [[buffer(9)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        threadgroup float v[256];
+        int j = pos0 / r + int(g);
+        if (j >= (pos0 + nt) / r) return;
+        float s = 0.0f;
+        for (int i = 0; i < r; i++) s += float(raw[long(j * r + i) * long(w) + long(t)]);
+        v[t] = s / float(r);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Q4_TURN(y, v, w, nw, j * r)
+        pool[long((j + 1) * r - 1) * long(w) + long(t)] = half(y);
+    }
+
+    // The indexer's queries of a pass: heads of w numbers, normed and turned at their token's position.
+    kernel void q4_iturn(device const float *q [[buffer(0)]], device float *out [[buffer(1)]], device const float *nw [[buffer(2)]],
+        device const float *inv [[buffer(3)]], constant int &pos0 [[buffer(4)]], constant int &w [[buffer(5)]], constant int &nh [[buffer(6)]],
+        constant int &nr [[buffer(7)]], constant int &epsb [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        device const float *v = q + long(g) * long(w);
+        Q4_TURN(y, v, w, nw, pos0 + int(g) / nh)
+        out[long(g) * long(w) + long(t)] = y;
+    }
+
+    // A block's score for a token: over the heads the sum of max(q . key, 0), over sqrt(w). A SIMD group a token and block; nb
+    // blocks a token have room.
+    kernel void q4_iscore(device const float *q [[buffer(0)]], device const half *pool [[buffer(1)]], device float *sc [[buffer(2)]],
+        constant int &pos0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &r [[buffer(6)]],
+        constant int &nb [[buffer(7)]], uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int t = int(g) / nb;
+        int j = int(g) % nb;
+        if (j >= (pos0 + t + 1) / r) return;
+        device const half *k = pool + long((j + 1) * r - 1) * long(w) + long(lane);
+        device const float *qp = q + long(t) * long(nh * w) + long(lane);
+        float s = 0.0f;
+        for (int h = 0; h < nh; h++) \{
+            float d = 0.0f;
+            for (int p = 0; p < Q4_P; p++) d += qp[h * w + 32 * p] * float(k[32 * p]);
+            s += max(simd_sum(d), 0.0f);
+        }
+        if (lane == 0) sc[long(t) * long(nb) + long(j)] = s * rsqrt(float(w));
+    }
+
+    // c = how many of a token's n scores fulfil ok, which reads s (a score's bits) and i.
+    #define Q4_COUNT(c, ok) \\
+        \{ int c_ = 0; \\
+        for (int i = int(t); i < n; i += 256) \{ int s = as_type<int>(sp[i]); if (ok) c_++; } \\
+        sh[sg] = simd_sum(c_); \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        c = 0; \\
+        for (int k_ = 0; k_ < 8; k_++) c += sh[k_]; \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); }
+
+    // The k blocks with the largest scores of each token, in order, the first of equals (`top_of`); all where there are no more. The
+    // k-th score is found by halving: of numbers from 0 on the bits order as the numbers do.
+    kernel void q4_ipick(device const float *sc [[buffer(0)]], device int *sel [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &r [[buffer(3)]], constant int &nb [[buffer(4)]], constant int &k [[buffer(5)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup int sh[8];
+        threadgroup int cnt[256];
+        int n = (pos0 + int(g) + 1) / r;
+        device const float *sp = sc + long(g) * long(nb);
+        device int *out = sel + long(g) * long(k);
+        if (n <= k) \{
+            for (int i = int(t); i < n; i += 256) out[i] = i;
+            return;
+        }
+        int c;
+        int lo = 0;
+        int hi = 0x7f800000;
+        for (int z = 0; z < 31; z++) \{
+            int mid = lo + (hi - lo) / 2;
+            Q4_COUNT(c, s >= mid)
+            if (c >= k) lo = mid; else hi = mid;
+        }
+        Q4_COUNT(c, s > lo)
+        int ties = k - c;
+        int a = -1;
+        int b = n - 1;
+        for (int z = 0; z < 31 && b - a > 1; z++) \{
+            int mid = a + (b - a) / 2;
+            Q4_COUNT(c, s == lo && i <= mid)
+            if (c >= ties) b = mid; else a = mid;
+        }
+        // A stretch of the blocks a thread, each after the picks of the ones before it.
+        int per = (n + 255) / 256;
+        int from = int(t) * per;
+        int to = min(n, from + per);
+        int mine = 0;
+        for (int i = from; i < to; i++) \{ int s = as_type<int>(sp[i]); if (s > lo || (s == lo && i <= b)) mine++; }
+        cnt[t] = mine;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int at = 0;
+        for (int u = 0; u < int(t); u++) at += cnt[u];
+        for (int i = from; i < to; i++) \{
+            int s = as_type<int>(sp[i]);
+            if (s > lo || (s == lo && i <= b)) \{ if (at < k) out[at] = i; at++; }
+        }
+    }
+
+    // `gem_attn` (ggem.ail) of each of a pass's tokens over the positions of its picked blocks and those after the last whole block,
+    // then through the gate (Q4_OUT); with win over its last so many positions.
+    #ifndef Q4_NV
+    #define Q4_NV(p, r) (((p) + 1) / (r))
+    #endif
+    kernel void q4_attn(device const float *q0 [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+        device const int *sel [[buffer(3)]], device const float *gate [[buffer(4)]], device float *out [[buffer(5)]],
+        constant int &pos0 [[buffer(6)]], constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &hd [[buffer(9)]],
+        constant int &r [[buffer(10)]], constant int &k0 [[buffer(11)]], constant int &scaleb [[buffer(12)]], constant int &win [[buffer(13)]],
+        uint gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup GA_V to[GA_N * 32];
+        threadgroup GA_V tm[GA_N];
+        threadgroup GA_V ts[GA_N];
+        int per = nh / GA_NQ;
+        int t = int(gid) / per;
+        int h0 = int(gid) % per * GA_NQ;
+        int kh = h0 / (nh / nkv);
+        int pos = pos0 + t;
+        long qo = long(t) * long(nh * hd);
+        device const float *q = q0 + qo;
+        device const int *sp = sel + long(t) * long(k0);
+        float scale = as_type<float>(scaleb);
+        GA_V qv[GA_HP];
+        GA_V o[GA_HP];
+        for (int p = 0; p < GA_HP; p++) \{
+            for (int e = 0; e < GA_NQ; e++) GA_AT(qv[p], e) = q[(h0 + e) * hd + int(lane) + 32 * p] * scale;
+            o[p] = GA_V(0.0f);
+        }
+        GA_V m = GA_V(-1e30f);
+        GA_V sum = GA_V(0.0f);
+        long w = long(nkv * hd);
+        // Of a window all its positions come after the last whole block.
+        int nv = win > 0 ? max(pos + 1 - win, 0) : Q4_NV(pos, r);
+        int head = win > 0 ? 0 : min(nv, k0) * r;
+        int from = win > 0 ? nv : nv * r;
+        int ne = head + pos + 1 - from;
+    #ifdef Q4_BLOCKS
+        // MiniMax-M3's: each key head has picks of its own, from position win on once there are more blocks than it takes; the last
+        // of them may not be full.
+        bool some = pos >= win && pos / r + 1 > k0;
+        sp = sel + long(t * nkv + kh) * long(k0);
+        head = some ? k0 * r : 0;
+        from = 0;
+        ne = some ? head : pos + 1;
+    #endif
+        // Every SIMD group walks as far as the first, as in `gem_attn`.
+        for (int e0 = 0; e0 < ne; e0 += GA_N) \{
+            bool in = e0 + int(sg) < ne;
+            int e = in ? e0 + int(sg) : ne - 1;
+            int p = e < head ? sp[e / r] * r + e % r : from + e - head;
+    #ifdef Q4_BLOCKS
+            in = in && p <= pos;
+            p = min(p, pos);
+    #endif
+            long at = long(p) * w + long(kh * hd + int(lane));
+            device const half *k = kc + at;
+            device const half *v = vc + at;
+            GA_V d = GA_V(0.0f);
+            for (int i = 0; i < GA_HP; i++) d += qv[i] * float(k[32 * i]);
+            d = simd_sum(d);
+            if (!in) d = GA_V(-1e30f);
+            GA_V nm = max(m, d);
+            GA_V f = exp(m - nm);
+            GA_V x = exp(d - nm);
+            m = nm;
+            sum = sum * f + x;
+            for (int i = 0; i < GA_HP; i++) o[i] = o[i] * f + x * float(v[32 * i]);
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GA_V top = tm[0];
+        for (int i = 1; i < GA_N; i++) top = max(top, tm[i]);
+        GA_V all = GA_V(0.0f);
+    #ifdef Q4_SINKS
+        // One more score a head, without a value.
+        GA_V s = GA_V(0.0f);
+        for (int e = 0; e < GA_NQ; e++) GA_AT(s, e) = gate[h0 + e];
+        top = max(top, s);
+        all = exp(s - top);
+    #endif
+        for (int i = 0; i < GA_N; i++) all += ts[i] * exp(tm[i] - top);
+        GA_V fac = GA_V(0.0f);
+        if (lane < GA_N) fac = exp(tm[lane] - top) / all;
+        for (int i = 0; i < GA_HP; i++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[sg * 32 + lane] = o[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += GA_N) \{
+                GA_V a = GA_V(0.0f);
+                if (lane < GA_N) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0)
+                    for (int e = 0; e < GA_NQ; e++) \{
+                        long at = qo + long((h0 + e) * hd + j + 32 * i);
+                        out[at] = Q4_OUT(GA_AT(a, e), gate, at);
+                    }
+            }
+        }
+    }
+"""
+
+## Skipped where there is no GPU. The blocks each token of a pass picks, against `top_of`: scores with many equals, zeros, and tokens
+## with no more blocks than are picked.
+@needs(fs) @test fn picked_blocks_are_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    lib := dev.library("#define Q4_OUT(a, g, i) (a)\n#define GA_V float\n#define GA_AT(v, e) (v)\n#define GA_NQ 1\n#define GA_HP 1\n#define GA_N {GEM_ATT}\n#define Q4_P 1\n{HYB_Q4X_MSL}")?
+    p := lib.pipeline(dev, "q4_ipick")?
+    k := 8
+    r := 4
+    nt := 3
+    nb := 700
+    for pos0 in [26, 33, 120, 2600]
+        # Halves and zeros: equals at the edge of what is picked.
+        sc := [((t * 31 + j * 17) % 23 - 8).max(0).to_float() / 2.0 for t in 0..nt for j in 0..nb]
+        sel := fbuf(dev, [0.0 for _i in 0..nt * k])?
+        hyb_test_run(dev, [gpu.Job(
+            p: p,
+            bufs: [fbuf(dev, sc)?, sel],
+            consts: [pos0, r, nb, k],
+            n: nt * 256,
+            tg: 256,
+        )])?
+        got := sel.read_i32(nt * k)
+        for t in 0..nt
+            n := (pos0 + t + 1) / r
+            mut want := top_of(sc[t * nb..t * nb + n], k.min(n))
+            want.sort()
+            assert_eq(got[t * k..t * k + want.len()], want)

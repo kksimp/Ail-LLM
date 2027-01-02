@@ -2635,7 +2635,9 @@ layer, clamped queries, keys and values, norms of them after the rotation or wit
 GELU MLPs. So Hunyuan, Maincoder, OLMo, OpenELM, MPT, DeciLM, Chameleon, DBRX, Ling 2, Flint, Laguna, MiMo 2, Muse Glimmer and SenseNova U1
 run there, and so do mixtures whose experts are of their own kind (`src/llm/ghyb_moe.ail`): with a bias on the router's logits, a limit on the
 gate, experts without a gate, in a latent width or in chunks, each scaled, or beside a dense MLP (Grok 2, Arctic, Llama 4, Cohere 2 MoE, Phi 3.5
-MoE, GroveMoE, Maion-Coder, Step 3.5, Nemotron-H with experts). What a layer has follows from the file. The recurrent states are in single precision and read and
+MoE, GroveMoE, Maion-Coder, Step 3.5, Nemotron-H with experts). Qwen 4 runs there too (`src/llm/ghyb_q4x.ail`): its residual
+streams, the attention over the blocks that each token picks, and the n-gram layer; the usual IQ4_XS files have no product on a Mac's GPU yet and
+stay on the CPU. What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, and
