@@ -15,9 +15,9 @@ seeds="1 2"
 [ "${1:-}" = -s ] && { seeds=$2; shift 2; }
 # A kind and what makes its heads 32 wide and its experts all used.
 kinds=("$@")
-[ $# -gt 0 ] || kinds=(aion bailingmoe3 beam bienenelfe1 deepseek32 deepseek4 deepseek41 dots3note ergo ernie5_5 glm-dsa glm5-next graniteswitch grok
-    hrm_text hy_v4 hy_v4_flash inkling2 inkling2_loop kimi-k3 kimi-k31 kimi-linear llama4 mallard maple maxwell-moe metis16 minimax-01 minimax-m3
-    mistral-large4 muse-spark nemochonk olala quokka qwen4exp raon1 raon1nano ricursive sensenova_loop talkie xing4_0)
+[ $# -gt 0 ] || kinds=(aion bailingmoe3 beam bienenelfe1 deepseek32 deepseek4 deepseek41 dots3note dream ergo ernie5_5 glm-dsa glm5-next graniteswitch grok
+    hrm_text hy_v4 hy_v4_flash inkling2 inkling2_loop kimi-k3 kimi-k31 kimi-linear llada llada-moe llama4 mallard maple maxwell-moe metis16 minimax-01 minimax-m3
+    mistral-large4 muse-spark nemochonk olala quokka qwen4exp raon1 raon1nano ricursive rnd1 sensenova_loop talkie xing4_0)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 long=$(head -c 900 "$here/../README.md")
 bad=0
@@ -25,8 +25,8 @@ for k in "${kinds[@]}"; do
     case $k in
         # Files of their own sizes.
         ernie5_5 | inkling2 | inkling2_loop | mallard | maxwell-moe | metis16 | nemochonk | olala | quokka | raon1nano | sensenova_loop) size=() ;;
-        aion | beam | hrm_text | talkie | graniteswitch) size=(--size hd=32) ;;
-        bienenelfe1 | ergo | grok | llama4 | maple | muse-spark | qwen4exp | ricursive) size=(--size hd=32,used=8) ;;
+        aion | beam | dream | llada | hrm_text | talkie | graniteswitch) size=(--size hd=32) ;;
+        bienenelfe1 | ergo | grok | llada-moe | llama4 | maple | muse-spark | qwen4exp | ricursive | rnd1) size=(--size hd=32,used=8) ;;
         *) size=(--size used=8) ;;
     esac
     same=0 all=0 note=
@@ -35,8 +35,21 @@ for k in "${kinds[@]}"; do
             { note="not made: $(tail -n 1 "$tmp/make")"; continue; }
         for p in "Once upon a time there was a small boat that" "$long"; do
             all=$((all + 1))
-            "$exe" "$tmp/m.gguf" "$p" -n 24 --temp 0 --no-lookup --gpu-token off --act exact > "$tmp/c" 2> /dev/null
-            "$exe" "$tmp/m.gguf" "$p" -n 24 --temp 0 --no-lookup --gpu-token hyb --gpu-ctx 2048 > "$tmp/g" 2> "$tmp/e"
+            case $k in
+                # Diffusion models: the whole text at once, each masked position sampled.
+                dream | llada | llada-moe | rnd1)
+                    for g in off hyb; do
+                        "$exe" diffuse "$tmp/m.gguf" "$p" --no-chat --diffusion-eps 0.001 --diffusion-steps 8 -ub 320 --seed "$s" --ids \
+                            --gpu-token $g > "$tmp/$g" 2> "$tmp/e"
+                        grep "^ids" "$tmp/e" >> "$tmp/$g"
+                    done
+                    mv "$tmp/off" "$tmp/c"; mv "$tmp/hyb" "$tmp/g"
+                    ;;
+                *)
+                    "$exe" "$tmp/m.gguf" "$p" -n 24 --temp 0 --no-lookup --gpu-token off --act exact > "$tmp/c" 2> /dev/null
+                    "$exe" "$tmp/m.gguf" "$p" -n 24 --temp 0 --no-lookup --gpu-token hyb --gpu-ctx 2048 > "$tmp/g" 2> "$tmp/e"
+                    ;;
+            esac
             if grep -q "not run" "$tmp/e"; then
                 note=$(grep "not run" "$tmp/e" | head -n 1)
             elif [ -s "$tmp/c" ] && cmp -s "$tmp/c" "$tmp/g"; then

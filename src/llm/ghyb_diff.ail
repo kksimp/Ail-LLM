@@ -1,0 +1,132 @@
+use std.gpu
+
+# The passes of a diffusion language model (diffuse.ail) on the GPU: the whole text at once through ghyb.ail's layers, every
+# position attending to every other, then the logits of the rows that are asked for.
+
+## The rows of logits that a product makes at once.
+HYB_DIFF_ROWS := 16
+
+pub struct HybDiff
+    d HybDev
+    ## The rows of a product, their states, and their logits.
+    ids gpu.Buffer
+    st gpu.Buffer
+    out gpu.Buffer
+    p gpu.Pipeline
+
+## Why `m`, whose tokens attend to every position, is not run, or "".
+fn hyb_diff_why(m Model) str
+    c := m.cfg
+    if not no_cap(m)
+        return "its logits are capped"
+    for l in m.layers
+        if has_ssm(l)
+            or has_conv(l)
+            or has_gdn(l)
+            or has_mla(l)
+            or l.swa
+            or l.lone != 0
+            or hyb_attx_needs(m, l)
+            return "only plain attention sees every position there"
+    if is_hyb(m) or c.norm_groups > 1
+        return "its layers are not a plain decoder's"
+    ""
+
+## The plan for texts of `total` positions.
+pub fn hyb_diff(m Model, total int) HybDiff ! Fail
+    if not m.cfg.noncausal
+        return Fail(msg: "its attention is causal")
+    d := hyb_open(m, total)?
+    lib := d.dev.library(HYB_DIFF_MSL) else err
+        return hyb_fail(err)
+    p := lib.pipeline(d.dev, "hyb_take") else err
+        return hyb_fail(err)
+    HybDiff(
+        d: d,
+        ids: hyb_zeros(d.dev, HYB_DIFF_ROWS)?,
+        st: hyb_zeros(d.dev, HYB_DIFF_ROWS * d.dim)?,
+        out: hyb_zeros(d.dev, HYB_DIFF_ROWS * d.head.rows)?,
+        p: p,
+    )
+
+## Each of `rows` with its logits, in a pass over all of `toks`.
+pub fn HybDiff.logits(self, m Model, toks List[int], rows List[int]) Map[int, List[float]] ! Fail
+    d := self.d
+    nt := toks.len()
+    _ := d.run_tokens(m, toks, [embed_row(m, t) for t in toks].flatten(), 0, false)?
+    mut js := HybJobs(js: [], ns: [])
+    js.add("norm", [d.norm_of(d.x, 0, d.lnf, if d.lay then d.lnfb else none, d.h, nt)])
+    if not d.lay
+        d.biased(d.h, d.lnfb, d.dim, nt, mut js)
+    js.settle()
+    d.dev.run_all(js.js) else err
+        return hyb_fail(err)
+    v := d.head.rows
+    mut out := Map[int, List[float]]()
+    mut i := 0
+    while i < rows.len()
+        some := rows[i..(i + HYB_DIFF_ROWS).min(rows.len())]
+        k := some.len()
+        self.ids.write_i32(some)
+        mut hs := HybJobs(js: [], ns: [])
+        hs.add("take", [gpu.Job(
+            p: self.p,
+            bufs: [d.h, self.ids, self.st],
+            consts: [d.dim, k * d.dim],
+            n: k * d.dim,
+        )])
+        hs.add("head", d.kp.prod(d.head, self.st, 0, self.out, v, k, false, false))
+        d.biased(self.out, d.headb, v, k, mut hs)
+        hs.settle()
+        d.dev.run_all(hs.js) else err
+            return hyb_fail(err)
+        ls := self.out.read_f32(k * v)
+        for j, r in some.enumerate()
+            out[r] = ls[j * v..(j + 1) * v]
+        i += k
+    out
+
+HYB_DIFF_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // out's rows are the rows ids of x, of dim numbers each.
+    kernel void hyb_take(device const float *x [[buffer(0)]], device const int *ids [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &dim [[buffer(3)]], constant int &n [[buffer(4)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i < n) out[i] = x[long(ids[i / dim]) * long(dim) + long(i % dim)];
+    }
+"""
+
+## The attention of a text's pass: with every score equal each token's output is the mean of all the pass's values, later ones too.
+@needs(fs) @test fn a_text_passes_attention_has_no_end()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    hd := 32
+    lib := dev.library("#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ 2\n#define Q35_GATE(g) 1.0f\n#define Q35_OT float\n#define Q35_OT4 float4\n#define Q35_ALL 1\n{Q35_PASS_ATT_MSL}") else err
+        return hyb_fail(err)
+    p := lib.pipeline(dev, "q35_attn_pass") else err
+        return hyb_fail(err)
+    for nt in [5, 64, 70]
+        vs := [(i / hd).to_float() for i in 0..nt * hd]
+        out := hyb_zeros(dev, nt * 2 * hd)?
+        hyb_test_run(dev, [gpu.Job(
+            p: p,
+            bufs: [
+                hyb_zeros(dev, nt * 2 * hd)?,
+                hyb_zeros(dev, nt * hd)?,
+                hyb_test_halves(dev, vs)?,
+                hyb_zeros(dev, nt * 2 * hd)?,
+                hyb_zeros(dev, nt * 2 * hd)?,
+                out,
+            ],
+            consts: [0, 2, 1, hd, nt, fbits(1.0), nt],
+            n: (nt * 2 + 31) / 32 * 32,
+            tg: 32,
+        )])?
+        want := (nt - 1).to_float() / 2.0
+        for i, v in out.read_f32(nt * 2 * hd).enumerate()
+            assert((v - want).abs() < 1e-3, "{nt} tokens, number {i}: {v} for {want}")
