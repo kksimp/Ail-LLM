@@ -19,7 +19,8 @@
 #   ./run.sh servecheck MODEL [FLAGS...]    serve under load: several clients against one-shot runs, memory mappings
 #   ./run.sh parcheck                      fails when AIL runs a `par for` of src on one thread (conc.par.13), or
 #                                          when several tasks may copy to a GPU at once (tools/gpucopies.py),
-#                                          or a kernel text defines a name twice (tools/kernelnames.py)
+#                                          or a kernel text defines a name twice (tools/kernelnames.py), or clang
+#                                          finds another fault a Mac would refuse it for (tools/checkmsl.py)
 #   ./run.sh q6check MODEL.gguf [-n N]     --act 8 --q6 fast against --act 8: greedy tokens, first difference
 #   ./run.sh replay [MODEL_DIR]            the f32 token's and prompt blocks' plans (--gpu-token) run by AIL's kernels as C++, any host
 #   ./run.sh chat                          the chat window (std.app; builds the app host on first use)
@@ -221,6 +222,9 @@ case "$cmd" in
         python3 tools/gpucopies.py
         # And no kernel text may define a name twice: a Mac refuses it, the other devices do not.
         python3 tools/kernelnames.py
+        # Every Metal text put together and type-checked by clang, where it is installed: seconds.
+        python3 tools/checkmsl.py --test
+        python3 tools/checkmsl.py
         ail_src
         tmp="$(mktemp -d)"
         st=0
