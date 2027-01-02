@@ -2230,6 +2230,7 @@ where the file's `diffusion.shift_logits` is true (the default; LLaDA's files sa
 | `--system TEXT`, `--no-chat` | a system turn; the prompt as given, no template |
 | `--kv f16\|f64` | keys and values in half precision (default, as llama.cpp's flash attention takes them) or whole |
 | `--act 8` | 8-bit activations, as for text |
+| `--gpu-token hyb\|off` | the model's passes on the GPU (`src/llm/ghyb_diff.ail`; default off); the sampling stays on the CPU. Why a model isn't taken is on standard error |
 | `--ids` | every position's ids on standard error |
 
 One of `--diffusion-eps` and `--diffusion-block-length` is needed, as in llama.cpp. The

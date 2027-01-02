@@ -69,6 +69,11 @@ SPECS = {
     "codeshell": dict(ALL_B, qkv_fused=True, no_gate=True),
     "olmo": dict(BARE, no_norms=True, extra={"attention.clamp_kqv": 0.9}),
     "plamo": dict(BARE, parallel=True),
+    # Diffusion models: each token sees every position (`ail-llm diffuse`).
+    "dream": dict(BARE, qkv_bias=True, mask=True, extra={"attention.causal": False}),
+    "llada": dict(BARE, mask=True, extra={"attention.causal": False}),
+    "llada-moe": dict(qk_norm=True, lead=0, shared=0, lead_key=False, mask=True, extra={"attention.causal": False}),
+    "rnd1": dict(qk_norm=True, lead=0, shared=0, lead_key=False, mask=True, extra={"attention.causal": False}),
     "baichuan": dict(BARE),
     "gemma": dict(BARE),
     "jais": dict(ALL_B, qkv_fused=True, extra={"attention.max_alibi_bias": 8.0}),
@@ -479,6 +484,8 @@ def main():
             else:
                 w.add_key_value(name, v, f.types[0])
 
+    if s.get("mask"):
+        w.add_key_value("tokenizer.ggml.mask_token_id", 1000, gguf.GGUFValueType.UINT32)
     if s["ple"]:
         # Engram's hash multipliers, and its own ids of the tokens (some have none).
         w.add_key_value(f"{arch}.ple.layer_multipliers", [int(v) | 1 for v in rng.integers(1 << 40, 1 << 62, 6)],

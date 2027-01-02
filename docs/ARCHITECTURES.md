@@ -740,6 +740,12 @@ takes the keys and values in half precision, as the cache here does by default).
 copies the text parts from llama.cpp's after a few steps, as the plain text path's tokens do on
 these random checkpoints.
 
+Before 2027-01-02, release 0.1.0 included, a text of 32 positions or more ran as if the attention were
+causal: its passes took the tiles of a prompt's pass. `a_text_pass_sees_every_position` checks it now.
+
+On the GPU (`diffuse --gpu-token hyb`, `src/llm/ghyb_diff.ail`) two random files of each of the four kinds (`tools/gpu_kinds.sh`)
+gave the CPU's ids on a short and a long prompt: 320 positions, 8 steps, the default sampler (software Vulkan; no real file yet).
+
 ## Draft heads (3)
 
 `eagle3`, `dflash` and `gemma4-assistant` are not models on their own: they draft for
