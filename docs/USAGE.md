@@ -2698,6 +2698,7 @@ a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the ma
 `AIL_LLM_HYB_ATTP="HEADS PARTS"` sets how a written token's attention is spread: the query heads a threadgroup and the parts of the
 positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more on
 Metal. On CUDA and Vulkan one query head is a threadgroup and the parts are as many as fill a card of 46 processors, 8 at most.
+A group of lanes takes four positions at a time there; `AIL_LLM_HYB_ATTB=1` makes it one.
 On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`), on CUDA and Vulkan the list of a step's jobs
 is made once for all positions; `AIL_LLM_HYB_AHEAD=0` turns both off. `AIL_LLM_OWN_TIME=1` prints how long each step's launches and the
 wait for the card take there.
