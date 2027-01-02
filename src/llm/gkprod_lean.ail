@@ -1,0 +1,160 @@
+use std.env
+use std.gpu
+
+# One token's jobs on CUDA and Vulkan with fewer of them. Between two products a plan has a job that adds the first one's output to
+# the residual and norms the sum for the second. The packed products (gnv_msl.ail) can do both: the first adds to the residual
+# itself, and the second norms its input in the walk that multiplies it. Every job less is a wait less of the whole card.
+
+## The name in `of` of the kernel `p`, or "".
+fn KNv.named(self, p gpu.Pipeline) str
+    for k in self.rest.of.keys()
+        if q := self.ps.m.get(k)
+            if q == p
+                return k
+    ""
+
+fn kl_uses(j gpu.Job, b gpu.Buffer) bool
+    j.bufs.contains(b)
+
+fn kl_off(j gpu.Job, i int) int
+    if i < j.offs.len() then j.offs[i] else 0
+
+## Where each of one token's products stands in the constants of its job (`KNv.one`).
+KL_SCALE := 2
+KL_PARTS := 5
+
+## The jobs `js` of one token without those of `addnorm` (x, y, w, h: x += y * s, h = x normed by w) that stand between a product
+## into y and products of h alone. `norm` (x, w, h) is the plan's other kernel that writes h. `AIL_LLM_NV_LEAN=0`: `js`.
+fn KNv.lean(self, js List[gpu.Job], addnorm gpu.Pipeline, norm gpu.Pipeline) List[gpu.Job] ! Fail
+    if env.get("AIL_LLM_NV_LEAN") == "0"
+        return js
+    names := [self.named(j.p) for j in js]
+    mut out := js
+    mut gone := [false for _ in js]
+    for i in 1..js.len()
+        j := js[i]
+        if j.p != addnorm or j.consts[2] != 1 or not j.offs.is_empty()
+            continue
+        x := j.bufs[0]
+        y := j.bufs[1]
+        h := j.bufs[3]
+        # the product before it, of one job that writes all of y and nothing else
+        a := js[i - 1]
+        am := self.rest.of.get(names[i - 1]) else continue
+        if gone[i - 1]
+            or names[i - 1] != nv_mv_name(am, false, 0)
+            or out[i - 1].p != a.p
+            or a.bufs[4] != y
+            or kl_off(a, 4) != 0
+            or a.bufs[1] == x
+            or 4 * (a.consts[KL_PARTS + 2] + a.consts[KL_PARTS + 5] + a.consts[KL_PARTS + 8]) < j.consts[0]
+            continue
+        # the products after it, up to the next job that writes h
+        mut users := List[int]()
+        mut ok := true
+        mut k := i + 1
+        mut open := true
+        while ok and open and k < js.len()
+            u := js[k]
+            if u.p == addnorm and u.bufs[3] == h
+                or u.p == norm and u.bufs[2] == h and u.bufs[0] != h
+                open = false
+            elif kl_uses(u, h)
+                un := names[k]
+                um := self.rest.of.get(un)
+                ok = false
+                if z := um
+                    ok = (un == nv_mv_name(z, false, 0) or un == nv_mv_name(z, false, 2))
+                        and u.bufs[1] == h
+                        and kl_off(u, 1) == 0
+                        and u.bufs[4] != h
+                        and u.bufs[4] != x
+                        and z.cols == j.consts[0]
+                users.push(k)
+            k += 1
+        if not ok or users.is_empty() or users.len() > 2
+            continue
+        # x has to be the same until the last of them
+        if js[i + 1..users[users.len() - 1]].any(|u| kl_uses(u, x))
+            continue
+        # y is not read any more: the next job that has it is a product into it
+        if v := js[i + 1..].find(|u| kl_uses(u, y))
+            if self.named(v.p) == "" or v.bufs[4] != y or v.bufs[1] == y
+                continue
+        self.need_in(am, false, 1)?
+        out[i - 1].p = self.ps.m[nv_mv_name(am, false, 1)]
+        out[i - 1].bufs[4] = x
+        out[i - 1].consts[KL_SCALE] = j.consts[3]
+        for q in users
+            un := names[q]
+            z := self.rest.of.get(un) else continue
+            mode := if un == nv_mv_name(z, false, 2) then 2 else 0
+            self.need_in(z, true, mode)?
+            out[q].p = self.ps.m[nv_mv_name(z, true, mode)]
+            out[q].bufs[1] = x
+            out[q].bufs[2] = j.bufs[2]
+            out[q].consts[KL_SCALE] = j.consts[1]
+        gone[i] = true
+    [j for i, j in out.enumerate() if not gone[i]]
+
+## Two sublayers of a made-up step, each a product into y, the sum with the residual and its norm into h, and a product of h, the
+## second by a stack of two formats. Without the two sums and norms between them they give the same numbers.
+@needs(fs) @test fn a_lean_step_is_the_whole_one()
+    dev := gpu.open() else return
+    if not nv_on(dev)
+        return
+    dim := 1024
+    mut m := nvt_model([FMT_Q4_K for _ in 0..8], 256, 2)
+    mut all := b""
+    mut qs := List[QLin]()
+    for s in [(FMT_Q4_K, dim), (FMT_Q6_K, 64), (FMT_Q4_K, 96), (FMT_Q8_0, 128)]
+        qs.push(test_glin(all.len(), s.1, dim, s.0, 0, 0))
+        all = all + nvt_blocks(s.0, s.1 * dim / (if s.0 == FMT_Q8_0 then 32 else 256), 5 * qs.len())
+    m.d = all
+    kp := kprod_open(dev, qs, "HYB", nv: 130, d: m.d)?
+    v := kp.nv else
+        assert(false, "no packed products")
+        return
+    a := kmat(dev, m, [qs[0]], kp.how(false))?
+    b := kmat(dev, m, [qs[1]], kp.how(false))?
+    c := kmat(dev, m, [qs[2], qs[3]], kp.how(false))?
+    ks := hyb_test_kernels(dev)?
+    add := ks["addnorm"]
+    noise := |n int, by int| [(0.5 * z).to_f32().to_float() for z in q35_noise(n, by)]
+    w := [1.0 + 0.2 * z for z in noise(dim, 9)]
+    bw := fbuf(dev, w)?
+    eps := fbits(0.00001)
+    mut got := List[List[float]]()
+    for lean in [false, true]
+        x := fbuf(dev, noise(dim, 1))?
+        h := fbuf(dev, noise(dim, 2))?
+        g := fbuf(dev, noise(dim, 3))?
+        y := hyb_zeros(dev, dim + 4)?
+        o1 := hyb_zeros(dev, b.rows + 4)?
+        o2 := hyb_zeros(dev, c.rows + 4)?
+        join := gpu.Job(
+            p: add,
+            bufs: [x, y, bw, h],
+            consts: [dim, eps, 1, fbits(0.01)],
+            n: 256,
+            tg: 256,
+        )
+        mut js := kp.prod(a, h, 0, y, dim, 1, false, false)
+        js.push(join)
+        js.extend(kp.prod(b, h, 0, o1, b.rows, 1, false, false))
+        js.extend(kp.prod(a, g, 0, y, dim, 1, false, false))
+        js.push(join)
+        js.extend(kp.prod(c, h, 0, o2, c.rows, 1, false, false))
+        n := js.len()
+        if lean
+            js = v.lean(js, add, ks["norm"])?
+            assert_eq(js.len(), n - 2)
+        dev.run_all(js) else err
+            return hyb_fail(err)
+        got.push(x.read_f32(dim).concat(o1.read_f32(b.rows)).concat(o2.read_f32(c.rows)))
+    mut top := 0.0
+    mut far := 0.0
+    for i, z in got[0].enumerate()
+        top = top.max(z.abs())
+        far = far.max((z - got[1][i]).abs())
+    assert(far < 0.0001 * top, "{far} of {top}")

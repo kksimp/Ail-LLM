@@ -198,6 +198,8 @@ pub struct HybDev
     ahead ref OwnAhead
     ## The tokens' rows of the embedding, where the device makes them.
     xr KRows? = none
+    ## The embedding packed on the card, where a step can make the next one's row from the token it picked (`steps`).
+    emb_nv NvMat? = none
 
 struct HybKv
     at Map[int, DevState]
@@ -929,7 +931,8 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
         x0: hyb_own(dev, if m0.ric != none or m0.talkie != none then tm * c.dim else 1)?,
         mid: hyb_own(dev, if m0.ric != none or m.quark != none or moes.any(|e| e.rn != none or e.sn != none) then tm * c.dim else 1)?,
         logits: hyb_zeros(dev, m.head.rows + 3)?,
-        tok: hyb_zeros(dev, 2)?,
+        # a step of several picks its token in a slot of its own (`steps`)
+        tok: hyb_zeros(dev, NV_STEPS * OWN_SLOT / 4)?,
         dim: c.dim,
         ffn: ffn,
         nh: c.n_heads,
@@ -954,6 +957,10 @@ pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
         ahead: own_ahead(dev, "HYB")?,
         xr: own_rows(dev, m, tm)?,
     )
+    if v := kp.nv
+        if h := out.head.nv
+            if out.xr != none
+                out.emb_nv = v.embed(m, h)?
     for l in out.layers
         if v := kp.nv
             if w := attp
@@ -1971,6 +1978,54 @@ fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
     js.settle()
     js
 
+## One token's jobs with the sums and norms between packed products made by these (`KNv.lean`).
+fn HybDev.lean(self, js List[gpu.Job]) List[gpu.Job]
+    v := self.kp.nv else return js
+    v.lean(js, self.ps["addnorm"], self.ps["norm"]) else js
+
+## Reads token `tok` at `pos` and goes on greedily: the `k` tokens after it, of which the last is not read. None where a step needs the
+## host for more than its token.
+fn HybDev.steps(self, m Model, tok int, pos int, k0 int) List[int]? ! Fail
+    k := k0.min(hyb_int("AIL_LLM_OWN_STEPS", NV_STEPS).min(NV_STEPS)).min(self.kv.maxn - pos)
+    e := self.emb_nv else return none
+    r := self.xr else return none
+    v := self.kp.nv else return none
+    if k < 2
+        or not self.ahead.keep
+        or self.q4 != none
+        or self.nemo != none
+        or self.met != none
+        or self.mh != none
+        or self.gsw != none
+        or self.ola != none
+        return none
+    mut all := List[List[gpu.Job]]()
+    for i in 0..k
+        js := own_kept(
+            self.ahead,
+            self.kv.maxn,
+            pos + i,
+            |p int| self.lean(self.jobs(p, 1, true).js),
+        ) else return none
+        mut one := js
+        last := one.len() - 1
+        one[last].offs = [0, OWN_SLOT * i]
+        all.push(
+            [
+                if i == 0 then r.job(m.d, [tok], self.dim, self.x) else v.embed_job(
+                    e,
+                    self.tok,
+                    OWN_SLOT * (i - 1),
+                    self.x,
+                    self.dim,
+                    m.cfg.emb_scale,
+                ),
+            ].concat(one),
+        )
+    own_chain(self.dev, all)?
+    got := self.tok.read_i32(OWN_SLOT / 4 * (k - 1) + 1)
+    [got[OWN_SLOT / 4 * i] for i in 0..k]
+
 ## Reads `nt` tokens, `xs` their embedding rows, from position `pos` on; with `head` the greedy token after them, else -1.
 fn HybDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, head bool) int ! Fail
     nt := toks.len()
@@ -2005,7 +2060,12 @@ fn HybDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, hea
         if own_step(self.dev, self.ahead, self.kv.maxn, pos, |p int| self.jobs(p, 1, true).js)?
             return self.tok.read_i32(1)[0]
     if nt == 1 and head and not prof
-        if js := own_kept(self.ahead, self.kv.maxn, pos, |p int| self.jobs(p, 1, true).js)
+        if js := own_kept(
+            self.ahead,
+            self.kv.maxn,
+            pos,
+            |p int| self.lean(self.jobs(p, 1, true).js),
+        )
             own_run(self.dev, pre.concat(js), 1)?
             return self.tok.read_i32(1)[0]
     mut all := self.jobs(pos, nt, head)

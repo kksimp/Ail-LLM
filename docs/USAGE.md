@@ -2701,6 +2701,9 @@ Metal. On CUDA and Vulkan one query head is a threadgroup and the parts are as m
 On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`), on CUDA and Vulkan the list of a step's jobs
 is made once for all positions; `AIL_LLM_HYB_AHEAD=0` turns both off. `AIL_LLM_OWN_TIME=1` prints how long each step's launches and the
 wait for the card take there.
+On CUDA and Vulkan a step has fewer jobs than elsewhere (`src/llm/gkprod_lean.ail`): a product adds to the residual itself and the one
+after it norms its own input; `AIL_LLM_NV_LEAN=0` turns that off. Where a step needs nothing but its token, up to 8 greedy tokens are made
+in one run, each step taking its embedding row from the packed table on the card; `AIL_LLM_OWN_STEPS=1` makes one a run.
 On CUDA and Vulkan these plans, Gemma 4's and Dory's pack their matrices and multiply as the plan for NVIDIA cards does
 (`src/llm/gkprod_nv.ail`), gate, up and the activation in one product; the routed experts stay in the file's blocks. Hybrid kinds and
 Gemma 4 also make a pass's attention in that plan's tiles (`src/llm/gnv_attw.ail` for heads of 512 numbers), a token's in parts on all
