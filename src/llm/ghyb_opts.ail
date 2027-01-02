@@ -1,0 +1,268 @@
+use std.gpu
+
+# What the layers of a few more kinds have beside ghyb.ail's: biases of matrices and norms, LayerNorms, clamped q, k and v, norms of
+# q and k after the rotation, over parts of a head, with weights of each head's own or as LayerNorms, xIELU, and tokens that are never
+# written.
+
+## A layer's extras on the device; none of them in most layers.
+struct HybOpts
+    ## The biases of the stacked q, k and v, the output, the output's gates, the MLP's gate, up and down.
+    qkv gpu.Buffer? = none
+    o gpu.Buffer? = none
+    agate gpu.Buffer? = none
+    gate gpu.Buffer? = none
+    up gpu.Buffer? = none
+    down gpu.Buffer? = none
+    ## The norms' biases before the attention and the MLP.
+    ln1 gpu.Buffer? = none
+    ln2 gpu.Buffer? = none
+    ## `hyb_prep`'s `normed` (HY_QK).
+    qk int = 0
+    ## The MLP's or the shared expert's activation (`hyb_xglu`'s kind).
+    act int = 0
+    xielu List[float] = []
+
+## `hyb_xglu`'s kinds: 0 SiLU, 1 and 2 GELU (its tanh form, itself), 3 ReLU squared, each times the up product; then of the up product
+## alone the squares of a ReLU and these, a GELU, a SiLU, a ReLU and a GELU in its tanh form.
+HYB_SQUARES := 8
+
+## The kind for layer `l`'s own MLP, or -1.
+fn hyb_act(c Config, l Layer) int
+    if l.gated
+        return if [
+            ACT_SILU,
+            ACT_GELU_TANH,
+            ACT_GELU_ERF,
+            ACT_RELU_SQR,
+        ].contains(c.act) then c.act else -1
+    if not l.xielu.is_empty()
+        return HYB_SQUARES
+    for k in [
+        [PLAIN_RELU_SQR, HYB_SQUARES],
+        [PLAIN_GELU_ERF, 9],
+        [PLAIN_SILU, 10],
+        [PLAIN_RELU, 11],
+        [PLAIN_GELU, 12],
+    ]
+        if c.act_plain == k[0]
+            return k[1]
+    -1
+
+## `hyb_prep`'s bits: normed, the weights after the rotation, weights of each head's own, LayerNorms; then the parts of a head.
+HYB_QK_ON := 1
+HYB_QK_AFTER := 2
+HYB_QK_EACH := 4
+HYB_QK_LN := 8
+
+fn hyb_qk_bits(c Config, l Layer) int
+    if l.kq_unit and l.rope
+        return HYB_QK_ON + HYB_QK_AFTER + 256
+    if l.qn.is_empty()
+        return 0
+    HYB_QK_ON
+        + (if c.qk_norm_after then HYB_QK_AFTER else 0)
+        + (if l.qk_each then HYB_QK_EACH else 0)
+        + (if c.qk_ln_eps > 0.0 then HYB_QK_LN else 0)
+        + 256 * c.qk_parts.max(1)
+
+## Whether `m` has q and k norms that the plain `hyb_prep` does not make.
+fn hyb_qk_odd(m Model) bool
+    m.layers.any(|l| hyb_qk_bits(m.cfg, l) % 256 > HYB_QK_ON or hyb_qk_bits(m.cfg, l) > 512)
+
+## Why the q and k norms of `l` are not the plan's, or "".
+fn hyb_qk_why(c Config, l Layer) str
+    nq := if l.qk_each then c.n_heads * c.hd else c.hd
+    nk := if l.qk_each then c.n_kv * c.hd else c.hd
+    if l.qn.is_empty() and l.kn.is_empty()
+        return ""
+    if l.qn.len() != nq or l.kn.len() != nk
+        return "the norms of q and k are over more than a head"
+    if c.qk_ln_eps == 0.0 and not (l.qnb.is_empty() and l.knb.is_empty())
+        return "the norms of q and k have biases"
+    if c.qk_parts > 1 and (c.rope_perm or c.hd / c.qk_parts % 32 != 0)
+        return "norms of q and k over parts of {c.hd / c.qk_parts} numbers"
+    ""
+
+fn hyb_bias(dev gpu.Device, qs List[QLin]) gpu.Buffer? ! Fail
+    if qs.all(|q| q.bias.is_empty())
+        return none
+    fbuf(
+        dev,
+        [if q.bias.is_empty() then [0.0 for _i in 0..q.rows] else q.bias for q in qs].flatten(),
+    )?
+
+fn hyb_floats(dev gpu.Device, v List[float]) gpu.Buffer? ! Fail
+    if v.is_empty()
+        return none
+    fbuf(dev, v)?
+
+## The extras of layer `l`, whose MLP or shared expert is `ff`.
+fn hyb_opts(dev gpu.Device, m Model, l Layer, ff List[QLin]) HybOpts ! Fail
+    c := m.cfg
+    # A LayerNorm has biases, zeros where the file has none.
+    zero := if c.norm_ln then [0.0 for _i in 0..c.dim] else List[float]()
+    HybOpts(
+        qkv: if hyb_att(l) and not has_mla(l) then hyb_bias(dev, [l.q, l.k, l.v])? else none,
+        o: if hyb_att(l) or has_conv(l) or has_gdn(l) then hyb_bias(dev, [l.o])? else none,
+        agate: if l.att_gate.is_empty() then none else hyb_bias(dev, [l.att_gate[0]])?,
+        gate: if ff.len() == 3 then hyb_bias(dev, [ff[0]])? else none,
+        up: if ff.len() > 1 then hyb_bias(dev, [ff[ff.len() - 2]])? else none,
+        down: if ff.is_empty() then none else hyb_bias(dev, [ff[ff.len() - 1]])?,
+        ln1: hyb_floats(dev, if l.ln1b.is_empty() then zero else l.ln1b)?,
+        ln2: hyb_floats(dev, if l.ln2b.is_empty() then zero else l.ln2b)?,
+        qk: hyb_qk_bits(c, l),
+        act: if has_moe(l) then c.act else hyb_act(c, l).max(0),
+        xielu: l.xielu,
+    )
+
+## The weights of `l`'s q and k norms, then their biases.
+fn hyb_qk_w(c Config, l Layer) List[float]
+    if l.qn.is_empty()
+        return [1.0 for _i in 0..2 * c.hd]
+    w := l.qn.concat(l.kn)
+    if c.qk_ln_eps == 0.0
+        return w
+    mut b := if l.qnb.is_empty() then [0.0 for _v in l.qn] else l.qnb
+    b.extend(if l.knb.is_empty() then [0.0 for _v in l.kn] else l.knb)
+    w.concat(b)
+
+## The ids `m` never writes (`Config.ban_from`, `ban_ids`).
+fn hyb_bans(m Model) List[int]
+    c := m.cfg
+    mut ids := [t for t in c.ban_from..c.ban_to.min(m.head.rows)]
+    ids.extend([t for t in c.ban_ids if t >= 0 and t < m.head.rows])
+    ids
+
+fn hyb_ban_buf(dev gpu.Device, m Model) gpu.Buffer? ! Fail
+    ids := hyb_bans(m)
+    if ids.is_empty()
+        return none
+    b := dev.buffer(4 * ids.len()) else err
+        return hyb_fail(err)
+    b.write_i32(ids)
+    b
+
+fn hyb_opt_kernels(dev gpu.Device, mut ps Map[str, gpu.Pipeline]) ! Fail
+    lib := dev.library("{HYB_LN_MSL}\n{HYB_OPT_MSL}") else err
+        return hyb_fail(err)
+    for e in HYB_OPT_KERNELS
+        ps[e] = lib.pipeline(dev, "hyb_{e}") else err
+            return Fail(msg: "hyb_{e}: {err}")
+
+## `x`'s `nt` rows of `n` numbers take the biases `b`, where there are any.
+fn HybDev.biased(self, x gpu.Buffer, b gpu.Buffer?, n int, nt int, mut js HybJobs)
+    w := b else return
+    js.add("bias", [gpu.Job(p: self.ps["bias"], bufs: [x, w], consts: [n, nt * n], n: nt * n)])
+
+## `h` = the norm of the residual before a layer's part: with biases, a LayerNorm (where the model's norms are) or an RMS norm's sum.
+fn HybDev.norm_in(self, w gpu.Buffer, b gpu.Buffer?, nt int, mut js HybJobs)
+    if b == none or self.lay
+        self.norm_x(w, b, nt, mut js)
+        return
+    self.norm_x(w, none, nt, mut js)
+    self.biased(self.h, b, self.dim, nt, mut js)
+
+## The norm by `w` of `nt` tokens' rows `y` in place, with the epsilon of the post norms.
+fn HybDev.post(self, y gpu.Buffer, w gpu.Buffer, nt int) gpu.Job
+    j := self.norm(y, 0, w, y, nt)
+    gpu.Job(
+        p: j.p,
+        bufs: j.bufs,
+        consts: [self.dim / self.groups, fbits(self.post_eps), self.groups],
+        n: j.n,
+        tg: j.tg,
+        offs: j.offs,
+    )
+
+HYB_OPT_KERNELS := ["lnorm", "addlnorm", "bias", "clamp", "xielu", "ban"]
+
+HYB_OPT_MSL := """
+    // x's rows of n numbers += b.
+    kernel void hyb_bias(device float *x [[buffer(0)]], device const float *b [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &all [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < all) x[i] += b[int(i) % n];
+    }
+
+    // x kept within c of 0.
+    kernel void hyb_clamp(device float *x [[buffer(0)]], constant int &cb [[buffer(1)]], constant int &all [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        float c = as_type<float>(cb);
+        if (int(i) < all) x[i] = clamp(x[i], -c, c);
+    }
+
+    // xIELU (apertus.ail's `xielu`).
+    kernel void hyb_xielu(device float *x [[buffer(0)]], constant int &p0 [[buffer(1)]], constant int &p1 [[buffer(2)]],
+        constant int &p2 [[buffer(3)]], constant int &p3 [[buffer(4)]], constant int &all [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        float v = x[i];
+        float b = as_type<float>(p2) * v;
+        x[i] = v > 0.0f ? as_type<float>(p1) * v * v + b : (exp(min(v, as_type<float>(p3))) - 1.0f - v) * as_type<float>(p0) + b;
+    }
+
+    // The logits of the n ids are the lowest.
+    kernel void hyb_ban(device float *l [[buffer(0)]], device const int *ids [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) l[ids[i]] = -1e30f;
+    }
+"""
+
+HYB_LN_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // out = the LayerNorm of x by w and b, a threadgroup of 256 a token.
+    kernel void hyb_lnorm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *b [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &epsb [[buffer(5)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        threadgroup float sv[8];
+        long o = long(g) * long(n);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) s += x[o + i];
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float mean = a / float(n);
+        s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = x[o + i] - mean; s += v * v; }
+        sv[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sv[k];
+        float inv = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) out[o + i] = (x[o + i] - mean) * inv * w[i] + b[i];
+    }
+
+    // x += y * s, and out = the LayerNorm of that x, as hyb_lnorm.
+    kernel void hyb_addlnorm(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *w [[buffer(2)]],
+        device const float *b [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], constant int &epsb [[buffer(6)]],
+        constant int &sb [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        threadgroup float sv[8];
+        long o = long(g) * long(n);
+        float c = as_type<float>(sb);
+        float s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float v = x[o + i] + y[o + i] * c;
+            x[o + i] = v;
+            s += v;
+        }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float mean = a / float(n);
+        s = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = x[o + i] - mean; s += v * v; }
+        sv[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sv[k];
+        float inv = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) out[o + i] = (x[o + i] - mean) * inv * w[i] + b[i];
+    }
+"""
