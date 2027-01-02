@@ -13,32 +13,47 @@ HYB_ATTP_SG := 16
 struct HybAttp
     nq int
     parts int
+    sgs int
     one gpu.Pipeline
     sum gpu.Pipeline
     pb gpu.Buffer
 
 ## `AIL_LLM_HYB_ATTP`: "QUERY_HEADS PARTS"; 0: the form with a threadgroup a key head, or none of these.
-fn hyb_attp_shape(nh int, nkv int)(int, int)
+fn hyb_attp_shape(nh int, nkv int, nv bool)(int, int)
     nq := nh / nkv
     if e := env.get("AIL_LLM_HYB_ATTP")
         p := e.split(" ").map(|s| s.to_int() else 0)
         if p.len() != 2 or p[0] <= 0 or p[1] <= 0
             return (0, 0)
         return (if nq % p[0] == 0 and p[0] <= 4 then p[0] else 1, p[1].min(32))
+    if nv
+        # Every processor of a card of 46.
+        return (1, ((47 + nh) / nh).min(8))
     # As many threadgroups as keep every core of a small chip at work.
     if nkv >= 8
         return (0, 0)
     (1, if nh >= 8 then 1 else 8 / nh + 1)
 
-fn hyb_attp(dev gpu.Device, nh int, nkv int, hd int, gate str) HybAttp? ! Fail
-    n, parts := hyb_attp_shape(nh, nkv)
-    hyb_attp_of(dev, n, parts, nh, hd, gate)
+fn hyb_attp(dev gpu.Device, nh int, nkv int, hd int, gate str, win int = 0) HybAttp? ! Fail
+    nv := nv_on(dev)
+    n, parts := hyb_attp_shape(nh, nkv, nv)
+    hyb_attp_of(dev, n, parts, nh, hd, gate, win: win, sgs: if nv then 8 else HYB_ATTP_SG)
 
-fn hyb_attp_of(dev gpu.Device, n int, parts int, nh int, hd int, gate str) HybAttp? ! Fail
+## `win`: the last positions a token sees, 0 for all; `sgs`: the SIMD groups a threadgroup.
+fn hyb_attp_of(
+    dev gpu.Device,
+    n int,
+    parts int,
+    nh int,
+    hd int,
+    gate str,
+    win int = 0,
+    sgs int = 16,
+) HybAttp? ! Fail
     if n == 0
         return none
     vec := if n == 1 then "float" else "float{n}"
-    lib := dev.library("#define HP_V {vec}\n#define HP_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define HP_NQ {n}\n#define HP_HP {hd / 32}\n#define HP_N {HYB_ATTP_SG}\n#define HP_P {parts}\n#define HP_GATE(g) {gate}\n{HYB_ATTP_MSL}") else err
+    lib := dev.library("#define HP_V {vec}\n#define HP_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define HP_NQ {n}\n#define HP_HP {hd / 32}\n#define HP_N {sgs}\n#define HP_WIN {win}\n#define HP_P {parts}\n#define HP_GATE(g) {gate}\n{HYB_ATTP_MSL}") else err
         return hyb_fail(err)
     one := lib.pipeline(dev, "hyb_attp") else err
         return hyb_fail(err)
@@ -47,9 +62,10 @@ fn hyb_attp_of(dev gpu.Device, n int, parts int, nh int, hd int, gate str) HybAt
     HybAttp(
         nq: n,
         parts: parts,
+        sgs: sgs,
         one: one,
         sum: sum,
-        pb: hyb_zeros(dev, if parts > 1 then nh * parts * (hd + 2) else 4)?,
+        pb: hyb_own(dev, if parts > 1 then nh * parts * (hd + 2) else 4)?,
     )
 
 ## The attention of the queries `qb` (their gates `goff` bytes into `gb`) at position `pos` over the cache `st`, into `out`, and
@@ -70,8 +86,8 @@ fn HybAttp.jobs(
         bufs: [qb, st.s0, st.s1, qb, out, self.pb],
         offs: [0, 0, 0, goff],
         consts: [pos].concat(shape).concat([fbits(scale)]),
-        n: nh / self.nq * self.parts * 32 * HYB_ATTP_SG,
-        tg: 32 * HYB_ATTP_SG,
+        n: nh / self.nq * self.parts * 32 * self.sgs,
+        tg: 32 * self.sgs,
     )]
     if self.parts > 1
         js.push(gpu.Job(
@@ -113,7 +129,8 @@ HYB_ATTP_MSL := """
         HP_V sum = HP_V(0.0f);
         long w = long(nkv * hd);
         // Every SIMD group walks as far as the first (`gem_attn` says why).
-        for (int p0 = part * HP_N; p0 <= pos; p0 += HP_N * HP_P) \{
+        int from = HP_WIN > 0 ? max(0, pos + 1 - HP_WIN) : 0;
+        for (int p0 = from + part * HP_N; p0 <= pos; p0 += HP_N * HP_P) \{
             bool in = p0 + int(sg) <= pos;
             int p = in ? p0 + int(sg) : pos;
             long at = long(p) * w + long(kh * hd + int(lane));
@@ -197,9 +214,25 @@ HYB_ATTP_MSL := """
     hd := 64
     nh := 8
     nkv := 2
-    for c in [[1, 1], [4, 1], [1, 3], [2, 4], [4, 8]]
+    for c in [
+        [1, 1, 0, 16],
+        [4, 1, 0, 16],
+        [1, 3, 0, 16],
+        [2, 4, 40, 16],
+        [4, 8, 0, 16],
+        [1, 6, 100, 8],
+    ]
         for pos in [0, 9, 130, 700]
-            w := hyb_attp_of(dev, c[0], c[1], nh, hd, "(1.0f + exp(-(g)))")? else continue
+            w := hyb_attp_of(
+                dev,
+                c[0],
+                c[1],
+                nh,
+                hd,
+                "(1.0f + exp(-(g)))",
+                win: c[2],
+                sgs: c[3],
+            )? else continue
             n := pos + 1
             halves := |xs List[float]| [(v * 1024.0).round() / 1024.0 for v in xs]
             ks := halves(q35_noise(n * nkv * hd, 3))
@@ -212,13 +245,14 @@ HYB_ATTP_MSL := """
             mut want := List[float]()
             for h in 0..nh
                 row := |p int| (p * nkv + h / 4) * hd
+                from := if c[2] > 0 then (n - c[2]).max(0) else 0
                 ws := [
                     ([q[h * hd + j] * ks[row(p) + j] for j in 0..hd].sum() * 0.5).exp()
-                    for p in 0..n
+                    for p in from..n
                 ]
                 all := ws.sum()
                 for j in 0..hd
                     gate := 1.0 + (-q[(nh + h) * hd + j]).exp()
-                    want.push([ws[p] * vs[row(p) + j] for p in 0..n].sum() / all / gate)
+                    want.push([ws[p - from] * vs[row(p) + j] for p in from..n].sum() / all / gate)
             far := q35_far(want, out.read_f32(nh * hd))
             assert(far < 2e-3, "{c[0]} heads, {c[1]} parts, position {pos}: {far}")
