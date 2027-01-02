@@ -13,6 +13,9 @@ use std.time
 ## Tokens of a pass.
 EC_PASS := 4096
 
+## SIMD groups of a tile of the attention, 16 tokens each.
+EC_ASG := 2
+
 ## Numbers of a head a thread of the attention sums.
 EC_HC := 64
 
@@ -54,6 +57,12 @@ struct EcBufs
     h gpu.Buffer
     qkv gpu.Buffer
     att gpu.Buffer
+    ## For the attention in tiles: the queries, keys and values in half precision, and each token's first position and the one
+    ## after its last, for the layers with a window and without.
+    hq gpu.Buffer
+    hk gpu.Buffer
+    hv gpu.Buffer
+    lohi List[gpu.Buffer]
     y gpu.Buffer
     gu gpu.Buffer
     f gpu.Buffer
@@ -70,6 +79,8 @@ struct EcBufs
 pub struct EncCard
     dev gpu.Device
     mm dense.Product
+    ## The attention is made in tiles of tokens on tensor cores (gnv_msl.ail's `nv_att`), not a thread a query.
+    tiles bool
     k Map[str, gpu.Pipeline]
     layers List[EcLayer]
     embd EcNorm
@@ -199,7 +210,17 @@ fn ec_build(m EncModel, dev gpu.Device) EncCard ! Fail
     lib := dev.library(EC_MSL) else e
         return ec_err(e)
     mut k := Map[str, gpu.Pipeline]()
-    for s in ["sum", "turn", "attn", "act", "q8", "embed", "pool", "one"]
+    # the tests have the tiles without tensor cores too (`AIL_LLM_ENC_CARD=tiles`)
+    tiles := (dev.coop_matrix() or form == "tiles")
+        and form != "threads"
+        and m.hd % 16 == 0
+        and m.hd <= 256
+        and m.n_heads % m.n_kv == 0
+    if tiles
+        src := "#define NV_ENC 1\n#define NV_WIN 0\n#define NV_COOP {if dev.coop_matrix() then 1 else 0}\n#define NV_ASG {EC_ASG}\n#define NV_AH 1\n#define NV_HD {m.hd}\n#define NV_QKN 0\n{GNV_HEAD_MSL}\n{GNV_COOP_MSL}\n{GNV_PASS_MSL}"
+        k["tiles"] = dev.pipeline(src, "nv_att") else e
+            return ec_err(e)
+    for s in ["half", "norm", "sum", "turn", "attn", "act", "q8", "embed", "pool", "one"]
         k[s] = lib.pipeline(dev, "ec_{s}") else e
             return ec_err(e)
     none_ := dev.buffer(16) else e
@@ -258,9 +279,10 @@ fn ec_build(m EncModel, dev gpu.Device) EncCard ! Fail
             return Fail(msg: "a projection of {q.rows} by {q.cols}")
     em := m.embed
     emb_fmt := if em.fmt == FMT_F16 then 0 elif em.fmt == FMT_Q8_0 then 1 else -1
-    EncCard(
+    g := EncCard(
         dev: dev,
         mm: mm,
+        tiles: tiles,
         k: k,
         layers: ls,
         embd: ec_norm(dev, none_, m.embd_norm, m.embd_norm_b)?,
@@ -281,6 +303,20 @@ fn ec_build(m EncModel, dev gpu.Device) EncCard ! Fail
         bufs: ref EcKept(b: none),
         about: "the whole pass on {dev.name()}: {ls.len()} layers, {size / 1048576} MiB of half-precision weights in {time.since_ms(t0)} ms",
     )
+    if dev.spirv()
+        # Vulkan compiles a kernel at its first run: now, and those of this file on several cores
+        dev.make_ready([
+            gpu.Ready(p: p, tg: if s == "tiles" then 32 * EC_ASG elif s == "norm" then 128 else 64)
+            for s, p in k
+        ]) else e
+            return ec_err(e)
+        _ := g.pass(
+            m,
+            [[0, 0, 0]],
+            if m.pooling == POOL_NONE or m.pooling == POOL_RANK then POOL_MEAN else m.pooling,
+            true,
+        )?
+    g
 
 fn ec_part(dev gpu.Device, d bytes, at int, n int) gpu.Buffer ! Fail
     dev.upload_range(d, at, n) else e
@@ -302,7 +338,9 @@ fn EncCard.bufs_for(self, m EncModel, n int, k int) EcBufs ! Fail
     if b := self.bufs.b
         if b.n >= n and b.k >= k
             return b
-        for o in [b.x, b.h, b.qkv, b.att, b.y, b.gu, b.f, b.se, b.tok, b.te]
+        for o in [b.x, b.h, b.qkv, b.att, b.hq, b.hk, b.hv, b.y, b.gu, b.f, b.se, b.tok, b.te]
+            o.release()
+        for o in b.lohi
             o.release()
         for o in b.cs
             o.release()
@@ -319,12 +357,18 @@ fn EncCard.bufs_for(self, m EncModel, n int, k int) EcBufs ! Fail
         gu = gu.max(l.gu.rows)
         f = f.max(l.down.cols)
     mk := |w int| ec_buf(self.dev, 4 * t * w)
+    mk2 := |w int| ec_buf(self.dev, 2 * (t + 16) * w)
     b := EcBufs(
         n: t,
         x: mk(m.dim)?,
         h: mk(m.dim)?,
         qkv: mk((m.n_heads + 2 * m.n_kv) * m.hd)?,
         att: mk(m.n_heads * m.hd)?,
+        # a strip of 16 tokens is read whole
+        hq: if self.tiles then mk2(m.n_heads * m.hd)? else self.none_of()?,
+        hk: if self.tiles then mk2(m.n_kv * m.hd)? else self.none_of()?,
+        hv: if self.tiles then mk2(m.n_kv * m.hd)? else self.none_of()?,
+        lohi: [mk(2)?, mk(2)?],
         y: mk(m.dim)?,
         gu: mk(gu)?,
         f: mk(f)?,
@@ -340,6 +384,9 @@ fn EncCard.bufs_for(self, m EncModel, n int, k int) EcBufs ! Fail
     )
     self.bufs.b = b
     b
+
+fn EncCard.none_of(self) gpu.Buffer ! Fail
+    ec_buf(self.dev, 16)
 
 fn ec_buf(dev gpu.Device, n int) gpu.Buffer ! Fail
     dev.weight_buffer(n) else e
@@ -373,6 +420,14 @@ fn EncCard.add_norm(
         + (if post.on then 2 else 0)
         + (if nm.on then 4 else 0)
         + (if m.rms then 8 else 0)
+    if nm.on and (self.tiles or self.dev.spirv())
+        return gpu.Job(
+            p: self.k["norm"],
+            bufs: [x, y, post.b, s, nm.b, out],
+            consts: [m.dim, flags, ec_bits(m.eps)],
+            n: 128 * n,
+            tg: 128,
+        )
     gpu.Job(
         p: self.k["sum"],
         bufs: [x, y, post.b, s, nm.b, out],
@@ -412,6 +467,16 @@ fn EncCard.pass_on(
             se.push(a)
             se.push(a + t.len())
     b.se.write_i32(se)
+    if self.tiles
+        for wi in 0..2
+            win := if wi == 1 then m.swa / 2 else 0
+            mut lh := List[int]()
+            for t in 0..n
+                lo := if win > 0 then se[2 * t].max(t - win) else se[2 * t]
+                hi := if win > 0 then se[2 * t + 1].min(t + win + 1) else se[2 * t + 1]
+                lh.push(lo)
+                lh.push(if m.causal then hi.min(t + 1) else hi)
+            b.lohi[wi].write_i32(lh)
     if pooling != POOL_NONE
         b.te.write_i32(te)
     if self.emb_fmt >= 0
@@ -489,22 +554,37 @@ fn EncCard.pass_on(
                 ],
                 n: n * (nh + m.n_kv),
             ))
-        js.push(gpu.Job(
-            p: self.k["attn"],
-            bufs: [b.qkv, b.att, b.se, if l.rel >= 0 then by[l.rel] else self.none_],
-            consts: [
-                n,
-                nh,
-                m.n_kv,
-                m.hd,
-                qw,
-                ec_bits(m.att_scale),
-                l.win,
-                if m.causal then 1 else 0,
-                if l.rel >= 0 then far else 0,
-            ],
-            n: n * nh * ((m.hd + EC_HC - 1) / EC_HC),
-        ))
+        if self.tiles and l.rel < 0
+            js.push(gpu.Job(
+                p: self.k["half"],
+                bufs: [b.qkv, b.hq, b.hk, b.hv],
+                consts: [nh * m.hd / 4, m.n_kv * m.hd / 4, ec_bits(m.att_scale)],
+                n: n * qw / 4,
+            ))
+            js.push(gpu.Job(
+                p: self.k["tiles"],
+                bufs: [b.hq, b.hk, b.hv, b.att, b.lohi[l.win.min(1)]],
+                consts: [nh, m.n_kv, 0, n],
+                n: (n + 16 * EC_ASG - 1) / (16 * EC_ASG) * nh * 32 * EC_ASG,
+                tg: 32 * EC_ASG,
+            ))
+        else
+            js.push(gpu.Job(
+                p: self.k["attn"],
+                bufs: [b.qkv, b.att, b.se, if l.rel >= 0 then by[l.rel] else self.none_],
+                consts: [
+                    n,
+                    nh,
+                    m.n_kv,
+                    m.hd,
+                    qw,
+                    ec_bits(m.att_scale),
+                    l.win,
+                    if m.causal then 1 else 0,
+                    if l.rel >= 0 then far else 0,
+                ],
+                n: n * nh * ((m.hd + EC_HC - 1) / EC_HC),
+            ))
         js.push(self.mul(l.o, b.att, b.y, n))
         mut ffx := b.h
         if pre
@@ -712,6 +792,71 @@ EC_MSL := """
         }
         float k = 1.0f / sqrt(sq / float(dim) + eps);
         for (int i = 0; i < d4; i++) out[a + i] = (s[a + i] - mean) * k * w[i] + w[d4 + i];
+    }
+
+    // `ec_sum` with a norm, a threadgroup of 128 threads a token.
+    kernel void ec_norm(device const float4 *x [[buffer(0)]], device const float4 *y [[buffer(1)]], device const float4 *pw [[buffer(2)]],
+        device float4 *s [[buffer(3)]], device const float4 *w [[buffer(4)]], device float4 *out [[buffer(5)]], constant int &dim [[buffer(6)]],
+        constant int &flags [[buffer(7)]], constant int &epsb [[buffer(8)]], uint g [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float sh[4];
+        int d4 = dim / 4;
+        long a = long(g) * long(d4);
+        float eps = as_type<float>(epsb);
+        float pk = 1.0f;
+        if ((flags & 2) != 0) \{
+            float z = 0.0f;
+            for (int i = int(tid); i < d4; i += 128) z += dot(y[a + i], y[a + i]);
+            z = simd_sum(z);
+            if (lane == 0u) sh[sg] = z;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            pk = 1.0f / sqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(dim) + eps);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float sum = 0.0f;
+        float sq = 0.0f;
+        for (int i = int(tid); i < d4; i += 128) \{
+            float4 v = x[a + i];
+            if ((flags & 1) != 0) \{
+                float4 u = y[a + i];
+                if ((flags & 2) != 0) u = u * pk * pw[i];
+                v = v + u;
+            }
+            s[a + i] = v;
+            sum += (v.x + v.y) + (v.z + v.w);
+            sq += dot(v, v);
+        }
+        float mean = 0.0f;
+        if ((flags & 8) == 0) \{
+            sum = simd_sum(sum);
+            if (lane == 0u) sh[sg] = sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mean = ((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(dim);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            sq = 0.0f;
+            for (int i = int(tid); i < d4; i += 128) \{
+                float4 v = s[a + i] - mean;
+                sq += dot(v, v);
+            }
+        }
+        sq = simd_sum(sq);
+        if (lane == 0u) sh[sg] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k = 1.0f / sqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(dim) + eps);
+        for (int i = int(tid); i < d4; i += 128) out[a + i] = (s[a + i] - mean) * k * w[i] + w[d4 + i];
+    }
+
+    // Four numbers a thread of a token's queries (times the scores' scale), keys and values, in half precision for the tiles.
+    kernel void ec_half(device const float4 *z [[buffer(0)]], device half4 *q [[buffer(1)]], device half4 *k [[buffer(2)]],
+        device half4 *v [[buffer(3)]], constant int &nq [[buffer(4)]], constant int &nk [[buffer(5)]], constant int &scb [[buffer(6)]],
+        uint g [[thread_position_in_grid]]) \{
+        int w = nq + 2 * nk;
+        long t = long(int(g) / w);
+        int c = int(g) % w;
+        float4 y = z[g];
+        if (c < nq) q[t * long(nq) + long(c)] = half4(y * as_type<float>(scb));
+        else if (c < nq + nk) k[t * long(nk) + long(c - nq)] = half4(y);
+        else v[t * long(nk) + long(c - nq - nk)] = half4(y);
     }
 
     // A thread a head of a token's queries, then of its keys: the head's norm (on 1 for queries, 2 for keys) and its rotation in

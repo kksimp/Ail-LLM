@@ -327,6 +327,14 @@ llama.cpp b13880 in the same minutes; ours the mean of two runs, llama.cpp's the
 Shorter prompts take ail-llm 6.9 ms for 21 tokens, 12.4 ms for 74 and 17.2 ms for 162 on CUDA (llama.cpp: 6.6 ms for 21). The
 tokens are the processor's (`--act exact`) for the first 32 of five prompts on both.
 
+Other models with CUDA on the same card and day, tok/s (OLMoE: one run, a prompt of 639 tokens; the others a prompt of 820):
+
+| | read, ail-llm | read, llama.cpp | write, ail-llm | write, llama.cpp |
+|---|---|---|---|---|
+| OLMoE 1B-7B Q4_K_M | 9,000 | **9,012** | 321 | **359** |
+| Llama 3.2 1B Q5_K_M | 15,204 | **16,943** | 342 | **347** |
+| Gemma 3 1B Q4_K_M | **18,145** | 16,023 | 272 | **294** |
+
 CPU, reading the prompt with `--act 8` (tok/s, medians of 5 runs taken in turn, 2026-12-20 and 22):
 
 | model (Q4_K_M) | prompt | threads | ail-llm | llama.cpp |

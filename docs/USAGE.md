@@ -2644,6 +2644,8 @@ to 1,536 tokens.
   `AIL_LLM_NV_PASS` is the longest pass, `AIL_LLM_NV_HALF` the columns summed in half precision before they join the full sums
   (0: none), `AIL_LLM_NV_SPLIT` the least width of a matrix's column pieces in short passes (0: none), `AIL_LLM_NV_ASG`, `_AH`,
   `_AK` and `_QG` the attention's threadgroups, `AIL_LLM_NV_WARM=0` leaves out the first runs at the load.
+- `embed --gpu` and rerankers make their attention in the same tiles on a card with tensor cores; `AIL_LLM_ENC_CARD=threads` makes it a
+  thread a query instead, `=tiles` takes the tiles without tensor cores too.
 
 ## Recurrent and hybrid models on the GPU
 
