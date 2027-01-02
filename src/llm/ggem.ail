@@ -98,6 +98,9 @@ pub struct GemDev
     tmax int
     upload_ms int
     ahead ref OwnAhead
+    ## The tokens' rows of the embedding and of the per-layer table, where the device makes them.
+    xr KRows? = none
+    plr KRows? = none
 
 ## SIMD groups that share a query head's positions.
 GEM_ATT := 16
@@ -168,9 +171,12 @@ fn gem_mats(m Model, g G4, i int) List[QLin]
 
 ## The small matrix `q` on the device, from bf16 where the file's f32 numbers are all that (`g4_bf16`).
 fn gem_small(dev gpu.Device, m Model, q QLin, kp KProd) KMat ! Fail
+    how := kp.how(true)
+    if how.nv != none and nv_mat_why(m.d, q) == ""
+        return kmat(dev, m, [q], how)
     b := g4_bf16(m.d, q)
     if b.len() == 0
-        return kmat(dev, m, [q], kp.how(true))
+        return kmat(dev, m, [q], how)
     w := dev.buffer(b.len()) else err
         return kp_fail(err)
     w.put_range(0, b, 0, b.len())
@@ -306,6 +312,11 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
                 [l.gate, l.up],
                 true,
             )? else none
+        ig := if g.pl > 0 then gem_small(dev, m, gl.inp_gate, kp)? else none
+        if v := kp.nv
+            if q := ig
+                if w := q.nv
+                    v.need(w, 3)?
         layers.push(GemLayer(
             ln: fbuf(dev, l.ln1)?,
             qkv: qkv,
@@ -322,7 +333,7 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
             ffn: l.up.rows,
             down: kmat(dev, m, [l.down], how)?,
             post2: if l.post2.is_empty() then none else fbuf(dev, l.post2)?,
-            ig: if g.pl > 0 then gem_small(dev, m, gl.inp_gate, kp)? else none,
+            ig: ig,
             proj: if g.pl > 0 then gem_small(dev, m, gl.proj, kp)? else none,
             post3: if g.pl > 0 and not gl.post_norm.is_empty() then fbuf(
                 dev,
@@ -400,6 +411,8 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         tmax: tm,
         upload_ms: 0,
         ahead: own_ahead(dev, "GEM")?,
+        xr: own_rows(dev, m, tm)?,
+        plr: if g.pl > 0 then krows_open(dev, g.pl_embd, c.n_layers * g.pl, 1.0, tm)? else none,
     )
     out.upload_ms = (time.mono_ns() - t0) / 1000000
     out
@@ -487,10 +500,19 @@ fn GemDev.layer_jobs(self, li int, pos0 int, nt int, at int, stride int, mut js 
         return
     back := l.proj else return
     js.hold(self.join(l.post2, 1.0, nt))
-    js.add("pl gate", kp.prod(ig, self.x, 0, self.ga, self.pl, nt, false, false))
-    js.add("glu", [self.gate_job(nt, at, stride)])
+    if w := self.gated(ig, nt)
+        js.add("pl gate", w.0.one(w.1, self.x, 0, self.ga, 0, 3, 1, by: self.pli, byo: 4 * at))
+    else
+        js.add("pl gate", kp.prod(ig, self.x, 0, self.ga, self.pl, nt, false, false))
+        js.add("glu", [self.gate_job(nt, at, stride)])
     js.add("pl proj", kp.prod(back, self.ga, 0, self.y, self.dim, nt, false, true))
     js.hold(self.join(l.post3, l.scale, nt))
+
+## The products that make one token's per-layer gate in one job with its activation, where they can.
+fn GemDev.gated(self, ig KMat, nt int)(KNv, NvMat)?
+    v := self.kp.nv else return none
+    a := ig.nv else return none
+    if nt > 1 then none else (v, a)
 
 ## The queries, and the keys and values of a layer that keeps its own, from the rows `raw`.
 fn GemDev.prep_job(self, l GemLayer, li int, st DevState, pos0 int, nt int) gpu.Job
@@ -626,19 +648,25 @@ fn GemDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, hea
     nt := toks.len()
     if pos + nt > self.kv.maxn
         return Fail(msg: "past the {self.kv.maxn} positions of the cache (--gpu-ctx)")
-    self.x.write_f32(xs)
-    if self.pl > 0
-        nl := self.pl_layers(head)
-        n := nl * self.pl
+    mut pre := List[gpu.Job]()
+    if r := self.xr
+        pre.push(r.job(m.d, toks, self.dim, self.x))
+    else
+        self.x.write_f32(xs)
+    nr := self.pl_layers(head) * self.pl
+    plr := if nr % 256 == 0 then self.plr else none
+    if r := plr
+        pre.push(r.job(m.d, toks, nr, self.rows))
+    elif self.pl > 0
         # A K-quant table's row ends early where a super-block does (`g4_row_start`).
-        part := n < self.pl_embd.cols and is_kfmt(self.pl_embd.fmt) and n % 256 == 0
+        part := nr < self.pl_embd.cols and is_kfmt(self.pl_embd.fmt) and nr % 256 == 0
         rows := [
-            if part then g4_row_start(m, self.pl_embd, t, n) else dequant_row(
+            if part then g4_row_start(m, self.pl_embd, t, nr) else dequant_row(
                 m.d,
                 self.pl_embd,
                 m.bf,
                 t,
-            )[..n] par
+            )[..nr] par
             for t in toks
         ]
         self.rows.write_f32(rows.flatten())
@@ -646,7 +674,8 @@ fn GemDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, hea
     if nt == 1 and head and not prof
         if own_step(self.dev, self.ahead, self.kv.maxn, pos, |p int| self.jobs(p, 1, true).js)?
             return self.tok.read_i32(1)[0]
-    all := self.jobs(pos, nt, head)
+    mut all := self.jobs(pos, nt, head)
+    all.before("rows", pre)
     if prof
         own_profile(self.dev, "gem", all.js, all.ns, pos, nt)?
     else

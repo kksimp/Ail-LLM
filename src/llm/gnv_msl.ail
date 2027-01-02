@@ -11,6 +11,7 @@
 # - Q5_K: Q4_K's, then 2 words a (group, unit): the fifth bits, a halfword a row;
 # - Q8_0: 16 words a (group, unit), four a row, the bytes plus 128; then 2 words a (group, 32 columns): the rows' halves. The
 #   formats with one scale for 32 weights and no minimum come to this layout too;
+# - 10 for Q4_0, 11 for IQ4_NL and IQ4_XS: 8 words a (group, unit) as Q4_K's, then the rows' halves as Q8_0's;
 # - 9, for the others with small integers: Q8_0's bytes, then 4 words a (group, unit): the rows' scales and their minimums, halves;
 # - 16, for F16, BF16 and F32: 32 words a (group, unit), eight a row, halves.
 # So a weight's bits land in a float's mantissa with one shift and one mask, and a SIMD group reads a row of the matrix in
@@ -20,6 +21,13 @@ GNV_HEAD_MSL := """
     #include <metal_stdlib>
     using namespace metal;
     static inline float nv_h(ushort u) \{ return float(as_type<half>(u)); }
+
+    // The sixteen values of IQ4_NL and IQ4_XS, a byte each in four words.
+    static inline int nv_iq4(uint z) \{
+        uint k = z >> 2;
+        uint b = k == 0u ? 0xBFAD9881u : (k == 1u ? 0xF6EADDCFu : (k == 2u ? 0x26190D01u : 0x71594535u));
+        return int(b << (24u - 8u * (z & 3u))) >> 24;
+    }
     // an attention score under its soft cap
     #ifdef NV_CAP
     #define NV_SOFT(x) (NV_CAP * tanh((x) / NV_CAP))
@@ -195,7 +203,8 @@ GNV_PACK_MSL := """
     }
 """
 
-# The formats with one scale for 32 weights and no minimum, repacked as Q8_0 (GNV_PACK_MSL's layout): every weight is a small
+# The formats with one scale for 32 weights and no minimum, repacked as Q8_0 (GNV_PACK_MSL's layout), or those of four bits but MXFP4
+# as they are (10 and 11, `nv_pack4as`): every weight is a small
 # integer times a half. NV_SRC is the file's format: 40 Q4_0, 50 Q5_0, 42 IQ4_NL, 43 IQ4_XS, 48 MXFP4, 3 Q3_K, whose six-bit
 # scales of 16 weights go into the integers. The results are the file's weights, but IQ4_XS's
 # scale is the nearest half to a product of a half and six bits.
@@ -259,6 +268,43 @@ GNV_PACK_AS8_MSL := """
     #endif
     #endif
     }
+
+    #if NV_SRC == 40 || NV_SRC == 42 || NV_SRC == 43
+    // The file's four bits of weight m of unit u.
+    static inline uint nv_code(device const uchar *bp, uint u, uint m) \{
+    #if NV_SRC == 43
+        uint b = uint(bp[long(u >> 4) * 136 + long(8u + 16u * ((u >> 1) & 7u) + m)]);
+    #else
+        uint b = uint(bp[long(u >> 1) * 18 + long(2u + m)]);
+    #endif
+        return (b >> (4u * (u & 1u))) & 15u;
+    }
+
+    kernel void nv_pack4as(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device uint *w = (device uint *)(wb + long(off));
+        device uint *dp = w + long(ng * nh) * 8 + long(i >> 1) * 2;
+        uint dd[2];
+        dd[0] = 0u;
+        dd[1] = 0u;
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb);
+            for (uint t = 0; t < 2u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 8u; m++) v |= nv_code(bp, u, 8u * t + m) << (4u * m);
+                w[long(i) * 8 + long(2u * r + t)] = v;
+            }
+            dd[r >> 1] |= nv_scale(bp, u) << (16u * (r & 1u));
+        }
+        if ((u & 1u) == 0u) \{
+            dp[0] = dd[0];
+            dp[1] = dd[1];
+        }
+    }
+    #endif
 
     kernel void nv_pack8as(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
         uint nh = cols / 16u;
@@ -391,6 +437,11 @@ GNV_AT_MSL := """
             if (fmt == 5) z |= ((w[all * 8 + long(ng * nb) * 16 + i * 2 + long(e >> 1)] >> (16u * (e & 1u) + m)) & 1u) << 4;
             return d * float((s >> (6u * e)) & 63u) * float(z) - n * float((t >> (6u * e)) & 63u);
         }
+        if (fmt == 10 || fmt == 11) \{
+            uint z = (w[i * 8 + long(2u * e + (m >> 3))] >> (4u * (m & 7u))) & 15u;
+            uint d = w[all * 8 + (i >> 1) * 2 + long(e >> 1)];
+            return nv_h(ushort((d >> (16u * (e & 1u))) & 65535u)) * float(fmt == 10 ? int(z) - 8 : nv_iq4(z));
+        }
         if (fmt == 6) \{
             device const uint *v = w + i * 12 + long(3u * e);
             uint z = m < 15u ? (v[m / 5u] >> (6u * (m % 5u))) & 63u : (v[0] >> 30) | ((v[1] >> 30) << 2) | ((v[2] >> 30) << 4);
@@ -415,7 +466,7 @@ GNV_AT_MSL := """
     }
 """
 
-# The products. NV_IN 1: of the RMS norm of x by the weights gw; NV_OUT 0: to out, 1: added to out, 2: act(part 0) times
+# The products. NV_IN 1: of the RMS norm of x by the weights gw; NV_OUT 0: to out, 1: added to out, 3: act of it times gw, 2: act(part 0) times
 # part 1. NV_F4 to NV_F16: the formats among the parts. The source is `nv_mv_msl` (gnv.ail): this, a lane's walk for each format
 # the parts have, GNV_MV_END_MSL.
 GNV_MV_MSL := """
@@ -458,8 +509,15 @@ GNV_MV_MSL := """
     #else
     #define NV_PO(size, group) (uint(k) * po * (group))
     #endif
+    #if NV_F11
+    #define NV_LP , threadgroup float2 *lut
+    #define NV_LA , lut
+    #else
+    #define NV_LP
+    #define NV_LA
+    #endif
     #define NV_LANE uint po, device const uchar *wb, uint gr, uint ng, uint nh, device const float4 *x4, device const float4 *g4, uint one, uint lane, \\
-        thread float *p, thread NV_SS &ss
+        thread float *p, thread NV_SS &ss NV_LP
     #if NV_IN
     #define NV_NEXT(u) \\
             if (u < nh) \{ \\
@@ -860,27 +918,114 @@ GNV_LANE8_MSL := """
     #undef NV_LOADD
 """
 
+# The walk of four bits and one scale for 32 weights: Q4_0's, or with NV_HI those whose sixteen values are a table's (IQ4_NL,
+# IQ4_XS), looked up two at a time in threadgroup memory (`lut`, made by `nv_mv`).
+GNV_LANE10_MSL := """
+    static inline void NV_LN(NV_LANE) \{
+        device const uint *w = (device const uint *)wb;
+        device const uint4 *wg = (device const uint4 *)w + long(gr * nh) * 2;
+        device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 8) + long(gr * (nh >> 1));
+        uint4 na[NV_NP];
+        uint4 nb4[NV_NP];
+        ushort4 nd[NV_NP];
+        NV_Y
+    #define NV_LOADT(u) \\
+            if (u < nh) \{ \\
+                for (int k = 0; k < NV_NP; k++) \{ \\
+                    na[k] = wg[NV_PO(16, nh * 2u) + u * 2u]; \\
+                    nb4[k] = wg[NV_PO(16, nh * 2u) + u * 2u + 1u]; \\
+                    nd[k] = dg[NV_PO(8, nh >> 1) + (u >> 1)]; \\
+                } \\
+            }
+        NV_LATER(NV_LOADT(lane))
+        NV_LATER(NV_NEXT(lane))
+        for (uint u = lane; u < nh; u += 32u) \{
+            NV_HERE(NV_LOADT(u))
+            NV_HERE(NV_NEXT(u))
+            uint4 ca[NV_NP];
+            uint4 cb[NV_NP];
+            ushort4 cd[NV_NP];
+            for (int k = 0; k < NV_NP; k++) \{
+                ca[k] = na[k];
+                cb[k] = nb4[k];
+                cd[k] = nd[k];
+            }
+            NV_LATER(NV_LOADT((u + 32u)))
+            NV_X(u)
+            for (int z = 0; z < 4 * NV_NP; z++) \{
+                int r = z % 4;
+                uint4 a = ca[z / 4];
+                uint4 b = cb[z / 4];
+                ushort4 dh = cd[z / 4];
+                uint v0 = r == 0 ? a.x : (r == 1 ? a.z : (r == 2 ? b.x : b.z));
+                uint v1 = r == 0 ? a.y : (r == 1 ? a.w : (r == 2 ? b.y : b.w));
+    #if NV_HI
+                float t = 0.0f;
+                float2 e;
+    #define NV_W2(i, xa, xb) e = lut[i]; t = fma(e.x, xa, t); t = fma(e.y, xb, t);
+                NV_W2(v0 & 255u, x0.x, x0.y)
+                NV_W2((v0 >> 8) & 255u, x0.z, x0.w)
+                NV_W2((v0 >> 16) & 255u, x1.x, x1.y)
+                NV_W2(v0 >> 24, x1.z, x1.w)
+                NV_W2(v1 & 255u, x2.x, x2.y)
+                NV_W2((v1 >> 8) & 255u, x2.z, x2.w)
+                NV_W2((v1 >> 16) & 255u, x3.x, x3.y)
+                NV_W2(v1 >> 24, x3.z, x3.w)
+                p[z] = fma(nv_h(NV4(dh, r)), t, p[z]);
+    #else
+                float t = c * -1.5f;
+                NV_W(v0, << 19, 0x780000u, x0.x)
+                NV_W(v0, << 15, 0x780000u, x0.y)
+                NV_W(v0, << 11, 0x780000u, x0.z)
+                NV_W(v0, << 7, 0x780000u, x0.w)
+                NV_W(v0, << 3, 0x780000u, x1.x)
+                NV_W(v0, >> 1, 0x780000u, x1.y)
+                NV_W(v0, >> 5, 0x780000u, x1.z)
+                NV_W(v0, >> 9, 0x780000u, x1.w)
+                NV_W(v1, << 19, 0x780000u, x2.x)
+                NV_W(v1, << 15, 0x780000u, x2.y)
+                NV_W(v1, << 11, 0x780000u, x2.z)
+                NV_W(v1, << 7, 0x780000u, x2.w)
+                NV_W(v1, << 3, 0x780000u, x3.x)
+                NV_W(v1, >> 1, 0x780000u, x3.y)
+                NV_W(v1, >> 5, 0x780000u, x3.z)
+                NV_W(v1, >> 9, 0x780000u, x3.w)
+                p[z] = fma(nv_h(NV4(dh, r)) * 16.0f, t, p[z]);
+    #endif
+            }
+        }
+    }
+    #undef NV_LOADT
+    #undef NV_W2
+"""
+
 GNV_MV_END_MSL := """
     static inline void nv_lanes(int fmt, NV_LANE) \{
         for (int r = 0; r < 4 * NV_NP; r++) p[r] = 0.0f;
         ss = NV_SS(0.0f);
     #if NV_F4
-        if (fmt == 4) nv_lane4(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+        if (fmt == 4) nv_lane4(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
     #endif
     #if NV_F5
-        if (fmt == 5) nv_lane5(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+        if (fmt == 5) nv_lane5(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
     #endif
     #if NV_F6
-        if (fmt == 6) nv_lane6(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+        if (fmt == 6) nv_lane6(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
     #endif
     #if NV_F8
-        if (fmt == 8) nv_lane8(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+        if (fmt == 8) nv_lane8(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
     #endif
     #if NV_F9
-        if (fmt == 9) nv_lane9(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+        if (fmt == 9) nv_lane9(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F10
+        if (fmt == 10) nv_lane10(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F11
+        if (fmt == 11) nv_lane11(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
     #endif
     #if NV_F16
-        if (fmt == 16) nv_lane16(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss);
+        if (fmt == 16) nv_lane16(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
     #endif
     }
 
@@ -901,6 +1046,11 @@ GNV_MV_END_MSL := """
         constant int &f1 [[buffer(13)]], constant uint &o1 [[buffer(14)]], constant uint &n1 [[buffer(15)]],
         constant int &f2 [[buffer(16)]], constant uint &o2 [[buffer(17)]], constant uint &n2 [[buffer(18)]],
         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+    #if NV_F11
+        threadgroup float2 lut[256];
+        for (uint z = sg * 32u + lane; z < 256u; z += uint(NV_MG) * 32u) lut[z] = float2(float(nv_iq4(z & 15u)), float(nv_iq4(z >> 4)));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    #endif
         uint gi = g * uint(NV_MG) + sg;
         device const float4 *x4 = (device const float4 *)x;
         device const float4 *g4 = (device const float4 *)gw;
@@ -914,13 +1064,13 @@ GNV_MV_END_MSL := """
         if (gi >= n0 * uint(hasb)) return;
         uint ge = uint(ids[gi / n0]) * n0 + gi % n0;
     #if NV_PAIR
-        nv_lanes(f0, o1 - o0, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss);
+        nv_lanes(f0, o1 - o0, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss NV_LA);
         thread float *q = p + 4;
     #else
-        nv_lanes(f0, 0u, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss);
+        nv_lanes(f0, 0u, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss NV_LA);
         float q[4];
         NV_SS s2;
-        nv_lanes(f1, 0u, w + long(o1), ge, n2, nh, x4, g4, one, lane, q, s2);
+        nv_lanes(f1, 0u, w + long(o1), ge, n2, nh, x4, g4, one, lane, q, s2 NV_LA);
     #endif
     #elif NV_SLOT == 2
         if (gi >= n0) return;
@@ -928,22 +1078,22 @@ GNV_MV_END_MSL := """
         for (int r = 0; r < 4; r++) p[r] = 0.0f;
         for (int s = 0; s < hasb; s++) \{
             float q[4];
-            nv_lanes(f0, 0u, w + long(o0), uint(ids[s]) * n0 + gi, n2, nh, x4 + long(s) * long(nh * 4u), g4, one, lane, q, ss);
+            nv_lanes(f0, 0u, w + long(o0), uint(ids[s]) * n0 + gi, n2, nh, x4 + long(s) * long(nh * 4u), g4, one, lane, q, ss NV_LA);
             for (int r = 0; r < 4; r++) p[r] = fma(q[r], bias[32 + s], p[r]);
         }
     #elif NV_PAIR
         if (gi >= n0) return;
-        nv_lanes(f0, o1 - o0, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss);
+        nv_lanes(f0, o1 - o0, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss NV_LA);
         thread float *q = p + 4;
     #elif NV_PLAIN
         if (gi >= n0) return;
-        nv_lanes(f0, 0u, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss);
+        nv_lanes(f0, 0u, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss NV_LA);
     #elif NV_OUT == 2
         if (gi >= n0) return;
-        nv_lanes(f0, 0u, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss);
+        nv_lanes(f0, 0u, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss NV_LA);
         float q[4];
         NV_SS s2;
-        nv_lanes(f1, 0u, w + long(o1), gi, n1, nh, x4, g4, one, lane, q, s2);
+        nv_lanes(f1, 0u, w + long(o1), gi, n1, nh, x4, g4, one, lane, q, s2 NV_LA);
     #else
         uint h0 = (n0 + uint(NV_NP - 1)) / uint(NV_NP);
         uint h1 = (n1 + uint(NV_NP - 1)) / uint(NV_NP);
@@ -956,7 +1106,7 @@ GNV_MV_END_MSL := """
         // the matrices' numbers are one after the other, each from a group of its own on
         gi = (m == 0 ? 0u : (m == 1 ? n0 : n0 + n1)) + gr;
         nv_lanes(m == 0 ? f0 : (m == 1 ? f1 : f2), two, w + long(m == 0 ? o0 : (m == 1 ? o1 : o2)), gr, nm, nh, x4, g4,
-            one, lane, p, ss);
+            one, lane, p, ss NV_LA);
     #endif
         // added to out: times the residual's scale, which comes in the epsilon's place
         float k = NV_OUT == 1 ? as_type<float>(epsb) : 1.0f;
@@ -1001,6 +1151,8 @@ GNV_MV_END_MSL := """
     #endif
     #if NV_OUT == 1
                 out[at] = out[at] + v;
+    #elif NV_OUT == 3
+                out[at] = nv_actf(act, v) * gw[at];
     #else
                 out[at] = v;
     #endif
@@ -1698,6 +1850,16 @@ GNV_GEMM_MSL := """
         uint4 v2;
         uint4 v3;
         uint4 v4;
+    #elif NV_F == 10 || NV_F == 11
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 8u) + rp / 2u;
+        device const ushort *dp = (device const ushort *)(w + all * 8u) + gw * (nh * 2u) + un / 2u * 4u + rp;
+        uint4 v;
+        ushort2 dd;
+    #if NV_F == 11
+        // two weights' values for each byte
+        threadgroup uint lut[256];
+        for (uint z = tid; z < 256u; z += uint(NV_TH)) lut[z] = as_type<uint>(half2(half(float(nv_iq4(z & 15u))), half(float(nv_iq4(z >> 4)))));
+    #endif
     #elif NV_F == 6
         device const uint *wp = w + (gw * nh + un) * 12u;
         device const uint *sp = w + all * 12u + gw * nh + un;
@@ -1751,6 +1913,22 @@ GNV_GEMM_MSL := """
                         as_type<uint>(half2(NV_U5(v0, << 2, << 18), NV_U5(v0, >> 2, << 17))), as_type<uint>(half2(NV_U5(v0, >> 6, << 16), NV_U5(v0, >> 10, << 15)))))
                     NV_ST8(ws, o + 8, uint4(as_type<uint>(half2(NV_U5(v1, << 18, << 14), NV_U5(v1, << 14, << 13))), as_type<uint>(half2(NV_U5(v1, << 10, << 12), NV_U5(v1, << 6, << 11))),
                         as_type<uint>(half2(NV_U5(v1, << 2, << 10), NV_U5(v1, >> 2, << 9))), as_type<uint>(half2(NV_U5(v1, >> 6, << 8), NV_U5(v1, >> 10, << 7)))))
+    #elif NV_F == 10
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * 16.0f;
+                    float fb = fa * -1.5f;
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+                    NV_ST8(ws, o, uint4(NV_U2(v0, << 19, << 15, 0x780000u), NV_U2(v0, << 11, << 7, 0x780000u), NV_U2(v0, << 3, >> 1, 0x780000u),
+                        NV_U2(v0, >> 5, >> 9, 0x780000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(v1, << 19, << 15, 0x780000u), NV_U2(v1, << 11, << 7, 0x780000u), NV_U2(v1, << 3, >> 1, 0x780000u),
+                        NV_U2(v1, >> 5, >> 9, 0x780000u)))
+    #elif NV_F == 11
+                    half2 h2 = half2(as_type<half>(ushort(e == 0 ? dd.x : dd.y)));
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+    #define NV_UT(i) as_type<uint>(as_type<half2>(lut[i]) * h2)
+                    NV_ST8(ws, o, uint4(NV_UT(v0 & 255u), NV_UT((v0 >> 8) & 255u), NV_UT((v0 >> 16) & 255u), NV_UT(v0 >> 24)))
+                    NV_ST8(ws, o + 8, uint4(NV_UT(v1 & 255u), NV_UT((v1 >> 8) & 255u), NV_UT((v1 >> 16) & 255u), NV_UT(v1 >> 24)))
     #elif NV_F == 16
                     NV_ST8(ws, o, (e == 0 ? v : v3))
                     NV_ST8(ws, o + 8, (e == 0 ? v2 : v4))
@@ -1797,6 +1975,9 @@ GNV_GEMM_MSL := """
                     dd = *(device const ushort2 *)(dp + (c >> 4) * 8u);
                     dm = *(device const ushort2 *)(dp + (c >> 4) * 8u + 4u);
                 }
+    #elif NV_F == 10 || NV_F == 11
+                v = wp[c * 2u];
+                dd = *(device const ushort2 *)(dp + (c >> 1) * 4u);
     #elif NV_F == 16
                 v = wp[c * 8u];
                 v2 = wp[c * 8u + 1u];
