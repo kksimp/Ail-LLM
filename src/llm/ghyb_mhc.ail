@@ -1,0 +1,499 @@
+use std.gpu
+
+# Residual streams that a map of their own reads and mixes (g5n.ail: Xing 4, GLM-5.3-Flash, Hy4; DeepSeek V4's too) on the plan of
+# ghyb.ail. Before a sublayer the streams take what the one before left in `y`, and all of them as one normed vector go through the
+# sublayer's matrix; its product gives the weights of the streams' sum that the sublayer reads, and those by which they take its output.
+
+## A sublayer's map on the device: its matrix, and what scales and shifts the product.
+struct HybMhcMap
+    m KMat
+    base gpu.Buffer
+    sc gpu.Buffer
+
+struct HybMhcLayer
+    att HybMhcMap
+    ffn HybMhcMap
+
+struct HybMhc
+    ps Map[str, gpu.Pipeline]
+    layers List[HybMhcLayer]
+    ## The output norm's read; none for the streams' mean.
+    head HybMhcMap?
+    hc int
+    iters int
+    heps float
+    ## The added part of a read weight, a write weight's scale and added part, whether the streams mix, and whether the Sinkhorn's
+    ## result is read the other way round.
+    reps float
+    mag float
+    peps float
+    comb bool
+    xt bool
+    ## Whether the mix is Raon-1's chart (`g5_chart`), not a Sinkhorn.
+    chart bool = false
+    ## Whether the norm of the streams, and the output read's, adds its epsilon to the root.
+    eout bool
+    hout bool
+    ## DeepSeek 4.1's: a sublayer reads the streams by the weights of the one before it, whose product is kept in `mx2`: the
+    ## attentions' are there, the MLPs' in `mx`.
+    late bool
+    mx2 gpu.Buffer
+    ## The streams where they are not the rows of `HybDev.x`, and the epsilons of their norm and of a sublayer's norm where they
+    ## are not the plan's.
+    sx gpu.Buffer? = none
+    ieps float = 0.0
+    reads float = 0.0
+    ein gpu.Buffer
+    inp gpu.Buffer
+    mx gpu.Buffer
+    ## A token's write weights and mix.
+    par gpu.Buffer
+
+## The streams of `m`, whichever family has them.
+fn mhc_of(m Model) G5?
+    if g := m.g5
+        return g
+    if d := m.ds4
+        return d.hc
+    if d := m.ds41
+        return d.hc
+    if d := m.mm3
+        return d.hc
+    if d := m.ern
+        return d.d4.hc
+    none
+
+## Why the plan cannot run the streams `g`, or "".
+fn hyb_mhc_why(m Model, g G5) str
+    c := m.cfg
+    if g.hc < 2 or g.hc > 8
+        return "{g.hc} streams"
+    if c.norm_ln or c.norm_groups > 1 or c.residual_scale != 1.0 or c.parallel
+        return "its norms are not the plan's"
+    for i, l in m.layers.enumerate()
+        gl := g.layers[i]
+        if not l.post1.is_empty()
+            or not l.post2.is_empty() and g.hf == none
+            or l.ln2.is_empty()
+            or l.lone != 0
+            return "its norms are not the plan's"
+        if not gl.afn.bias.is_empty() or not gl.ffn.bias.is_empty()
+            return "a matrix has a bias"
+    ""
+
+fn hyb_mhc_mats(g G5) List[QLin]
+    mut qs := List[QLin]()
+    for l in g.layers
+        qs.extend([l.afn, l.ffn])
+    if h := g.head
+        qs.push(h)
+    qs
+
+fn hyb_mhc_map(
+    dev gpu.Device,
+    m Model,
+    q QLin,
+    base List[float],
+    sc List[float],
+    apart bool,
+) HybMhcMap ! Fail
+    HybMhcMap(m: kmat(dev, m, [q], apart)?, base: fbuf(dev, base)?, sc: fbuf(dev, sc)?)
+
+fn hyb_mhc_ps(dev gpu.Device, hc int) Map[str, gpu.Pipeline] ! Fail
+    mut ps := Map[str, gpu.Pipeline]()
+    lib := dev.library("#define MH {hc}\n{HYB_MHC_MSL}") else err
+        return hyb_fail(err)
+    for e in ["spread", "in", "read"]
+        ps[e] = lib.pipeline(dev, "mh_{e}") else err
+            return Fail(msg: "mh_{e}: {err}")
+    ps
+
+## The streams of `m` for passes of `tm` tokens; none for a model without.
+fn hyb_mhc(dev gpu.Device, m Model, tm int, apart bool) HybMhc? ! Fail
+    g := mhc_of(m) else return none
+    dim := m.cfg.dim
+    mut ls := List[HybMhcLayer]()
+    for l in g.layers
+        ls.push(HybMhcLayer(
+            att: hyb_mhc_map(dev, m, l.afn, l.ab, l.asc, apart)?,
+            ffn: hyb_mhc_map(dev, m, l.ffn, l.fb, l.fsc, apart)?,
+        ))
+    HybMhc(
+        ps: hyb_mhc_ps(dev, g.hc)?,
+        layers: ls,
+        head: if h := g.head then hyb_mhc_map(dev, m, h, g.hb, g.hsc, apart)? else none,
+        hc: g.hc,
+        iters: g.iters,
+        heps: g.heps,
+        reps: if g.xt or g.ra then 0.0 else g.heps,
+        chart: g.ra,
+        ieps: if g.ra then g.heps else 0.0,
+        mag: g.mag,
+        peps: g.peps,
+        comb: g.comb,
+        xt: g.xt,
+        eout: g.eout,
+        hout: g.hout,
+        late: m.ds41 != none,
+        mx2: hyb_zeros(dev, if m.ds41 == none then 1 else tm * (2 * g.hc + g.hc * g.hc))?,
+        ein: hyb_zeros(dev, tm * dim)?,
+        inp: hyb_zeros(dev, tm * g.hc * dim)?,
+        mx: hyb_zeros(dev, tm * (2 * g.hc + g.hc * g.hc))?,
+        par: hyb_zeros(dev, tm * (g.hc + g.hc * g.hc))?,
+    )
+
+# ---- Jobs ----
+
+## The streams of `nt` tokens from token `from` on take `y` where `put`; then all of a token's as one normed vector.
+fn HybDev.mhc_in(self, d HybMhc, from int, nt int, put bool, eout bool) gpu.Job
+    gpu.Job(
+        p: d.ps["in"],
+        bufs: [d.sx else self.x, self.y, d.par, d.inp],
+        consts: [
+            self.dim,
+            fbits(if d.ieps > 0.0 then d.ieps else self.eps),
+            from,
+            if not put then 0 elif d.comb then 2 else 1,
+            if eout then 1 else 0,
+        ],
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## `h` = the norm by `w` of the streams' sum that the product in `mx` (`rs` numbers a token) asks for, of `nt` tokens from `from` on.
+## `kind`: 0 a sublayer's read, which leaves the writes in `par`, 1 the output's, 2 the mean, 3 a sublayer's of the first stream alone.
+## With `prev` the weights of the sum are those of that map's product in `before`, not this one's.
+fn HybDev.mhc_read(
+    self,
+    d HybMhc,
+    mp HybMhcMap?,
+    w gpu.Buffer,
+    kind int,
+    from int,
+    nt int,
+    mx gpu.Buffer,
+    before gpu.Buffer,
+    prev HybMhcMap?,
+) gpu.Job
+    mut base := self.ones
+    mut sc := self.ones
+    mut rs := 0
+    if p := mp
+        base = p.base
+        sc = p.sc
+        rs = p.m.rows
+    # The product that the read weights come from: this one, or the one before.
+    mut bbase := base
+    mut bsc := sc
+    mut skip := 0
+    if p := prev
+        bbase = p.base
+        bsc = p.sc
+        if kind == 1
+            # The output's: the last token of the pass.
+            skip = from
+            rs = p.m.rows
+    gpu.Job(
+        p: d.ps["read"],
+        bufs: [d.sx else self.x, mx, base, sc, w, d.par, self.h, before, bbase, bsc],
+        consts: [
+            self.dim,
+            fbits(if d.reads > 0.0 then d.reads else self.eps),
+            from,
+            rs,
+            kind,
+            if not d.comb then 0 elif d.chart then 3 elif d.xt then 2 else 1,
+            d.iters,
+            fbits(d.heps),
+            fbits(if kind == 1 then d.heps else d.reps),
+            fbits(d.mag),
+            fbits(d.peps),
+            skip,
+        ],
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## What a sublayer with the map `p` and the norm `w` reads of `nt` tokens' streams, into `h`; `prev` the map of the sublayer before,
+## none at the first; `second`: the MLP's.
+fn HybDev.mhc_sub(
+    self,
+    d HybMhc,
+    p HybMhcMap,
+    w gpu.Buffer,
+    put bool,
+    nt int,
+    second bool,
+    prev HybMhcMap?,
+    mut js HybJobs,
+)
+    mx := if d.late and not second then d.mx2 else d.mx
+    before := if not d.late then mx elif second then d.mx2 else d.mx
+    js.add("streams", [self.mhc_in(d, 0, nt, put, d.eout)])
+    js.add("streams", self.kp.prod(p.m, d.inp, 0, mx, p.m.rows, nt, false, false))
+    js.add("streams", [self.mhc_read(
+        d,
+        p,
+        w,
+        if d.late and prev == none then 3 else 0,
+        0,
+        nt,
+        mx,
+        before,
+        if d.late then prev else none,
+    )])
+
+## Layer `li` of `nt` tokens at positions `pos0` on.
+fn HybDev.mhc_layer(self, d HybMhc, li int, pos0 int, nt int, mut js HybJobs)
+    l := self.layers[li]
+    w := d.layers[li]
+    nano := if r := self.raon then r.nano else none
+    mut put := li > 0 and nano == none
+    if k := self.eng
+        if e := k.layers[li]
+            if put
+                js.add("streams", [self.mhc_in(d, 0, nt, true, d.eout)])
+                put = false
+            self.engram_jobs(k, e, nt, mut js)
+    self.mhc_sub(
+        d,
+        w.att,
+        l.ln,
+        put,
+        nt,
+        false,
+        if li > 0 then d.layers[li - 1].ffn else none,
+        mut js,
+    )
+    self.mixer_jobs(l, li, pos0, nt, mut js)
+    ln2 := l.ln2 else return
+    self.mhc_sub(d, w.ffn, ln2, true, nt, true, w.att, mut js)
+    if e := l.moe
+        if b := self.ex
+            self.moe_jobs(e, b, nt, mut js, keep: true)
+            if l.up != none
+                self.mlp_out(l, self.o2, nt, mut js)
+                js.add("add", [self.each("add", [self.y, self.o2], [fbits(1.0)], nt * self.dim)])
+            self.mhc_post(l, nt, mut js)
+            return
+    self.mlp_out(l, self.y, nt, mut js)
+    self.mhc_post(l, nt, mut js)
+    if r := self.raon
+        if n := r.nano
+            js.add("streams", [self.mhc_in(d, 0, nt, true, d.eout)])
+            self.nano_add(r, n, li, nt, mut js)
+
+fn HybDev.mhc_post(self, l HybLayer, nt int, mut js HybJobs)
+    if p := l.post2
+        js.add("norm", [self.post(self.y, p, nt)])
+
+## The attention of `nt` tokens whose normed inputs `h` holds, its output in `y`.
+fn HybDev.mixer_jobs(self, l HybLayer, li int, pos0 int, nt int, mut js HybJobs)
+    if d := self.ds4
+        if l.mla == none
+            self.ds4_att(d, li, pos0, nt, mut js)
+            return
+    mut out := self.o2
+    if a := l.mla
+        self.mla_jobs(a, l, li, pos0, nt, mut js)
+        if g := l.agate
+            self.agate_jobs(g, l, self.qb, a.nh * a.vd, nt, mut js)
+        out = self.qb
+    elif g := l.gd
+        if r := l.rec
+            self.gdn_jobs(g, r, nt, mut js)
+    elif qkv := l.qkv
+        if k := self.kv.at.get(li)
+            self.att_jobs(l, qkv, k, pos0, nt, li, mut js)
+    if o := l.o
+        js.add("att out", self.kp.prod(o, out, 0, self.y, self.dim, nt, false, false))
+
+## What the output matrix reads of the last of `nt` tokens, into `h`.
+fn HybDev.mhc_out(self, d HybMhc, nt int, mut js HybJobs)
+    nano := if r := self.raon then r.nano != none else false
+    js.add("streams", [self.mhc_in(d, nt - 1, 1, not nano, d.hout)])
+    if p := d.head
+        js.add("streams", self.kp.prod(p.m, d.inp, 0, d.mx, p.m.rows, 1, false, false))
+    last := if d.late then d.layers[d.layers.len() - 1].ffn else none
+    js.add("streams", [self.mhc_read(
+        d,
+        d.head,
+        self.lnf,
+        if d.head == none and not d.late then 2 else 1,
+        nt - 1,
+        1,
+        d.mx,
+        d.mx,
+        last,
+    )])
+
+HYB_MHC_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    #define MH_PAR (MH + MH * MH)
+
+    // Each of the MH streams of a token's n numbers starts as its embedding row.
+    kernel void mh_spread(device const float *e [[buffer(0)]], device float *x [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &all [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        x[i] = e[long(int(i) / n / MH) * long(n) + long(int(i) % n)];
+    }
+
+    // Stream d of a token takes par[d] y, where put is 2 beside its mix of the old ones (stream s times par[MH + d + s MH]), else
+    // beside itself; put 0: nothing. Then out = all of them as one vector over its root mean square. A threadgroup of 256 a token,
+    // the first of them token from.
+    kernel void mh_in(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *par [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &n [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &from [[buffer(6)]],
+        constant int &put [[buffer(7)]], constant int &eout [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int k = from + int(g);
+        device float *s0 = x + long(k) * long(MH * n);
+        device const float *y0 = y + long(k) * long(n);
+        device const float *w = par + long(k) * long(MH_PAR);
+        device float *o = out + long(g) * long(MH * n);
+        float sum = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float v[MH];
+            for (int s = 0; s < MH; s++) v[s] = s0[s * n + i];
+            for (int d = 0; d < MH; d++) \{
+                float a = v[d];
+                if (put != 0) \{
+                    a = put == 2 ? 0.0f : v[d];
+                    a += y0[i] * w[d];
+                    if (put == 2) for (int s = 0; s < MH; s++) a += v[s] * w[MH + d + s * MH];
+                    s0[d * n + i] = a;
+                }
+                o[d * n + i] = a;
+                sum += a * a;
+            }
+        }
+        sh[sg] = simd_sum(sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int i = 0; i < 8; i++) a += sh[i];
+        a /= float(MH * n);
+        float eps = as_type<float>(epsb);
+        float inv = eout != 0 ? 1.0f / (sqrt(a) + eps) : rsqrt(a + eps);
+        for (int i = int(t); i < n; i += 256)
+            for (int d = 0; d < MH; d++) o[d * n + i] *= inv;
+    }
+
+    static inline float mh_sigm(float v) \{ return 1.0f / (1.0f + exp(-v)); }
+
+    // c[d + s MH] over the sum of its destination d (`g5_cols`).
+    static inline void mh_cols(thread float *c, float eps) \{
+        for (int d = 0; d < MH; d++) \{
+            float a = 0.0f;
+            for (int s = 0; s < MH; s++) a += c[d + s * MH];
+            for (int s = 0; s < MH; s++) c[d + s * MH] /= a + eps;
+        }
+    }
+
+    // Helmert's basis, row i and column j (`g5_helmert`).
+    static inline float mh_helm(int i, int j) \{
+        return (i <= j ? 1.0f : i == j + 1 ? -float(j + 1) : 0.0f) / sqrt(float((j + 1) * (j + 2)));
+    }
+
+    // Raon-1's mix q[d + s MH] of the coordinates z and the step's logit eta (`g5_chart`).
+    static inline void mh_chart(thread const float *z, float eta, device float *q) \{
+        float a[MH * MH];
+        float e[MH * MH];
+        for (int i = 0; i < MH; i++)
+            for (int c = 0; c < MH - 1; c++) \{
+                float v = 0.0f;
+                for (int k = 0; k < MH - 1; k++) v += mh_helm(i, k) * z[k + c * (MH - 1)];
+                a[i * MH + c] = v;
+            }
+        float worst = 0.0f;
+        for (int i = 0; i < MH; i++)
+            for (int j = 0; j < MH; j++) \{
+                float v = 0.0f;
+                for (int k = 0; k < MH - 1; k++) v += a[i * MH + k] * mh_helm(j, k);
+                e[i * MH + j] = v;
+                worst = max(worst, -v / ((i == j ? 0.5f : 0.0f) + 0.5f / float(MH)));
+            }
+        float gm = mh_sigm(eta);
+        for (int s = 0; s < MH; s++)
+            for (int d = 0; d < MH; d++) \{
+                float id = s == d ? 1.0f : 0.0f;
+                q[d + s * MH] = id + gm * (id * 0.5f + 0.5f / float(MH) + e[s * MH + d] / (1.0f + worst) - id);
+            }
+    }
+
+    // A token's numbers mx (rs of them) as the weights of its streams' sum (sigmoid(mx sc[0] + base) + reps), of their writes
+    // (mag sigmoid + peps) and, where comb is not 0, as the Sinkhorn of their mix (2: the other way round, 3: Raon-1's chart), the last two into par;
+    // then out = the RMS norm by w of that sum. kind 1: the sum alone; 2: the streams' mean; 3: the sum is the first stream. The sum's
+    // weights come from before, bbase and bsc, its first token skip. A threadgroup of 256 a token.
+    kernel void mh_read(device const float *x [[buffer(0)]], device const float *mx [[buffer(1)]], device const float *base [[buffer(2)]],
+        device const float *sc [[buffer(3)]], device const float *w [[buffer(4)]], device float *par [[buffer(5)]],
+        device float *out [[buffer(6)]], device const float *before [[buffer(7)]],
+        device const float *bbase [[buffer(8)]], device const float *bsc [[buffer(9)]], constant int &n [[buffer(10)]], constant int &epsb [[buffer(11)]], constant int &from [[buffer(12)]],
+        constant int &rs [[buffer(13)]], constant int &kind [[buffer(14)]], constant int &comb [[buffer(15)]], constant int &iters [[buffer(16)]],
+        constant int &hepsb [[buffer(17)]], constant int &repsb [[buffer(18)]], constant int &magb [[buffer(19)]], constant int &pepsb [[buffer(20)]],
+        constant int &skip [[buffer(21)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        threadgroup float pre[MH];
+        device const float *z = mx + long(g) * long(rs);
+        device const float *zb = before + long(skip + int(g)) * long(rs);
+        if (t == 0) \{
+            for (int s = 0; s < MH; s++)
+                pre[s] = kind == 2 ? 1.0f / float(MH) : kind == 3 ? (s == 0 ? 1.0f : 0.0f) : mh_sigm(zb[s] * bsc[0] + bbase[s]) + as_type<float>(repsb);
+            if (kind == 0 || kind == 3) \{
+                device float *q = par + long(from + int(g)) * long(MH_PAR);
+                for (int s = 0; s < MH; s++)
+                    q[s] = as_type<float>(magb) * mh_sigm(z[MH + s] * sc[1] + base[MH + s]) + as_type<float>(pepsb);
+                if (comb == 3) \{
+                    float v[MH * MH];
+                    for (int j = 0; j < (MH - 1) * (MH - 1); j++) v[j] = z[2 * MH + j] * sc[2] + base[2 * MH + j];
+                    mh_chart(v, sc[3], q + MH);
+                } else if (comb != 0) \{
+                    float eps = as_type<float>(hepsb);
+                    float c[MH * MH];
+                    for (int s = 0; s < MH; s++) \{
+                        float m = -INFINITY;
+                        for (int d = 0; d < MH; d++) \{
+                            int j = d + s * MH;
+                            c[j] = z[2 * MH + j] * sc[2] + base[2 * MH + j];
+                            m = max(m, c[j]);
+                        }
+                        float a = 0.0f;
+                        for (int d = 0; d < MH; d++) \{ c[d + s * MH] = exp(c[d + s * MH] - m); a += c[d + s * MH]; }
+                        for (int d = 0; d < MH; d++) c[d + s * MH] = c[d + s * MH] / a + eps;
+                    }
+                    mh_cols(c, eps);
+                    for (int r = 1; r < iters; r++) \{
+                        for (int s = 0; s < MH; s++) \{
+                            float a = 0.0f;
+                            for (int d = 0; d < MH; d++) a += c[d + s * MH];
+                            for (int d = 0; d < MH; d++) c[d + s * MH] /= a + eps;
+                        }
+                        mh_cols(c, eps);
+                    }
+                    for (int s = 0; s < MH; s++)
+                        for (int d = 0; d < MH; d++) q[MH + d + s * MH] = comb == 2 ? c[s + d * MH] : c[d + s * MH];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const float *s0 = x + long(from + int(g)) * long(MH * n);
+        device float *o = out + long(g) * long(n);
+        float sum = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float a = 0.0f;
+            for (int s = 0; s < MH; s++) a += s0[s * n + i] * pre[s];
+            o[i] = a;
+            sum += a * a;
+        }
+        sh[sg] = simd_sum(sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float inv = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) o[i] = o[i] * inv * w[i];
+    }
+"""

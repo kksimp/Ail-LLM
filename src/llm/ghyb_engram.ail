@@ -1,0 +1,175 @@
+use std.gpu
+
+# Engram (ds41.ail, hy4f.ail) on the plan of ghyb_mhc.ail: before some layers the streams take what a table says of the last tokens.
+# The table's rows are looked up on the processor.
+
+## A layer's: what makes a key a stream and a value of the table's rows, and the gates.
+struct HybEngramLayer
+    kv KMat
+    gate gpu.Buffer
+    ## A pass's rows, their product, and whether a token takes anything.
+    rows gpu.Buffer
+    made gpu.Buffer
+    on gpu.Buffer
+    ## Hy4-Flash's: the product's shift, the value's norm and the scale added to each gate.
+    shift gpu.Buffer? = none
+    gamma gpu.Buffer? = none
+    hsc gpu.Buffer? = none
+
+struct HybEngram
+    p gpu.Pipeline
+    layers List[HybEngramLayer?]
+    hc int
+    eps float
+    ## The tokens read so far, by position.
+    seen ref HybSeen
+
+struct HybSeen
+    toks List[int]
+
+## The Engram matrices of `m`.
+fn hyb_engram_mats(m Model) List[QLin]
+    mut qs := List[QLin]()
+    if v := m.ds41
+        for l in v.layers
+            if e := l.en
+                qs.push(e.kv)
+    if h := hy4f_of(m)
+        for l in h.layers
+            if e := l.en
+                qs.push(e.kv)
+    qs
+
+## Engram for passes of `tm` tokens; none for a model without.
+fn hyb_engram(dev gpu.Device, m Model, tm int) HybEngram? ! Fail
+    if hyb_engram_mats(m).is_empty()
+        return none
+    g := mhc_of(m) else return none
+    mut ls := List[HybEngramLayer?]()
+    for li in 0..m.layers.len()
+        mut out := none
+        if v := m.ds41
+            if e := v.layers[li].en
+                out = hyb_engram_layer(dev, m, e.kv, e.gate, tm)?
+        if h := hy4f_of(m)
+            if e := h.layers[li].en
+                mut y := hyb_engram_layer(dev, m, e.kv, e.gate, tm)?
+                y.shift = fbuf(dev, e.kvb)?
+                y.gamma = fbuf(dev, e.gamma)?
+                y.hsc = fbuf(dev, e.hsc)?
+                out = y
+        ls.push(out)
+    lib := dev.library(HYB_ENGRAM_MSL) else err
+        return hyb_fail(err)
+    p := lib.pipeline(dev, "hyb_engram") else err
+        return hyb_fail(err)
+    HybEngram(
+        p: p,
+        layers: ls,
+        hc: g.hc,
+        eps: if m.ds41 == none then HY4F_EEPS else m.cfg.eps,
+        seen: ref HybSeen(toks: []),
+    )
+
+fn hyb_engram_layer(
+    dev gpu.Device,
+    m Model,
+    kv QLin,
+    gate List[float],
+    tm int,
+) HybEngramLayer ! Fail
+    HybEngramLayer(
+        kv: kmat(dev, m, [kv], true)?,
+        gate: fbuf(dev, gate)?,
+        rows: hyb_zeros(dev, tm * kv.cols)?,
+        made: hyb_zeros(dev, tm * kv.rows)?,
+        on: hyb_zeros(dev, tm)?,
+    )
+
+## What the layers read of the tokens `toks` at positions `pos` on.
+fn HybDev.engram_inputs(self, m Model, d HybEngram, toks List[int], pos int)
+    mut all := d.seen.toks[..pos.min(d.seen.toks.len())]
+    while all.len() < pos
+        all.push(-1)
+    all.extend(toks)
+    n := if v := m.ds41 then v.ngram elif h := hy4f_of(m) then h.ngram else 0
+    for li, l in d.layers.enumerate()
+        e := l else continue
+        mut rows := List[float]()
+        mut on := List[float]()
+        for t in pos..pos + toks.len()
+            ids := [if t - s >= 0 then all[t - s] else -1 for s in 0..n]
+            mut r := List[float]()
+            if v := m.ds41
+                if en := v.layers[li].en
+                    r = ds41_gram(m, v, en, ids)
+            if h := hy4f_of(m)
+                if en := h.layers[li].en
+                    r = hy4f_gram(m, h, en, ids)
+            on.push(if r.is_empty() then 0.0 else 1.0)
+            rows.extend(if r.is_empty() then [0.0 for _i in 0..e.kv.cols] else r)
+        e.rows.write_f32(rows)
+        e.on.write_f32(on)
+    d.seen.toks = all
+
+## The streams of `nt` tokens after layer `e`.
+fn HybDev.engram_jobs(self, d HybEngram, e HybEngramLayer, nt int, mut js HybJobs)
+    js.add("engram", self.kp.prod(e.kv, e.rows, 0, e.made, e.kv.rows, nt, false, false))
+    js.add("engram", [gpu.Job(
+        p: d.p,
+        bufs: [
+            self.x,
+            e.made,
+            e.gate,
+            e.on,
+            e.shift else self.ones,
+            e.gamma else self.ones,
+            e.hsc else self.ones,
+        ],
+        consts: [self.dim, d.hc, fbits(d.eps), if e.gamma == none then 0 else 1],
+        n: nt * d.hc * 256,
+        tg: 256,
+    )])
+
+HYB_ENGRAM_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Each of a token's hc streams of n numbers takes the token's value (after the hc keys in kv) times a gate: the sigmoid of the
+    // signed root of the normed stream times its normed key and g. hy: kv is shifted by b, the value RMS-normed by w, and s added
+    // to each number's gate. A threadgroup of 256 a stream.
+    kernel void hyb_engram(device float *x [[buffer(0)]], device const float *kv [[buffer(1)]], device const float *g [[buffer(2)]],
+        device const float *on [[buffer(3)]], device const float *b [[buffer(4)]], device const float *w [[buffer(5)]],
+        device const float *s [[buffer(6)]], constant int &n [[buffer(7)]], constant int &hc [[buffer(8)]], constant int &epsb [[buffer(9)]],
+        constant int &hy [[buffer(10)]], uint t [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float4 sh[8];
+        int tk = int(gid) / hc;
+        int h = int(gid) % hc;
+        if (on[tk] == 0.0f) return;
+        device float *v = x + long(gid) * long(n);
+        device const float *m = kv + long(tk) * long((hc + 1) * n);
+        float4 c = float4(0.0f);
+        for (int i = int(t); i < n; i += 256) \{
+            float k = m[h * n + i] + (hy != 0 ? b[h * n + i] : 0.0f);
+            float u = m[hc * n + i] + (hy != 0 ? b[hc * n + i] : 0.0f);
+            c += float4(v[i] * v[i], k * k, v[i] * k * g[h * n + i], u * u);
+        }
+        sh[sg] = simd_sum(c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 a = float4(0.0f);
+        for (int i = 0; i < 8; i++) a += sh[i];
+        float eps = as_type<float>(epsb);
+        float d = a.z * rsqrt(a.x / float(n) + eps) * rsqrt(a.y / float(n) + eps) * rsqrt(float(n));
+        float q = sqrt(max(fabs(d), 1e-6f));
+        float u = 1.0f / (1.0f + exp(d < 0.0f ? q : -q));
+        float k = rsqrt(a.w / float(n) + eps);
+        for (int i = int(t); i < n; i += 256) \{
+            float o = m[hc * n + i];
+            if (hy != 0) v[i] += (o + b[hc * n + i]) * k * w[i] * (u + s[h * n + i]);
+            else v[i] += o * u;
+        }
+    }
+"""
