@@ -2640,6 +2640,7 @@ to 1,536 tokens.
 - It takes models with RMSNorm and a gated feed-forward (Llama, Mistral, Qwen 2 and 3, SmolLM, Gemma 2 and 3 with their windows,
   later norms and soft caps, OLMo 2, Granite, MiniCPM), those with LayerNorms and plain feed-forwards, also both sublayers of one
   input (GPT-2, GPT-NeoX, StarCoder 2, Falcon, StableLM 2), and matrices in Q2_K to Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4, F16 and BF16.
+  Q4_0, IQ4_NL and IQ4_XS stay at 4.5 bits a weight on the card.
   With experts too (`src/llm/gnv_moe.ail`): Granite 3.1's, OLMoE's, Qwen 3's, with a shared expert where the file has one. It
   does not take a shared expert with a gate (Qwen 2 MoE), groups of experts, experts with a norm after them, ALiBi, heads that
   are no multiple of 32 numbers wide (Phi 2), IQ1 to IQ3 or MLX directories. `AIL_LLM_NV=1` says why a model is not taken, `AIL_LLM_NV=0` turns the plan off.
@@ -2682,7 +2683,8 @@ On Metal the next token's step is encoded while this one runs (`src/llm/gahead.a
 On CUDA and Vulkan these plans, Gemma 4's and Dory's pack their matrices and multiply as the plan for NVIDIA cards does
 (`src/llm/gkprod_nv.ail`), gate, up and the activation in one product; the routed experts stay in the file's blocks. Hybrid kinds and
 Gemma 4 also make a pass's attention in that plan's tiles (`src/llm/gnv_attw.ail` for heads of 512 numbers), a token's in parts on all
-of the card, a delta net's pass with kernels of its own (`src/llm/gnv_gdn.ail`), and take up to 1,024 tokens a pass there, not 256.
+of the card, a delta net's pass with kernels of its own (`src/llm/gnv_gdn.ail`), and take up to 1,024 tokens a pass there, not 256. The card unpacks a pass's rows of the embedding table
+and of Gemma 4's per-layer table (`src/llm/gkrows.ail`), where they are in Q4_K, Q5_K, Q6_K or Q8_0.
 `AIL_LLM_NV_TILES=0` turns the attention's tiles off, `AIL_LLM_NV=0` all of it.
 
 ## Gemma 4 on the GPU
@@ -4283,6 +4285,7 @@ src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (
 src/llm/ggem.ail       the whole-token GPU plan of Gemma 4 (`--gpu-token gem`)
 src/llm/gkprod.ail     the matrix products of gdory.ail's, ghyb.ail's and ggem.ail's plans, in the file's GGUF blocks
 src/llm/gkprod_nv.ail  the same products on CUDA and Vulkan, with the packed matrices and kernels of gnv.ail
+src/llm/gkrows.ail     the rows of a pass's tokens in an embedding table, unpacked on the card (CUDA, Vulkan)
 src/llm/gahead.ail     the next token's step of ghyb.ail's and ggem.ail's plans encoded while one runs (Metal)
 src/llm/gown.ail       what gq35.ail's, gdory.ail's, ghyb.ail's and ggem.ail's plans have in common: states, caches, prompts' starts
 src/llm/dory2.ail      Dory 2.0: Gated DeltaProducts, attention and MLPs, the middle layers looped under a condition (`dory2`)
