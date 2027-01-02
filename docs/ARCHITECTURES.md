@@ -953,8 +953,25 @@ correctness only), greedy tokens against the CPU's exact mode after a prompt of 
 | Qwen 3.5 0.8B | `qwen35` | Q4_K_M | yes, both |
 | GigaChat 3.1 10B-A1.8B (latent attention, 64 experts) | `deepseek2` | Q4_K_M | yes, both |
 | made by `tools/tiny_gguf.py`, random weights, latent attention and experts in groups | `deepseek2` | F32 | yes, both |
+| Hunyuan 0.5B Instruct | `hunyuan-dense` | Q4_K_M | yes, both |
+| OpenELM 270M Instruct (head counts a layer) | `openelm` | Q4_K_M | yes, both |
+| made by `tools/tiny_gguf.py`, random weights, 16 tokens each | `hunyuan-dense`, `hunyuan_vl`, `maincoder`, `mpt`, `olmo`, `openelm`, `deci`, `chameleon`, `sensenova_u1`, `muse-glimmer`, with experts `dbrx`, `bailingmoe2`, `hunyuan-moe`, `flint`, `laguna`, `mimo2` | F32 | yes, both |
+| the same, experts of their own kinds | `grok`, `arctic`, `llama4`, `cohere2moe`, `phimoe`, `grovemoe`, `maion-coder`, `step35`, `nemotron_h_moe` | F32 | yes, both |
 | made by `tools/tiny_gguf.py`, random weights, 8 experts with a gated shared one | `qwen35moe`, `qwen3next` | F32 | yes, both |
+| made by `tools/tiny_gguf.py`, random weights, with the n-gram products in one matrix and apart (`--apart`) | `qwen4exp` | F32 | yes, both |
 | made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, `rwkv6`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
+
+On an Apple M2 (2027-01-01, a quiet machine, medians of three rounds, 128 tokens written, Q4_K_M, the CPU's ids in every row), tokens
+a second, prompt and writing, before a token's attention was spread over more threadgroups (`src/llm/ghyb_attp.ail`):
+
+| model | prompt | GPU | our CPU | llama.cpp (Metal) |
+|---|---|---|---|---|
+| LFM2 1.2B | 73 | 676, 98.3 | 272, 55.4 | 850, 109.2 |
+| LFM2 1.2B | 866 | 967, 91.7 | 307, 54.0 | 1,125, 105.1 |
+| Qwen 3.5 0.8B | 70 | 864, 99.0 | 310, 81.7 | 1,148, 103.4 |
+| Qwen 3.5 0.8B | 856 | 1,446, 88.4 | 370, 68.5 | 1,671, 102.2 |
+| Falcon-H1 0.5B | 79 | 767, 96.7 | 441, 109.9 | 958, 85.3 |
+| Falcon-H1 0.5B | 937 | 1,265, 67.7 | 404, 90.0 | 1,212, 83.7 |
 
 `tools/hybcheck.py` compares a model with the CPU on a short prompt, one longer than a pass, four follow-up requests to
 `serve`, and (`--long`) a prompt past the first 4,096 positions.
