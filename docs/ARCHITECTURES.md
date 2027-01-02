@@ -974,15 +974,14 @@ correctness only), greedy tokens against the CPU's exact mode after a prompt of 
 | made by `tools/gpu_kinds.sh`, random weights, two files and two prompts each | `bailingmoe3`, `beam`, `bienenelfe1`, `aion`, `deepseek4`, `deepseek41`, `dots3note`, `ergo`, `ernie5_5`, `glm5-next`, `graniteswitch`, `hrm_text`, `hy_v4_flash`, `kimi-linear`, `maple`, `maxwell-moe`, `minimax-01`, `mistral-large4`, `muse-spark`, `nemochonk`, `quokka`, `raon1`, `raon1nano`, `ricursive`, `sensenova_loop`, `talkie`, `xing4_0` | F32 | yes, both |
 | Metis 1.6 Praxis (128 experts, 2 passes of 12 layers) | `metis16` | Q4_K_M | yes, both |
 | made by `tools/gpu_kinds.sh -s "1 2 3"`, random weights, three files and two prompts each | `metis16`, `olala` | F32 | yes, all |
-| two files and two prompts each, as above | `deepseek32`, `kimi-k3`, `glm-dsa`, `hy_v4`, `kimi-k31`, `mallard`, `minimax-m3` | F32 | 1 and 2 of 4 texts, the others 3 of 4; why: below |
+| two files and two prompts each, as above, keys and values in single precision, against `--act exact --kv f64` | `deepseek32`, `glm-dsa`, `hy_v4`, `kimi-k3`, `kimi-k31`, `minimax-m3` | F32 | yes, all |
+| two files and two prompts each, as above | `mallard` | F32 | 3 of 4 texts; why: below |
 | made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, `rwkv6`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
 
-Where a text of the last kinds parts, two tokens were within about 0.02 of each other, or a pick of the indexer or the router was. The cause
-is half precision: the GPU keeps keys, values and the matrices that latent attention makes them with in it. The same files with all of
-these in single precision (a trial, 25 positions of a long prompt's text each) gave logits within 0.00003 of the CPU's for `deepseek32`,
-`glm-dsa`, `hy_v4` and `minimax-m3` and within 0.002 for `kimi-k31`, and every token was the CPU's. Not proven that way: `kimi-k3`, whose
-trial did not run (its largest difference in half precision was 0.12), and `mallard`, which rounds its keys to 8 bits itself, where the
-last bit of a sum decides a step (3.1 at most, one token of 50).
+With keys, values and the matrices of latent attention in half precision (`AIL_LLM_HYB_KV=f16`) those six kinds gave 1 to 3 of their 4
+texts: an indexer's or a router's pick, or two tokens, lay within half's errors. In single precision the logits are within
+0.00003 of the CPU's for `deepseek32` and `glm-dsa` (25 positions of a long prompt's text on each of two files). `mallard` rounds its keys to
+8 bits itself, so the last bit of a sum decides a step: one token of 50 parts there in single precision too.
 
 On an Apple M2 (2027-01-01, a quiet machine, medians of three rounds, 128 tokens written, Q4_K_M, the CPU's ids in every row), tokens
 a second, prompt and writing, before a token's attention was spread over more threadgroups (`src/llm/ghyb_attp.ail`):
