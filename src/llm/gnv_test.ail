@@ -1,0 +1,572 @@
+use std.gpu
+
+# The plan for CUDA and Vulkan (gnv.ail) against the CPU, on a made-up model whose matrices are K-quants. It runs where
+# `gpu.open` gives such a device (in a container: `AIL_GPU=vulkan AIL_GPU_VK_SPLIT=1`, a software one); elsewhere nothing is checked.
+
+## `n` weights of a format of 16 bits, a hundredth at most.
+fn nvt_halves(n int, seed int) bytes
+    mut raw := List[u8]()
+    mut s := seed
+    for _ in 0..n
+        s = (s * 1103515245 + 12345) % 2147483648
+        raw.push(((s >> 8) & 255).to_u8())
+        raw.push(((s >> 16) & 159).to_u8())
+    bytes.from_list(raw)
+
+## `n` blocks of `fmt` with weights of a few tenths at most.
+fn nvt_blocks(fmt int, n int, seed int) bytes
+    if fmt == FMT_F16
+        return nvt_halves(256 * n, seed)
+    if fmt == FMT_Q8_0
+        mut raw := List[u8]()
+        mut s := seed
+        for b in 0..n
+            raw.push_u16_le(0x0C00 + 8 * (b % 60))
+            for _k in 0..32
+                s = (s * 1103515245 + 12345) % 2147483648
+                raw.push(((s >> 16) & 255).to_u8())
+        return bytes.from_list(raw)
+    if fmt == FMT_Q4_0 or fmt == FMT_IQ4_XS
+        # four bits, the scale of 32 weights before them or those of 256 six bits times a small half
+        small := fmt == FMT_Q4_0
+        mut raw := List[u8]()
+        mut s := seed
+        for b in 0..(if small then 8 * n else n)
+            raw.push_u16_le(if small then 0x1C00 + 8 * (b % 60) else 0x0080 + 2 * (b % 60))
+            for _k in 0..(if small then 16 else 134)
+                s = (s * 1103515245 + 12345) % 2147483648
+                raw.push(((s >> 16) & 255).to_u8())
+        return bytes.from_list(raw)
+    bs := kblock_bytes(fmt)
+    d := test_kblocks(fmt, n, seed)
+    two := fmt == FMT_Q4_K or fmt == FMT_Q5_K or fmt == FMT_Q2_K
+    hat := if fmt == FMT_Q2_K then bs - 4 elif two then 0 else bs - 2
+    mut raw := d.to_list()
+    for b in 0..n
+        for h in 0..(if two then 2 else 1)
+            # 2^-13 and up: small enough that the attention is not sharp, where rounding would count for more
+            v := 0x0800 + 8 * (b % 60)
+            raw[b * bs + hat + 2 * h] = (v & 255).to_u8()
+            raw[b * bs + hat + 2 * h + 1] = (v >> 8).to_u8()
+    bytes.from_list(raw)
+
+## Two layers of width `dim`, `heads` heads of which two KV heads, 512 features inside, 99 tokens; `fmts` of q, k, v, o,
+## gate, up, down and the head.
+fn nvt_model(fmts List[int], dim int, heads int) Model
+    mut m := test_model32(dim, 2, heads, 2, 512, 99)
+    mut all := b""
+    mut seed := 5
+    for li in 0..2
+        for k in 0..7
+            l := m.layers[li]
+            q := [l.q, l.k, l.v, l.o, l.gate, l.up, l.down][k]
+            n := nvt_lin(q, fmts[k], all.len())
+            b := nvt_blocks(
+                fmts[k],
+                q.rows * q.cols / (if fmts[k] == FMT_Q8_0 then 32 else 256),
+                seed,
+            )
+            all = all + b
+            seed += 7
+            match k
+                0 => m.layers[li].q = n
+                1 => m.layers[li].k = n
+                2 => m.layers[li].v = n
+                3 => m.layers[li].o = n
+                4 => m.layers[li].gate = n
+                5 => m.layers[li].up = n
+                _ => m.layers[li].down = n
+    # norms far from even: a product must take each number's own
+    wide := [0.5 + 0.13 * (i * i % 11).to_float() for i in 0..dim]
+    m.norm = wide
+    for li in 0..2
+        m.layers[li].ln1 = wide
+        m.layers[li].ln2 = [wide[dim - 1 - i] for i in 0..dim]
+    h := nvt_lin(m.head, fmts[7], all.len())
+    all = all + nvt_blocks(fmts[7], 99 * dim / (if fmts[7] == FMT_Q8_0 then 32 else 256), 3)
+    m.head = h
+    m.embed = h
+    m.d = all
+    m
+
+fn nvt_lin(q QLin, fmt int, off int) QLin
+    mut n := test_glin(off, q.rows, q.cols, fmt, 0, 0)
+    n.bias = q.bias
+    n
+
+## The plan on the device, or none where there is none.
+fn nvt_open(m Model, passes bool = true) NvDev?
+    dev := gpu.open() else return none
+    if not nv_on(dev)
+        return none
+    d := nv_open(m, 256, passes: passes) else err
+        assert_eq(err.msg, "")
+        return none
+    d
+
+## The largest difference of two rows of logits, as a part of the largest.
+fn nvt_far(got List[float], want List[float]) float
+    mut d := 0.0
+    mut top := 0.0
+    for i in 0..want.len()
+        d = d.max((got[i] - want[i]).abs())
+        top = top.max(want[i].abs())
+    d / top
+
+## A prompt in passes of each tile width (136 tokens: also a second tile), a prompt a token at a time, and greedy tokens
+## chained on the device: the CPU's, to what a pass's half-precision inputs round.
+fn nvt_check(fmts List[int], dim int, heads int, ns List[int])
+    nvt_check_model(nvt_model(fmts, dim, heads), ns)
+
+fn nvt_check_model(m Model, ns List[int])
+    d := nvt_open(m) else return
+    for n in ns
+        toks := [(7 * i * i + 3 * i) % 99 for i in 0..n]
+        mut c := new_cache(m)
+        want := prefill(m, mut c, toks)
+        out := nv_read(m, d, toks, 0, 2) else err
+            assert_eq(err.msg, "")
+            return
+        far := nvt_far(out.logits, want)
+        # tensor cores sum 256 columns in halves (`AIL_LLM_NV_HALF`): 0.0095 on an RTX 3070
+        most := if d.half_sums() == "0" then 0.005 else 0.015
+        assert(far < most, "{n} tokens in a pass: {far}")
+        assert_eq(out.tok, argmax(out.logits))
+        # a token after them, which reads the whole cache
+        want1 := prefill(m, mut c, [out.tok])
+        next := nv_read(m, d, [out.tok], n, 2) else err
+            assert_eq(err.msg, "")
+            return
+        late := nvt_far(next.logits, want1)
+        assert(late < most, "a token after {n}: {late}")
+        if n > 33
+            continue
+        mut one := d
+        one.pass = none
+        alone := nv_read(m, one, toks, 0, 2) else err
+            assert_eq(err.msg, "")
+            return
+        near := nvt_far(alone.logits, want)
+        assert(near < 0.005, "{n} tokens one at a time: {near}")
+        # Greedy tokens: eight chained are eight alone.
+        made := one.steps(m, alone.tok, n, 8) else err
+            assert_eq(err.msg, "")
+            return
+        mut t := alone.tok
+        for i in 0..8
+            s := nv_read(m, one, [t], n + i, 2) else err
+                assert_eq(err.msg, "")
+                return
+            t = s.tok
+            assert_eq(made[i], t)
+
+## The tokens of a prompt one at a time, without a pass's kernels (slow to make on a device of the CPU): the CPU's logits.
+## `pairs`: the q and k rows are in llama.cpp's rotation order.
+fn nvt_steps(fmts List[int], dim int, heads int, toks List[int], pairs bool = false)
+    mut m := nvt_model(fmts, dim, heads)
+    m.cfg.rope_perm = pairs
+    d := nvt_open(m, passes: false) else return
+    mut c := new_cache(m)
+    want := prefill(m, mut c, toks)
+    out := nv_read(m, d, toks, 0, 2) else err
+        assert_eq(err.msg, "")
+        return
+    far := nvt_far(out.logits, want)
+    assert(far < 0.005, "{toks.len()} tokens one at a time: {far}")
+
+@needs(fs) @test fn nv_plan_follows_the_cpu()
+    nvt_check(
+        [FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q6_K],
+        256,
+        4,
+        [5, 33],
+    )
+
+## Full tiles, and a prompt of several passes in one run.
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_long_passes()
+    env.set("AIL_LLM_NV_PASS", "96")
+    nvt_check(
+        [FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q6_K],
+        256,
+        4,
+        [64, 136],
+    )
+    env.set("AIL_LLM_NV_PASS", "")
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_q8()
+    nvt_check([FMT_Q8_0 for _ in 0..8], 256, 4, [5])
+
+NVT_MIX := [FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_K]
+
+## Rows of more than 32 units (a lane takes a second one) and four query heads a threadgroup, of 128 and of 96 numbers.
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_wide_rows()
+    nvt_steps(NVT_MIX, 1024, 8, [5, 1, 77, 30])
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_heads_of_96()
+    nvt_steps(NVT_MIX, 768, 8, [5, 1, 77, 30])
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_llama_cpp_order()
+    nvt_steps(NVT_MIX, 256, 4, [5, 1, 77, 30], pairs: true)
+
+## A pass of few tokens: the output and down products in pieces of their columns, whose sums are added.
+@needs(fs) @test fn nv_short_pass_in_pieces()
+    env.set("AIL_LLM_NV_SPLIT", "256")
+    nvt_check(
+        [FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q4_K, FMT_Q4_K, FMT_Q4_K, FMT_Q6_K, FMT_Q6_K],
+        256,
+        4,
+        [5],
+    )
+    env.set("AIL_LLM_NV_SPLIT", "")
+
+## Every format repacked in another layout (`nv_packer`): the card's weights are the file's, but for a scale's or a minimum's rounding to a half.
+@needs(fs) @test fn nv_repacks_formats_of_one_scale()
+    m0 := nvt_model(NVT_MIX, 256, 4)
+    dev := gpu.open() else return
+    if not nv_on(dev)
+        return
+    lib := dev.library("{GNV_HEAD_MSL}\n{GNV_AT_MSL}") else err
+        assert(false, "{err}")
+        return
+    embed := lib.pipeline(dev, "nv_embed") else err
+        assert(false, "{err}")
+        return
+    for fmt in [
+        FMT_Q4_0,
+        FMT_Q5_0,
+        FMT_IQ4_NL,
+        FMT_IQ4_XS,
+        FMT_MXFP4,
+        FMT_Q3_K,
+        FMT_Q5_K,
+        FMT_Q2_K,
+        FMT_Q4_1,
+        FMT_Q5_1,
+        FMT_F16,
+        FMT_BF16,
+        FMT_F32,
+    ]
+        mut q := test_glin(0, 10, 512, fmt, 0, 0)
+        rb := nv_rb(q)
+        mut raw := List[u8]()
+        mut s := 77
+        for i in 0..10 * rb
+            s = (s * 1103515245 + 12345) % 2147483648
+            raw.push((s / 65536 % 256).to_u8())
+        # every half a small number, every exponent near 2^-9
+        bs := if fmt
+            == FMT_F32 then 4 elif nv_fmt(fmt)
+            == 16 then 2 else rb / (if nv_32(fmt) then 16 else 2)
+        hat := if fmt == FMT_Q3_K then 108 elif fmt == FMT_Q2_K then 80 else 0
+        two := [FMT_Q5_K, FMT_Q2_K, FMT_Q4_1, FMT_Q5_1].contains(fmt)
+        for b in 0..10 * rb / bs
+            at := b * bs + hat
+            if fmt == FMT_MXFP4
+                raw[at] = (116 + b % 7).to_u8()
+            elif fmt == FMT_BF16
+                raw[at + 1] = (0x38 + b % 5 + 128 * (b % 2)).to_u8()
+            elif fmt == FMT_F32
+                raw[at + 3] = (0x3A + b % 3 + 128 * (b % 2)).to_u8()
+            elif fmt == FMT_F16
+                raw[at + 1] = (raw[at + 1].to_int() % 48 + 128 * (b % 2)).to_u8()
+            else
+                for h in 0..(if two then 2 else 1)
+                    v := 0x1000 + 37 * (b % 60) + 900 * h
+                    raw[at + 2 * h] = (v & 255).to_u8()
+                    raw[at + 2 * h + 1] = (v >> 8).to_u8()
+        mut m := m0
+        m.d = bytes.from_list(raw)
+        m.d_map = false
+        got := nvt_repacked(dev, embed, m, q) else err
+            assert(false, err.msg)
+            return
+        for r in 0..10
+            want := dequant_row(m.d, q, m.bf, r)
+            top := want.map(|x| x.abs()).max() else 0.0
+            for c in 0..512
+                assert(
+                    (got[r * 512 + c] - want[c]).abs() <= top * 0.001,
+                    "{fmt_name(fmt)}, row {r}, column {c}: {got[r * 512 + c]}, the file's {want[c]}",
+                )
+
+## The rows of `q` read back from the card.
+fn nvt_repacked(dev gpu.Device, embed gpu.Pipeline, m Model, q QLin) List[float] ! Fail
+    ps := ref NvPipes(m: Map[str, gpu.Pipeline](), runs: Map[int, List[gpu.Job]]())
+    zero := nv_buf(dev, 16)?
+    up := NvUp(dev: dev, ps: ps, stage: nv_buf(dev, 65536)?, most: 65536, perm: zero, none: zero)
+    a := up.mat(m, [q], [0])?
+    t := nv_buf(dev, 4 * q.rows)?
+    t.write_i32([r for r in 0..q.rows])
+    x := nv_buf(dev, 4 * q.rows * q.cols)?
+    dev.run_all([gpu.Job(
+        p: embed,
+        bufs: [a.w, t, x],
+        consts: [nv_fmt(q.fmt), (q.rows + 3) / 4, q.cols, fbits(1.0)],
+        n: q.rows * q.cols,
+    )]) else err
+        return nv_fail(err)
+    x.read_f32(q.rows * q.cols)
+
+## The other layouts: five bits, bytes with a scale and a minimum for 16 weights, bytes made of three bits, halves.
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_more_formats()
+    nvt_check(
+        [FMT_Q5_K, FMT_Q2_K, FMT_Q5_K, FMT_Q3_K, FMT_Q5_K, FMT_Q5_K, FMT_F16, FMT_Q6_K],
+        256,
+        4,
+        [5],
+    )
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_halves_and_two_bits()
+    nvt_check(
+        [FMT_F16, FMT_F16, FMT_Q3_K, FMT_Q2_K, FMT_Q2_K, FMT_Q2_K, FMT_Q5_K, FMT_F16],
+        256,
+        4,
+        [5],
+    )
+
+## Four bits as they are in the file, with a table and without.
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_four_bits()
+    nvt_check(
+        [FMT_IQ4_XS, FMT_IQ4_XS, FMT_Q4_0, FMT_IQ4_XS, FMT_IQ4_XS, FMT_IQ4_XS, FMT_IQ4_XS, FMT_Q4_0],
+        256,
+        4,
+        [5, 40],
+    )
+    nvt_steps(
+        [FMT_Q4_0, FMT_Q4_0, FMT_IQ4_XS, FMT_Q4_0, FMT_Q4_0, FMT_Q4_0, FMT_Q4_0, FMT_IQ4_XS],
+        1024,
+        8,
+        [5, 1, 77, 30],
+    )
+
+NVT_MORE := [FMT_Q5_K, FMT_Q2_K, FMT_Q5_K, FMT_Q3_K, FMT_Q5_K, FMT_Q5_K, FMT_F16, FMT_Q2_K]
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_more_formats_and_wide_rows()
+    nvt_steps(NVT_MORE, 1024, 8, [5, 1, 77, 30])
+
+## Gemma 3's shape: norms after the sublayers, and a layer with a window and a rotation of its own.
+fn nvt_windowed(dim int, heads int) Model
+    mut m := nvt_model([FMT_Q8_0 for _ in 0..8], dim, heads)
+    for li in 0..2
+        m.layers[li].post1 = [0.2 + 0.01 * (i * 7 % 13).to_float() for i in 0..dim]
+        m.layers[li].post2 = [0.3 - 0.01 * (i * 5 % 11).to_float() for i in 0..dim]
+    m.cfg.swa = 20
+    m.layers[1].swa = true
+    m.inv_swa = [x * 0.5 for x in m.inv_freq]
+    m.cfg.emb_scale = 3.0
+    m
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_with_windows_and_later_norms()
+    nvt_check_model(nvt_windowed(256, 2), [5, 50])
+
+## Heads of 256. A pass's attention over them only where a card has tensor cores: a processor compiles its plain sums for minutes.
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_heads_of_256()
+    dev := gpu.open() else return
+    if dev.coop_matrix()
+        nvt_check_model(nvt_windowed(512, 2), [5, 50])
+        return
+    m := nvt_windowed(512, 2)
+    d := nvt_open(m, passes: false) else return
+    toks := [(7 * i * i + 3 * i) % 99 for i in 0..26]
+    mut c := new_cache(m)
+    want := prefill(m, mut c, toks)
+    out := nv_read(m, d, toks, 0, 2) else err
+        assert_eq(err.msg, "")
+        return
+    far := nvt_far(out.logits, want)
+    assert(far < 0.005, "{far}")
+
+@needs(fs) @test fn nv_plan_follows_the_cpu_with_windows_over_shared_heads()
+    nvt_check_model(nvt_windowed(512, 4), [33, 70])
+
+## Widths that are no multiple of 256, with scaled residuals.
+@needs(fs) @test fn nv_plan_follows_the_cpu_in_odd_widths()
+    mut m := nvt_model([FMT_Q8_0 for _ in 0..8], 576, 6)
+    m.cfg.residual_scale = 0.22
+    nvt_check_model(m, [5, 33])
+
+## A cache that grows in the middle of a prompt and again in greedy tokens.
+@needs(fs) @test fn nv_cache_grows_with_the_text()
+    env.set("AIL_LLM_GPU_START", "64")
+    m := nvt_model([FMT_Q8_0 for _ in 0..8], 256, 4)
+    d := nvt_open(m, passes: false) else return
+    env.set("AIL_LLM_GPU_START", "")
+    assert_eq(d.kv.maxn, 64)
+    toks := [(7 * i * i + 3 * i) % 99 for i in 0..70]
+    mut c := new_cache(m)
+    want := prefill(m, mut c, toks)
+    _ := nv_read(m, d, toks[..40], 0, 0)?
+    out := nv_read(m, d, toks[40..], 40, 2) else err
+        assert_eq(err.msg, "")
+        return
+    assert_eq(d.kv.maxn, 256)
+    far := nvt_far(out.logits, want)
+    assert(far < 0.005, "{far}")
+    _ := d.steps(m, out.tok, 250, 8) else err
+        assert_eq(err.msg, "past the 256 positions of the cache (--gpu-ctx)")
+        return
+    assert(false, "past the limit")
+
+## `nvt_model` with experts in its second layer: 6 of which a token takes 3, in `fmt` and their downs in `down`; `shared`: beside
+## one that every token takes; `all`: norms of q and k over all heads.
+fn nvt_experts(fmt int, down int, gating int, shared bool, all bool) Model
+    mut m := nvt_model(NVT_MIX, 256, 4)
+    n := 6
+    ffn := 256
+    mut d := m.d
+    mut ms := List[QLin]()
+    for k in 0..3
+        rows := n * (if k == 2 then 256 else ffn)
+        f := if k == 2 then down else fmt
+        ms.push(test_glin(d.len(), rows, 256, f, 0, 0))
+        d = d + nvt_blocks(f, rows * 256 / (if f == FMT_Q8_0 then 32 else 256), 50 + k)
+    mut r := List[u8]()
+    for i in 0..n * 256
+        r.push_f32_le(((i * i % 101).to_float() - 50.0) * 0.004)
+    dt := |f int| if f == FMT_Q8_0 then "Q8_0" elif f == FMT_Q6_K then "Q6_K" else "Q4_K"
+    l := m.layers[1]
+    m.layers[1].moe = Moe(
+        n: n,
+        used: 3,
+        ffn: ffn,
+        dim: 256,
+        router: Router(off: d.len(), dtype: "F32", rows: n, cols: 256, q: [], bias: []),
+        gate: ms[0],
+        up: ms[1],
+        down: ms[2],
+        gate_dt: dt(fmt),
+        up_dt: dt(fmt),
+        down_dt: dt(down),
+        gstride: ffn,
+        goff: 0,
+        uoff: 0,
+        gating: gating,
+        norm: gating == GATE_SIGMOID,
+        scale: if shared then 1.5 else 0.0,
+        act: MOE_SILU,
+        sel_bias: if shared then [0.01 * (e * 5 % 7).to_float() for e in 0..n] else [],
+        sh: if shared then [l.gate, l.up, l.down] else [],
+        sh_inp: [],
+    )
+    m.d = d + bytes.from_list(r)
+    if all
+        for li in 0..2
+            m.layers[li].q.bias = []
+            m.layers[li].k.bias = []
+            m.layers[li].qn = [0.6 + 0.01 * (i * 7 % 31).to_float() for i in 0..m.layers[li].q.rows]
+            m.layers[li].kn = [0.9 - 0.01 * (i * 5 % 23).to_float() for i in 0..m.layers[li].k.rows]
+    m
+
+@needs(fs) @test fn nv_experts_follow_the_cpu()
+    nvt_check_model(nvt_experts(FMT_Q4_K, FMT_Q6_K, GATE_SOFTMAX, false, true), [5, 40])
+
+@needs(fs) @test fn nv_experts_follow_the_cpu_beside_a_shared_one()
+    nvt_check_model(nvt_experts(FMT_Q8_0, FMT_Q4_K, GATE_SIGMOID, true, false), [5, 70])
+
+@needs(fs) @test fn nv_experts_follow_the_cpu_with_weights_of_the_picked()
+    nvt_check_model(nvt_experts(FMT_Q6_K, FMT_Q8_0, GATE_SOFTMAX_WEIGHT, false, false), [33])
+
+## Qwen 2 MoE's: the shared expert by the sigmoid of a product of its own.
+@needs(fs) @test fn nv_experts_follow_the_cpu_beside_a_gated_one()
+    mut m := nvt_experts(FMT_Q8_0, FMT_Q4_K, GATE_SOFTMAX, true, false)
+    mut mo := m.layers[1].moe else return
+    mo.sh_inp = [((i * i % 37).to_float() - 18.0) * 0.02 for i in 0..256]
+    m.layers[1].moe = mo
+    nvt_check_model(m, [5, 70])
+
+## Hunyuan's: q and k normed a head after they turned.
+@needs(fs) @test fn nv_norms_after_the_rotation_follow_the_cpu()
+    for heads in [2, 4]
+        mut m := nvt_model([FMT_Q8_0 for _ in 0..8], 256, heads)
+        m.cfg.qk_norm_after = true
+        for li in 0..2
+            m.layers[li].q.bias = []
+            m.layers[li].k.bias = []
+            m.layers[li].qn = [0.6 + 0.01 * (i * 7 % 31).to_float() for i in 0..m.cfg.hd]
+            m.layers[li].kn = [0.9 - 0.01 * (i * 5 % 23).to_float() for i in 0..m.cfg.hd]
+        nvt_check_model(m, [5, 40])
+
+## gpt-oss's: a sink a head, its clamped activation, weights of the picked experts and a window.
+@needs(fs) @test fn nv_sinks_follow_the_cpu()
+    for heads in [2, 4]
+        mut m := nvt_windowed(256 * heads / 2, heads)
+        for li in 0..2
+            m.layers[li].sinks = [[0.5, -1.0, 2.0, 0.0][h] for h in 0..heads]
+        nvt_check_model(m, [5, 40])
+    mut m := nvt_experts(FMT_Q6_K, FMT_Q8_0, GATE_SOFTMAX_WEIGHT, false, false)
+    mut mo := m.layers[1].moe else return
+    mo.act = MOE_OAI
+    for li in 0..2
+        m.layers[li].moe = mo
+        m.layers[li].sinks = [1.0 - 0.4 * h.to_float() for h in 0..m.cfg.n_heads]
+    nvt_check_model(m, [5, 40])
+
+## Gemma 2's soft cap on the scores, in heads of their own and shared ones, large enough scores to meet it.
+@needs(fs) @test fn nv_soft_caps_follow_the_cpu()
+    for heads in [2, 4]
+        mut m := nvt_windowed(256 * heads / 2, heads)
+        m.cfg.att_softcap = 0.5
+        m.cfg.att_scale = 2.0
+        nvt_check_model(m, [5, 40])
+
+## OLMo 2's shape: norms after the sublayers only, and q's and k's over all heads.
+@needs(fs) @test fn nv_later_norms_alone_follow_the_cpu()
+    mut m := nvt_experts(FMT_Q4_K, FMT_Q4_K, GATE_SOFTMAX, false, true)
+    w := nvt_windowed(256, 4)
+    m.layers[1].moe = none
+    for li in 0..2
+        m.layers[li].ln1 = []
+        m.layers[li].ln2 = []
+        m.layers[li].post1 = w.layers[li].post1
+        m.layers[li].post2 = w.layers[li].post2
+    nvt_check_model(m, [5, 40])
+
+## LayerNorms with biases before plain feed-forwards, one after the other or both of one input (GPT-2, StarCoder 2; GPT-NeoX,
+## Falcon), with each activation, and with gates (StableLM).
+@needs(fs) @test fn nv_layer_norms_follow_the_cpu()
+    for z in [
+        (false, false, PLAIN_GELU),
+        (true, false, PLAIN_GELU_ERF),
+        (true, true, PLAIN_RELU_SQR),
+        (false, true, PLAIN_SILU),
+    ]
+        mut m := nvt_model(NVT_MIX, 256, 4)
+        m.cfg.norm_ln = true
+        m.cfg.parallel = z.0
+        m.cfg.act_plain = z.2
+        if z.0
+            # half of a head's numbers turn, so its rows change places, and their biases with them
+            m.cfg.n_rot = 32
+            m.inv_freq = m.inv_freq[..16]
+        m.norm_b = [0.02 * (i * 3 % 17).to_float() - 0.1 for i in 0..256]
+        for li in 0..2
+            l := m.layers[li]
+            m.layers[li].q.bias = [0.05 * (i * 7 % 23).to_float() - 0.4 for i in 0..l.q.rows]
+            m.layers[li].k.bias = [0.3 - 0.05 * (i * 5 % 19).to_float() for i in 0..l.k.rows]
+            m.layers[li].ln1b = [0.03 * (i * 7 % 13).to_float() - 0.2 for i in 0..256]
+            if z.0 and z.1
+                # the feed-forward reads the attention's normed input
+                m.layers[li].ln2 = []
+            else
+                m.layers[li].ln2b = [0.03 * (i * 5 % 11).to_float() - 0.1 for i in 0..256]
+            m.layers[li].gated = z.2 == PLAIN_SILU
+            m.layers[li].o.bias = [0.01 * (i % 9).to_float() for i in 0..256]
+            m.layers[li].down.bias = [0.01 * (i % 7).to_float() for i in 0..256]
+            if not m.layers[li].gated
+                m.layers[li].up.bias = [0.1 * (i % 5).to_float() - 0.2 for i in 0..l.up.rows]
+        nvt_check_model(m, [5, 40])
+
+## 32 numbers, `v` over and over, as F32 bytes.
+fn nvt_f32s(v List[float]) bytes
+    mut o := List[u8]()
+    for i in 0..32
+        o.push_f32_le(v[i % v.len()])
+    bytes.from_list(o)
+
+@test fn an_f32_matrix_is_packed_only_where_halves_keep_it()
+    q := test_glin(0, 1, 32, FMT_F32, 0, 0)
+    assert(nv_f32_halves(nvt_f32s([1.0, -2.5, 65504.0, 0.0]), q))
+    # under 2^-14 a half keeps the number to 2^-25
+    assert(nv_f32_halves(nvt_f32s([0.00001234567, -1.0]), q))
+    assert(not nv_f32_halves(nvt_f32s([1.0, 0.1]), q))
+    assert(not nv_f32_halves(nvt_f32s([131072.0, 1.0]), q))

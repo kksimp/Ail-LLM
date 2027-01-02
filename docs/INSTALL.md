@@ -81,7 +81,7 @@ It answers `/v1/chat/completions` and `/v1/completions`, so programs that speak 
 `http://127.0.0.1:8080/v1`. Keep it on `127.0.0.1` unless you want other computers to reach it.
 
 `-n 500` sets how many tokens an answer may have. On a Mac most models run on the GPU; on
-Windows and Linux they run on the CPU unless you ask for the GPU, which is experimental there.
+Windows and Linux with an NVIDIA card the common ones do too, and the rest run on the CPU.
 
 ## More
 

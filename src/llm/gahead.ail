@@ -1,5 +1,7 @@
 use std.env
 use std.gpu
+use std.io
+use std.time
 
 # A token's step of ail-llm's own whole-token GPU plans (ghyb.ail, ggem.ail) encoded while the one before it runs, on Metal: the
 # device then waits for the token's embedding row alone, not for the encoding of some hundreds of jobs. An encoded step has to fit
@@ -14,6 +16,10 @@ struct OwnAhead
     js List[gpu.Job]
     posb gpu.Buffer
     ready gpu.Prepared?
+    ## On CUDA and Vulkan: whether `js` is kept as it was made for position `OWN_AT`, and which of its jobs have the position among
+    ## their constants.
+    keep bool
+    at List[int]
 
 fn own_ahead(dev gpu.Device, plan str) ref OwnAhead ! Fail
     posb := dev.buffer(4) else err
@@ -24,6 +30,8 @@ fn own_ahead(dev gpu.Device, plan str) ref OwnAhead ! Fail
         js: [],
         posb: posb,
         ready: none,
+        keep: dev.spirv() and (env.get("AIL_LLM_{plan}_AHEAD") else "") != "0",
+        at: [],
     )
 
 ## Bytes between two constants of a job in a buffer (std.gpu's offsets are multiples of it).
@@ -32,18 +40,12 @@ OWN_SLOT := 256
 ## Two positions no other constant of a job is.
 OWN_AT := 1900000001
 
-## The jobs `a`, made for position `OWN_AT`, for any position, which they read from `posb`; `b` are the same made for the next
-## position. None when a job differs in more than that position.
-fn own_anywhere(
-    dev gpu.Device,
-    a List[gpu.Job],
-    b List[gpu.Job],
-    posb gpu.Buffer,
-) List[gpu.Job]? ! Fail
+## Which of the jobs `a`, made for position `OWN_AT`, have it among their constants, where `b` are the same made for the next
+## position; none when a job differs in more than that.
+fn own_places(a List[gpu.Job], b List[gpu.Job]) List[int]?
     if a.len() != b.len()
         return none
-    mut slots := Map[int, int]()
-    mut vals := List[int]()
+    mut out := List[int]()
     for i, j in a.enumerate()
         k := b[i]
         if j.n != k.n
@@ -55,6 +57,69 @@ fn own_anywhere(
         for c, v in j.consts.enumerate()
             if v != k.consts[c] and (v != OWN_AT or k.consts[c] != OWN_AT + 1)
                 return none
+        if j.consts.contains(OWN_AT)
+            out.push(i)
+    out
+
+## The jobs of a step at `pos` where steps are not encoded ahead: those `make` makes for a position, made once for a length `maxn`
+## of the caches, because making some hundreds of them costs a token a tenth of its time. None when the plan has to make them.
+fn own_kept(a ref OwnAhead, maxn int, pos int, make fn(int) List[gpu.Job]) List[gpu.Job]?
+    if not a.keep
+        return none
+    if a.maxn != maxn
+        js := make(OWN_AT)
+        a.at = own_places(js, make(OWN_AT + 1)) else
+            a.keep = false
+            return none
+        a.js = js
+        a.maxn = maxn
+    mut out := a.js
+    for i in a.at
+        out[i].consts = [if v == OWN_AT then pos else v for v in out[i].consts]
+    out
+
+## Runs the jobs of `nt` tokens: a step in a few command buffers, so that the device starts while the rest are encoded; a pass in
+## short ones, which leave the screen its turns. Vulkan waits for each: there a step is one, and an NVIDIA card's pass a few.
+## `AIL_LLM_OWN_TIME=1` prints how long the launches of a step and the wait for the device take.
+fn own_run(dev gpu.Device, js List[gpu.Job], nt int) ! Fail
+    if nt == 1 and dev.spirv() and env.get("AIL_LLM_OWN_TIME") != none
+        t0 := time.mono_ns()
+        p := dev.submit_chunks([js], 0) else err
+            return hyb_fail(err)
+        t1 := time.mono_ns()
+        dev.wait_prepared(p, 0) else err
+            return hyb_fail(err)
+        io.eprint("step at {t0 / 1000} us: {js.len()} jobs launched in {(t1 - t0) / 1000} us, waited for {(time.mono_ns() - t1) / 1000} us")
+        return
+    n := if not dev.spirv() then 4 + nt / 32 elif nv_on(dev) then 1 + nt / 512 else 1 + nt / 32
+    k := js.len()
+    dev.run_chunks_with(
+        [js[i * k / n..(i + 1) * k / n] for i in 0..n],
+        if nt == 1 then gpu.ENC_SPIN else 0,
+    ) else err
+        return hyb_fail(err)
+
+## Runs the steps `all` one after the other without the host between them.
+fn own_chain(dev gpu.Device, all List[List[gpu.Job]]) ! Fail
+    t0 := time.mono_ns()
+    dev.run_chunks_with(all, 0) else err
+        return hyb_fail(err)
+    if env.get("AIL_LLM_OWN_TIME") != none
+        io.eprint("{all.len()} steps at {t0 / 1000} us: {all[0].len()} jobs each, {(time.mono_ns() - t0) / 1000} us")
+
+## The jobs `a`, made for position `OWN_AT`, for any position, which they read from `posb`; `b` are the same made for the next
+## position. None when a job differs in more than that position.
+fn own_anywhere(
+    dev gpu.Device,
+    a List[gpu.Job],
+    b List[gpu.Job],
+    posb gpu.Buffer,
+) List[gpu.Job]? ! Fail
+    if own_places(a, b) == none
+        return none
+    mut slots := Map[int, int]()
+    mut vals := List[int]()
+    for j in a
         if j.consts.contains(OWN_AT)
             for v in j.consts
                 if v != OWN_AT and not slots.contains(v)
@@ -168,3 +233,29 @@ OWN_TEST_MSL := """
 
 fn for_three(a int, b int, c int) float
     ((a * 3 + b) * 3 + c).to_float()
+
+## A step's jobs kept on CUDA and Vulkan are those made for its position.
+@needs(fs) @test fn a_step_is_kept_for_any_position()
+    dev := gpu.open() else return
+    if not dev.spirv()
+        return
+    lib := dev.library(OWN_TEST_MSL) else err
+        unreachable("{err}")
+    p := lib.pipeline(dev, "own_test") else err
+        unreachable("{err}")
+    x := hyb_zeros(dev, 8)?
+    jobs := |pos int| [
+        gpu.Job(p: p, bufs: [x], consts: [3, pos, 4], n: 4),
+        gpu.Job(p: p, bufs: [x], consts: [1, 0, 4], n: 4, offs: [0]),
+    ]
+    a := own_ahead(dev, "TEST")?
+    for pos in [5, 7, 2]
+        js := own_kept(a, 64, pos, jobs) else unreachable("the jobs have a form for any position")
+        assert_eq([j.consts for j in js], [[3, pos, 4], [1, 0, 4]])
+        own_run(dev, js, 1)?
+    assert_eq(a.at, [0])
+    assert(x.read_f32(4) == [for_three(5, 7, 2) for _i in 0..4], "{x.read_f32(4)}")
+    assert(
+        own_kept(a, 128, 3, |pos int| [gpu.Job(p: p, bufs: [x], consts: [pos + 1], n: 4)]) == none,
+    )
+    assert(not a.keep)

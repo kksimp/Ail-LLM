@@ -1,0 +1,2498 @@
+# The kernels of gnv.ail: a decode step of the dense families on NVIDIA cards, in Metal's language as std.gpu.msl
+# translates it for CUDA and Vulkan.
+#
+# The weights' layout (`GNV_PACK_MSL` makes it from the file's blocks): groups of four rows, units of 16 columns. Of a
+# matrix with `ng` groups and `nh` units a row, by format:
+# - Q4_K: 8 words a (group, unit), two a row, a weight's four bits at nibble i; then 4 words a (group, block of 256): the
+#   four rows' half-precision scales and the four of the minimums; then a word a (group, 32 columns): the low 24 bits four
+#   six-bit scales, the high 8 the start of four six-bit minimums, whose other 16 bits are in the halfwords after them;
+# - Q6_K: 12 words a (group, unit), three a row, five weights of six bits in each and two bits of the sixteenth on top; then
+#   a word a (group, unit): the rows' scales, a byte each; then 2 words a (group, block): the rows' halves;
+# - Q5_K: Q4_K's, then 2 words a (group, unit): the fifth bits, a halfword a row;
+# - Q8_0: 16 words a (group, unit), four a row, the bytes plus 128; then 2 words a (group, 32 columns): the rows' halves. The
+#   formats with one scale for 32 weights and no minimum come to this layout too;
+# - 10 for Q4_0, 11 for IQ4_NL and IQ4_XS: 8 words a (group, unit) as Q4_K's, then the rows' halves as Q8_0's;
+# - 9, for the others with small integers: Q8_0's bytes, then 4 words a (group, unit): the rows' scales and their minimums, halves;
+# - 16, for F16, BF16 and F32: 32 words a (group, unit), eight a row, halves.
+# So a weight's bits land in a float's mantissa with one shift and one mask, and a SIMD group reads a row of the matrix in
+# whole lines of the card's memory.
+
+GNV_HEAD_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    static inline float nv_h(ushort u) \{ return float(as_type<half>(u)); }
+
+    // The sixteen values of IQ4_NL and IQ4_XS, a byte each in four words.
+    static inline int nv_iq4(uint z) \{
+        uint k = z >> 2;
+        uint b = k == 0u ? 0xBFAD9881u : (k == 1u ? 0xF6EADDCFu : (k == 2u ? 0x26190D01u : 0x71594535u));
+        return int(b << (24u - 8u * (z & 3u))) >> 24;
+    }
+    // an attention score under its soft cap
+    // with NV_QKA the weights of q's and k's norms come after the rotation, which leaves the length as it is
+    #ifndef NV_QKA
+    #define NV_QKA 0
+    #endif
+    // a head's sink: one more score `s`, of no value, beside the score `m` the sums start with
+    #ifndef NV_SINK
+    #define NV_SINK 0
+    #endif
+    #define NV_SINKS(s, m, sum, n, o) \{ \\
+            float sk = s; \\
+            float mx = max(m, sk); \\
+            float e0 = exp(m - mx); \\
+            sum = e0 + exp(sk - mx); \\
+            m = mx; \\
+            for (int i = 0; i < n; i++) o[i] = o[i] * e0; \\
+        }
+    #ifdef NV_CAP
+    #define NV_SOFT(x) (NV_CAP * tanh((x) / NV_CAP))
+    #else
+    #define NV_SOFT(x) (x)
+    #endif
+    // a plain feed-forward's activation (`std_act`): SiLU, GELU in its tanh form, ReLU squared, GELU in its erf form (from a
+    // Chebyshev fit, within 1.2e-7), ReLU
+    // a gated feed-forward's: the gate `g` by SiLU, by GELU (1) or gpt-oss's clamped form (5), times the up `u`
+    static inline float nv_gluf(int act, float g, float u) \{
+        if (act == 0) return g / (1.0f + exp(-g)) * u;
+        if (act == 1) return 0.5f * g * (1.0f + tanh(0.79788456f * g * (1.0f + 0.044715f * g * g))) * u;
+        float c = min(g, 7.0f);
+        return c / (1.0f + exp(-1.702f * c)) * (clamp(u, -7.0f, 7.0f) + 1.0f);
+    }
+    static inline float nv_actf(int act, float v) \{
+        if (act == 0) return v / (1.0f + exp(-v));
+        if (act == 1) return 0.5f * v * (1.0f + tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
+        float y = max(v, 0.0f);
+        if (act == 2) return y * y;
+        if (act == 4) return y;
+        float x = 0.70710678f * v;
+        float z = fabs(x);
+        float t = 1.0f / (1.0f + 0.5f * z);
+        float p = -1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f + t * (0.27886807f
+            + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f))))))));
+        float r = 1.0f - t * exp(-z * z + p);
+        return 0.5f * v * (1.0f + (x < 0.0f ? -r : r));
+    }
+    #define NV4(a, r) (r == 0 ? a.x : (r == 1 ? a.y : (r == 2 ? a.z : a.w)))
+"""
+
+GNV_PACK_MSL := """
+    // Thread i a (group, unit) from group g0 of a matrix at byte `off` of w on, whose rows start at q: row r of every `ph`
+    // rows is the file's row perm[r] of them (ph 0: the file's order).
+    #define NV_ARGS device const uchar *q [[buffer(0)]], device const int *perm [[buffer(1)]], device uchar *wb [[buffer(2)]], \\
+        constant uint &cols [[buffer(3)]], constant uint &ng [[buffer(4)]], constant uint &g0 [[buffer(5)]], constant uint &off [[buffer(6)]], \\
+        constant uint &ph [[buffer(7)]], uint i0 [[thread_position_in_grid]]
+
+    static inline uint nv_row(device const int *perm, uint ph, uint r) \{
+        return ph == 0u ? r : r / ph * ph + uint(perm[r % ph]);
+    }
+
+    // A block's bytes: Q4_K's, or Q5_K's, which has the fifth bits before the others.
+    #ifndef NV_BB
+    #define NV_BB 144
+    #endif
+    kernel void nv_pack4(NV_ARGS) \{
+        uint nh = cols / 16u;
+        uint nb = cols / 256u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        uint b = u >> 4;
+        uint s = (u >> 1) & 7u;
+        device uint *w = (device uint *)(wb + long(off));
+        device uint *dp = w + long(ng * nh) * 8 + long(gr * nb + b) * 4;
+        long at = long(gr) * long(nb * 8u) + long(u >> 1);
+        device uint *sp = w + long(ng * nh) * 8 + long(ng * nb) * 4;
+        device ushort *tp = (device ushort *)(sp + long(ng * nb) * 8);
+        uint sc = 0u;
+        uint mi = 0u;
+        uint dd[4];
+        for (int t = 0; t < 4; t++) dd[t] = 0u;
+    #if NV_BB == 176
+        device uint *hw = w + long(ng * nh) * 8 + long(ng * nb) * 16 + long(i) * 2;
+        uint hp[2];
+        hp[0] = 0u;
+        hp[1] = 0u;
+    #endif
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(nb * uint(NV_BB)) + long(b) * NV_BB;
+            // 64 weights share 32 bytes: the first 32 in the low nibbles, the others in the high ones
+            device const uchar *qp = bp + uint(NV_BB - 128) + 32u * (s >> 1) + 16u * (u & 1u);
+            uint hi = 4u * (s & 1u);
+            for (uint t = 0; t < 2u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 8u; m++) v |= ((uint(qp[8u * t + m]) >> hi) & 15u) << (4u * m);
+                w[long(i) * 8 + long(2u * r + t)] = v;
+            }
+    #if NV_BB == 176
+            uint z = 0u;
+            for (uint m = 0; m < 16u; m++) z |= ((uint(bp[16u + 16u * (u & 1u) + m]) >> s) & 1u) << m;
+            hp[r >> 1] |= z << (16u * (r & 1u));
+    #endif
+            uint j = s & 3u;
+            uint ls;
+            uint lm;
+            if (s < 4u) \{
+                ls = uint(bp[4u + j]) & 63u;
+                lm = uint(bp[8u + j]) & 63u;
+            } else \{
+                ls = (uint(bp[12u + j]) & 15u) | ((uint(bp[4u + j]) >> 6) << 4);
+                lm = (uint(bp[12u + j]) >> 4) | ((uint(bp[8u + j]) >> 6) << 4);
+            }
+            sc |= ls << (6u * r);
+            mi |= lm << (6u * r);
+            dd[r >> 1] |= (uint(bp[0]) | (uint(bp[1]) << 8)) << (16u * (r & 1u));
+            dd[2u + (r >> 1)] |= (uint(bp[2]) | (uint(bp[3]) << 8)) << (16u * (r & 1u));
+        }
+    #if NV_BB == 176
+        hw[0] = hp[0];
+        hw[1] = hp[1];
+    #endif
+        if ((u & 1u) == 0u) \{
+            sp[at] = sc | (mi << 24);
+            tp[at] = ushort(mi >> 8);
+        }
+        if ((u & 15u) == 0u)
+            for (int t = 0; t < 4; t++) dp[t] = dd[t];
+    }
+
+    kernel void nv_pack6(NV_ARGS) \{
+        uint nh = cols / 16u;
+        uint nb = cols / 256u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        uint b = u >> 4;
+        uint n = (u >> 3) & 1u;
+        uint k = (u >> 1) & 3u;
+        uint l0 = (u & 1u) * 16u;
+        device uint *w = (device uint *)(wb + long(off));
+        device uint *wp = w + long(i) * 12;
+        device uint *dp = w + long(ng * nh) * 13 + long(gr * nb + b) * 2;
+        uint sc = 0u;
+        uint dd[2];
+        dd[0] = 0u;
+        dd[1] = 0u;
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(nb * 210u) + long(b) * 210;
+            uint v[3];
+            for (int t = 0; t < 3; t++) v[t] = 0u;
+            for (uint m = 0; m < 16u; m++) \{
+                uint lo = (uint(bp[64u * n + 32u * (k & 1u) + l0 + m]) >> (4u * (k >> 1))) & 15u;
+                uint hi = (uint(bp[128u + 32u * n + l0 + m]) >> (2u * k)) & 3u;
+                uint z = lo | (hi << 4);
+                if (m < 15u) \{
+                    v[m / 5u] |= z << (6u * (m % 5u));
+                } else \{
+                    v[0] |= (z & 3u) << 30;
+                    v[1] |= ((z >> 2) & 3u) << 30;
+                    v[2] |= (z >> 4) << 30;
+                }
+            }
+            for (uint t = 0; t < 3u; t++) wp[3u * r + t] = v[t];
+            sc |= uint(bp[192u + 8u * n + 2u * k + (u & 1u)]) << (8u * r);
+            dd[r >> 1] |= (uint(bp[208]) | (uint(bp[209]) << 8)) << (16u * (r & 1u));
+        }
+        w[long(ng * nh) * 12 + long(i)] = sc;
+        if ((u & 15u) == 0u) \{
+            dp[0] = dd[0];
+            dp[1] = dd[1];
+        }
+    }
+
+    kernel void nv_pack8(NV_ARGS) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device uint *w = (device uint *)(wb + long(off));
+        device uint *dp = w + long(ng * nh) * 16 + long(i >> 1) * 2;
+        uint dd[2];
+        dd[0] = 0u;
+        dd[1] = 0u;
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(nh * 17u) + long(u >> 1) * 34;
+            for (uint t = 0; t < 4u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 4u; m++) v |= uint(bp[2u + 16u * (u & 1u) + 4u * t + m]) << (8u * m);
+                w[long(i) * 16 + long(4u * r + t)] = v ^ 0x80808080u;
+            }
+            dd[r >> 1] |= (uint(bp[0]) | (uint(bp[1]) << 8)) << (16u * (r & 1u));
+        }
+        if ((u & 1u) == 0u) \{
+            dp[0] = dd[0];
+            dp[1] = dd[1];
+        }
+    }
+"""
+
+# The formats with one scale for 32 weights and no minimum, repacked as Q8_0 (GNV_PACK_MSL's layout), or those of four bits but MXFP4
+# as they are (10 and 11, `nv_pack4as`): every weight is a small
+# integer times a half. NV_SRC is the file's format: 40 Q4_0, 50 Q5_0, 42 IQ4_NL, 43 IQ4_XS, 48 MXFP4, 3 Q3_K, whose six-bit
+# scales of 16 weights go into the integers. The results are the file's weights, but IQ4_XS's
+# scale is the nearest half to a product of a half and six bits.
+GNV_PACK_AS8_MSL := """
+    // The sixteen values four bits stand for, a byte each in four words.
+    #if NV_SRC == 48
+    #define NV_T(k) (k == 0u ? 0x03020100u : (k == 1u ? 0x0C080604u : (k == 2u ? 0xFDFEFF00u : 0xF4F8FAFCu)))
+    #else
+    #define NV_T(k) (k == 0u ? 0xBFAD9881u : (k == 1u ? 0xF6EADDCFu : (k == 2u ? 0x26190D01u : 0x71594535u)))
+    #endif
+    static inline int nv_table(uint z) \{
+        uint k = z >> 2;
+        return int(NV_T(k) << (24u - 8u * (z & 3u))) >> 24;
+    }
+
+    // The half before the 32 weights of unit u (16 columns) in the row at bp, and weight m of the unit.
+    static inline uint nv_scale(device const uchar *bp, uint u) \{
+    #if NV_SRC == 43
+        device const uchar *b = bp + long(u >> 4) * 136;
+        uint ib = (u >> 1) & 7u;
+        uint ls = ((uint(b[4u + ib / 2u]) >> (4u * (ib & 1u))) & 15u)
+            | ((((uint(b[2]) | (uint(b[3]) << 8)) >> (2u * ib)) & 3u) << 4);
+        float d = nv_h(ushort(uint(b[0]) | (uint(b[1]) << 8)));
+        return uint(as_type<ushort>(half(d * float(int(ls) - 32))));
+    #elif NV_SRC == 3
+        device const uchar *b = bp + long(u >> 4) * 110 + 108;
+        // negative, as its weights are: -32 times -4 is 128, and a byte holds -128
+        return (uint(b[0]) | (uint(b[1]) << 8)) ^ 0x8000u;
+    #elif NV_SRC == 48
+        return uint(as_type<ushort>(half(exp2(float(int(bp[long(u >> 1) * 17]) - 128)))));
+    #else
+        device const uchar *b = bp + long(u >> 1) * (NV_SRC == 50 ? 22 : 18);
+        return uint(b[0]) | (uint(b[1]) << 8);
+    #endif
+    }
+
+    static inline int nv_weight(device const uchar *bp, uint u, uint m) \{
+    #if NV_SRC == 3
+        device const uchar *b = bp + long(u >> 4) * 110;
+        uint g = u & 15u;
+        uint j = g * 16u + m;
+        int q = int((uint(b[32u + 32u * (j >> 7) + (j & 31u)]) >> (2u * ((j >> 5) & 3u))) & 3u);
+        q -= ((uint(b[j & 31u]) >> (j >> 5)) & 1u) != 0u ? 0 : 4;
+        uint ls = ((uint(b[96u + (g & 7u)]) >> (4u * (g >> 3))) & 15u) | (((uint(b[104u + (g & 3u)]) >> (2u * (g >> 2))) & 3u) << 4);
+        return q * (32 - int(ls));
+    #else
+        uint hi = 4u * (u & 1u);
+    #if NV_SRC == 43
+        uint z = (uint(bp[long(u >> 4) * 136 + long(8u + 16u * ((u >> 1) & 7u) + m)]) >> hi) & 15u;
+        return nv_table(z);
+    #elif NV_SRC == 42
+        return nv_table((uint(bp[long(u >> 1) * 18 + long(2u + m)]) >> hi) & 15u);
+    #elif NV_SRC == 48
+        return nv_table((uint(bp[long(u >> 1) * 17 + long(1u + m)]) >> hi) & 15u);
+    #elif NV_SRC == 50
+        device const uchar *b = bp + long(u >> 1) * 22;
+        uint j = 16u * (u & 1u) + m;
+        return int(((uint(b[6u + m]) >> hi) & 15u) | (((uint(b[2u + (j >> 3)]) >> (j & 7u)) & 1u) << 4)) - 16;
+    #else
+        return int((uint(bp[long(u >> 1) * 18 + long(2u + m)]) >> hi) & 15u) - 8;
+    #endif
+    #endif
+    }
+
+    #if NV_SRC == 40 || NV_SRC == 42 || NV_SRC == 43
+    // The file's four bits of weight m of unit u.
+    static inline uint nv_code(device const uchar *bp, uint u, uint m) \{
+    #if NV_SRC == 43
+        uint b = uint(bp[long(u >> 4) * 136 + long(8u + 16u * ((u >> 1) & 7u) + m)]);
+    #else
+        uint b = uint(bp[long(u >> 1) * 18 + long(2u + m)]);
+    #endif
+        return (b >> (4u * (u & 1u))) & 15u;
+    }
+
+    kernel void nv_pack4as(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device uint *w = (device uint *)(wb + long(off));
+        device uint *dp = w + long(ng * nh) * 8 + long(i >> 1) * 2;
+        uint dd[2];
+        dd[0] = 0u;
+        dd[1] = 0u;
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb);
+            for (uint t = 0; t < 2u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 8u; m++) v |= nv_code(bp, u, 8u * t + m) << (4u * m);
+                w[long(i) * 8 + long(2u * r + t)] = v;
+            }
+            dd[r >> 1] |= nv_scale(bp, u) << (16u * (r & 1u));
+        }
+        if ((u & 1u) == 0u) \{
+            dp[0] = dd[0];
+            dp[1] = dd[1];
+        }
+    }
+    #endif
+
+    kernel void nv_pack8as(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device uint *w = (device uint *)(wb + long(off));
+        device uint *dp = w + long(ng * nh) * 16 + long(i >> 1) * 2;
+        uint dd[2];
+        dd[0] = 0u;
+        dd[1] = 0u;
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb);
+            for (uint t = 0; t < 4u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 4u; m++) v |= uint(nv_weight(bp, u, 4u * t + m) + 128) << (8u * m);
+                w[long(i) * 16 + long(4u * r + t)] = v;
+            }
+            dd[r >> 1] |= nv_scale(bp, u) << (16u * (r & 1u));
+        }
+        if ((u & 1u) == 0u) \{
+            dp[0] = dd[0];
+            dp[1] = dd[1];
+        }
+    }
+"""
+
+# The formats with a minimum but Q4_K and Q5_K, and those of 16 bits, in the layouts 9 and 16. NV_SRC: 2 Q2_K, 41 Q4_1, 51 Q5_1;
+# 16 F16, 17 BF16, 32 F32; of the last two a weight is the nearest half, under 2^-14 with fewer bits. A scale or a minimum is the nearest half.
+GNV_PACK_AS9_MSL := """
+    #if NV_SRC == 16 || NV_SRC == 17 || NV_SRC == 32
+    kernel void nv_pack16(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device ushort *w = (device ushort *)(wb + long(off)) + long(i) * 64;
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *row = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb);
+    #if NV_SRC == 32
+            device const float *bp = (device const float *)row + long(u) * 16;
+    #else
+            device const ushort *bp = (device const ushort *)row + long(u) * 16;
+    #endif
+            for (uint m = 0; m < 16u; m++) \{
+    #if NV_SRC == 32
+                w[16u * r + m] = as_type<ushort>(half(bp[m]));
+    #elif NV_SRC == 17
+                w[16u * r + m] = as_type<ushort>(half(as_type<float>(uint(bp[m]) << 16)));
+    #else
+                w[16u * r + m] = bp[m];
+    #endif
+            }
+        }
+    }
+    #else
+    static inline uint nv_u16(device const uchar *b) \{ return uint(b[0]) | (uint(b[1]) << 8); }
+    static inline uint nv_half(float v) \{ return uint(as_type<ushort>(half(v))); }
+
+    // The scale (low half) and the minimum of the 16 weights of unit u in the row at bp, and weight m of them.
+    static inline uint nv_two(device const uchar *bp, uint u) \{
+    #if NV_SRC == 2
+        device const uchar *b = bp + long(u >> 4) * 84;
+        uint z = uint(b[u & 15u]);
+        return nv_half(nv_h(ushort(nv_u16(b + 80))) * float(z & 15u)) | (nv_half(nv_h(ushort(nv_u16(b + 82))) * -float(z >> 4)) << 16);
+    #else
+        device const uchar *b = bp + long(u >> 1) * (NV_SRC == 51 ? 24 : 20);
+        return nv_u16(b) | (nv_u16(b + 2) << 16);
+    #endif
+    }
+
+    static inline uint nv_weight(device const uchar *bp, uint u, uint m) \{
+    #if NV_SRC == 2
+        uint j = (u & 15u) * 16u + m;
+        return (uint(bp[long(u >> 4) * 84 + long(16u + 32u * (j >> 7) + (j & 31u))]) >> (2u * ((j >> 5) & 3u))) & 3u;
+    #elif NV_SRC == 51
+        device const uchar *b = bp + long(u >> 1) * 24;
+        uint j = 16u * (u & 1u) + m;
+        return ((uint(b[8u + m]) >> (4u * (u & 1u))) & 15u) | (((uint(b[4u + (j >> 3)]) >> (j & 7u)) & 1u) << 4);
+    #else
+        return (uint(bp[long(u >> 1) * 20 + long(4u + m)]) >> (4u * (u & 1u))) & 15u;
+    #endif
+    }
+
+    kernel void nv_pack9(NV_ARGS, constant uint &rb [[buffer(8)]]) \{
+        uint nh = cols / 16u;
+        uint i = i0 + g0 * nh;
+        uint gr = i / nh;
+        uint u = i % nh;
+        device uint *w = (device uint *)(wb + long(off));
+        device ushort *dp = (device ushort *)(w + long(ng * nh) * 16 + long(i) * 4);
+        for (uint r = 0; r < 4u; r++) \{
+            device const uchar *bp = q + long(nv_row(perm, ph, (gr - g0) * 4u + r)) * long(rb);
+            for (uint t = 0; t < 4u; t++) \{
+                uint v = 0u;
+                for (uint m = 0; m < 4u; m++) v |= (nv_weight(bp, u, 4u * t + m) + 128u) << (8u * m);
+                w[long(i) * 16 + long(4u * r + t)] = v;
+            }
+            uint d = nv_two(bp, u);
+            dp[r] = ushort(d & 65535u);
+            dp[4u + r] = ushort(d >> 16);
+        }
+    }
+    #endif
+"""
+
+# One weight, for the embedding rows and the tests: row r, column c of a matrix of `ng` groups at w.
+GNV_AT_MSL := """
+    static inline float nv_at(device const uchar *wb, int fmt, uint ng, uint cols, uint r, uint c) \{
+        device const uint *w = (device const uint *)wb;
+        uint nh = cols / 16u;
+        uint nb = cols / 256u;
+        uint gr = r >> 2;
+        uint e = r & 3u;
+        uint u = c >> 4;
+        uint m = c & 15u;
+        long i = long(gr) * long(nh) + long(u);
+        long all = long(ng) * long(nh);
+        if (fmt == 16) return nv_h(((device const ushort *)w)[i * 64 + long(16u * e + m)]);
+        if (fmt == 4 || fmt == 5) \{
+            uint z = (w[i * 8 + long(2u * e + (m >> 3))] >> (4u * (m & 7u))) & 15u;
+            device const uint *dp = w + all * 8 + long(gr * nb + (u >> 4)) * 4;
+            long at = long(gr) * long(nb * 8u) + long(u >> 1);
+            device const uint *sp = w + all * 8 + long(ng * nb) * 4;
+            device const ushort *tp = (device const ushort *)(sp + long(ng * nb) * 8);
+            uint s = sp[at];
+            uint t = (s >> 24) | (uint(tp[at]) << 8);
+            float d = nv_h(ushort((dp[e >> 1] >> (16u * (e & 1u))) & 65535u));
+            float n = nv_h(ushort((dp[2u + (e >> 1)] >> (16u * (e & 1u))) & 65535u));
+            if (fmt == 5) z |= ((w[all * 8 + long(ng * nb) * 16 + i * 2 + long(e >> 1)] >> (16u * (e & 1u) + m)) & 1u) << 4;
+            return d * float((s >> (6u * e)) & 63u) * float(z) - n * float((t >> (6u * e)) & 63u);
+        }
+        if (fmt == 10 || fmt == 11) \{
+            uint z = (w[i * 8 + long(2u * e + (m >> 3))] >> (4u * (m & 7u))) & 15u;
+            uint d = w[all * 8 + (i >> 1) * 2 + long(e >> 1)];
+            return nv_h(ushort((d >> (16u * (e & 1u))) & 65535u)) * float(fmt == 10 ? int(z) - 8 : nv_iq4(z));
+        }
+        if (fmt == 6) \{
+            device const uint *v = w + i * 12 + long(3u * e);
+            uint z = m < 15u ? (v[m / 5u] >> (6u * (m % 5u))) & 63u : (v[0] >> 30) | ((v[1] >> 30) << 2) | ((v[2] >> 30) << 4);
+            int s = int(w[all * 12 + i] << (24u - 8u * e)) >> 24;
+            uint d = w[all * 13 + long(gr * nb + (u >> 4)) * 2 + long(e >> 1)];
+            return nv_h(ushort((d >> (16u * (e & 1u))) & 65535u)) * float(s) * float(int(z) - 32);
+        }
+        uint z = (w[i * 16 + long(4u * e + (m >> 2))] >> (8u * (m & 3u))) & 255u;
+        if (fmt == 9) \{
+            device const ushort *dp = (device const ushort *)(w + all * 16 + i * 4) + e;
+            return nv_h(dp[0]) * float(int(z) - 128) + nv_h(dp[4]);
+        }
+        uint d = w[all * 16 + (i >> 1) * 2 + long(e >> 1)];
+        return nv_h(ushort((d >> (16u * (e & 1u))) & 65535u)) * float(int(z) - 128);
+    }
+
+    // The embedding rows of the tokens at t, times `scale`: a thread a number.
+    kernel void nv_embed(device const uchar *w [[buffer(0)]], device const int *t [[buffer(1)]], device float *x [[buffer(2)]],
+        constant int &fmt [[buffer(3)]], constant uint &ng [[buffer(4)]], constant uint &cols [[buffer(5)]], constant int &scaleb [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        // a token that is none (scores that are no numbers) reads the last row, not past the matrix
+        x[i] = nv_at(w, fmt, ng, cols, min(uint(t[i / cols]), 4u * ng - 1u), i % cols) * as_type<float>(scaleb);
+    }
+"""
+
+# The products. NV_IN 1: of the RMS norm of x by the weights gw; NV_OUT 0: to out, 1: added to out, 3: act of it times gw, 2: act(part 0) times
+# part 1. NV_F4 to NV_F16: the formats among the parts. The source is `nv_mv_msl` (gnv.ail): this, a lane's walk for each format
+# the parts have, GNV_MV_END_MSL.
+GNV_MV_MSL := """
+    // A weight's bits at the top of the mantissa under the exponent of 1 (`one`, a constant of the job: a literal would be
+    // moved to a register again for every weight) are 1 + q / 16 (Q4_K), 1 + q / 64 (Q6_K) or 1 + q / 256 (Q8_0).
+    #define NV_W(v, sh, mask, x) t = fma(as_type<float>(((v sh) & mask) | one), x, t);
+
+    // A walk sums NV_NP groups of four rows, so that they share its reads of x: with NV_OUT 2 (NV_PAIR) one of each part, `po`
+    // bytes apart; with NV_R8 two of one matrix, the second one `po` (0 or 1) groups on.
+    #ifndef NV_PAIR
+    #define NV_PAIR 0
+    #endif
+    #ifndef NV_R8
+    #define NV_R8 0
+    #endif
+    // with NV_MEAN the input's norm is a LayerNorm: the walk sums x's numbers too, and `bias` has the matrix times the norm's bias
+    // in it and after that the matrix times the norm's weights, which the mean is taken out by
+    #ifndef NV_MEAN
+    #define NV_MEAN 0
+    #endif
+    #ifndef NV_PLAIN
+    #define NV_PLAIN 0
+    #endif
+    #if NV_MEAN
+    #define NV_SS float2
+    #define NV_SUMS \\
+            float4 a4 = (x0 + x1) + (x2 + x3); \\
+            ss += float2((dot(x0, x0) + dot(x1, x1)) + (dot(x2, x2) + dot(x3, x3)), (a4.x + a4.y) + (a4.z + a4.w));
+    #else
+    #define NV_SS float
+    #define NV_SUMS ss += (dot(x0, x0) + dot(x1, x1)) + (dot(x2, x2) + dot(x3, x3));
+    #endif
+    #if NV_PAIR || NV_R8
+    #define NV_NP 2
+    #else
+    #define NV_NP 1
+    #endif
+    #if NV_PAIR
+    #define NV_PO(size, group) (uint(k) * (po / uint(size)))
+    #else
+    #define NV_PO(size, group) (uint(k) * po * (group))
+    #endif
+    #if NV_F11
+    #define NV_LP , threadgroup float2 *lut
+    #define NV_LA , lut
+    #else
+    #define NV_LP
+    #define NV_LA
+    #endif
+    #define NV_LANE uint po, device const uchar *wb, uint gr, uint ng, uint nh, device const float4 *x4, device const float4 *g4, uint one, uint lane, \\
+        thread float *p, thread NV_SS &ss NV_LP
+    #if NV_IN
+    #define NV_NEXT(u) \\
+            if (u < nh) \{ \\
+                y0 = x4[u * 4u]; \\
+                y1 = x4[u * 4u + 1u]; \\
+                y2 = x4[u * 4u + 2u]; \\
+                y3 = x4[u * 4u + 3u]; \\
+                h0 = g4[u * 4u]; \\
+                h1 = g4[u * 4u + 1u]; \\
+                h2 = g4[u * 4u + 2u]; \\
+                h3 = g4[u * 4u + 3u]; \\
+            }
+    #define NV_NORM \\
+            NV_SUMS \\
+            x0 = x0 * h0; \\
+            x1 = x1 * h1; \\
+            x2 = x2 * h2; \\
+            x3 = x3 * h3;
+    #elif NV_PP
+    #define NV_NEXT(u)
+    // with NV_PG each number is divided by that of its gate in gw
+    #ifdef NV_PG
+    #define NV_NORM \\
+            x0 = x0 / NV_PG(g4[u * 4u]); \\
+            x1 = x1 / NV_PG(g4[u * 4u + 1u]); \\
+            x2 = x2 / NV_PG(g4[u * 4u + 2u]); \\
+            x3 = x3 / NV_PG(g4[u * 4u + 3u]);
+    #else
+    #define NV_NORM
+    #endif
+    #else
+    #define NV_NEXT(u) \\
+            if (u < nh) \{ \\
+                y0 = x4[u * 4u]; \\
+                y1 = x4[u * 4u + 1u]; \\
+                y2 = x4[u * 4u + 2u]; \\
+                y3 = x4[u * 4u + 3u]; \\
+            }
+    #define NV_NORM
+    #endif
+    #if NV_PP
+    // x is the attention's NV_PP parts of each head of NV_PU units: sums by exp(score - m), then each part's m and weights' sum
+    #define NV_READ(u) \\
+            device const float2 *mt = (device const float2 *)(x4 + uint(NV_PP) * nh * 4u) + u / uint(NV_PU); \\
+            uint hs = nh / uint(NV_PU); \\
+            float2 pm[NV_PP]; \\
+            float top = -1e30f; \\
+            for (int z = 0; z < NV_PP; z++) \{ \\
+                pm[z] = mt[uint(z) * hs]; \\
+                top = max(top, pm[z].x); \\
+            } \\
+            float all = 0.0f; \\
+            float4 x0 = float4(0.0f); \\
+            float4 x1 = float4(0.0f); \\
+            float4 x2 = float4(0.0f); \\
+            float4 x3 = float4(0.0f); \\
+            for (int z = 0; z < NV_PP; z++) \{ \\
+                float f = exp(pm[z].x - top); \\
+                uint at = uint(z) * nh * 4u + u * 4u; \\
+                all += pm[z].y * f; \\
+                x0 += x4[at] * f; \\
+                x1 += x4[at + 1u] * f; \\
+                x2 += x4[at + 2u] * f; \\
+                x3 += x4[at + 3u] * f; \\
+            } \\
+            all = 1.0f / all; \\
+            x0 = x0 * all; \\
+            x1 = x1 * all; \\
+            x2 = x2 * all; \\
+            x3 = x3 * all;
+    #else
+    #define NV_READ(u) \\
+            float4 x0 = y0; \\
+            float4 x1 = y1; \\
+            float4 x2 = y2; \\
+            float4 x3 = y3;
+    #endif
+    // A unit's numbers, normed, and their sum. With NV_PRE those of the lane's next unit are on their way from memory
+    // meanwhile (NV_NEXT, as its weights are), so that a walk of few units waits for memory once; NV_NORM is before it, since
+    // it reads the norm's weights of this unit.
+    #ifndef NV_PRE
+    #define NV_PRE 1
+    #endif
+    #if NV_PRE
+    #define NV_LATER(x) x
+    #define NV_HERE(x)
+    #else
+    #define NV_LATER(x)
+    #define NV_HERE(x) x
+    #endif
+    #define NV_Y \\
+        float4 y0; \\
+        float4 y1; \\
+        float4 y2; \\
+        float4 y3; \\
+        float4 h0; \\
+        float4 h1; \\
+        float4 h2; \\
+        float4 h3;
+    #define NV_X(u) \\
+            NV_READ(u) \\
+            NV_NORM \\
+            NV_LATER(NV_NEXT((u + 32u))) \\
+            float4 c4 = (x0 + x1) + (x2 + x3); \\
+            float c = (c4.x + c4.y) + (c4.z + c4.w);
+
+    // A fifth bit: bit 22 of 1 + q / 32.
+    #define NV_W5(v, sh, hi, x) t = fma(as_type<float>((((v sh) & 0x3C0000u) | ((h5 hi) & 0x400000u)) | one), x, t);
+    // A lane's part of the sums of the four rows of group gr: every 32nd unit from `lane` on.
+"""
+
+# Q4_K's walk; with NV_HI Q5_K's, which has fifth bits. NV_LN: its name, NV_TOP: 16 or 32.
+GNV_LANE4_MSL := """
+    static inline void NV_LN(NV_LANE) \{
+        device const uint *w = (device const uint *)wb;
+        uint nb = nh >> 4;
+        device const uint4 *wg = (device const uint4 *)w + long(gr * nh) * 2;
+        device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 8) + long(gr * nb) * 2;
+        device const uint *sg = w + long(ng * nh) * 8 + long(ng * nb) * 4 + long(gr * nb) * 8;
+        device const ushort *tg = (device const ushort *)(w + long(ng * nh) * 8 + long(ng * nb) * 12) + long(gr * nb) * 8;
+    #if NV_HI
+        device const ushort4 *hg = (device const ushort4 *)(w + long(ng * nh) * 8 + long(ng * nb) * 16) + long(gr * nh);
+        ushort4 nh4[NV_NP];
+    #endif
+        uint4 na[NV_NP];
+        uint4 nb4[NV_NP];
+        ushort4 nd[NV_NP];
+        ushort4 nm[NV_NP];
+        uint ns[NV_NP];
+        uint nt[NV_NP];
+        NV_Y
+    #if NV_HI
+    #define NV_LOADH(u) nh4[k] = hg[NV_PO(8, nh) + u];
+    #else
+    #define NV_LOADH(u)
+    #endif
+    #define NV_LOAD4(u) \\
+            if (u < nh) \{ \\
+                for (int k = 0; k < NV_NP; k++) \{ \\
+                    na[k] = wg[NV_PO(16, nh * 2u) + u * 2u]; \\
+                    nb4[k] = wg[NV_PO(16, nh * 2u) + u * 2u + 1u]; \\
+                    nd[k] = dg[NV_PO(8, nb * 2u) + (u >> 4) * 2u]; \\
+                    nm[k] = dg[NV_PO(8, nb * 2u) + (u >> 4) * 2u + 1u]; \\
+                    ns[k] = sg[NV_PO(4, nb * 8u) + (u >> 1)]; \\
+                    nt[k] = uint(tg[NV_PO(2, nb * 8u) + (u >> 1)]); \\
+                    NV_LOADH(u) \\
+                } \\
+            }
+        NV_LATER(NV_LOAD4(lane))
+        NV_LATER(NV_NEXT(lane))
+        for (uint u = lane; u < nh; u += 32u) \{
+            NV_HERE(NV_LOAD4(u))
+            NV_HERE(NV_NEXT(u))
+    #if NV_HI
+            ushort4 ch[NV_NP];
+            for (int k = 0; k < NV_NP; k++) ch[k] = nh4[k];
+    #endif
+            uint4 ca[NV_NP];
+            uint4 cb[NV_NP];
+            ushort4 cd[NV_NP];
+            ushort4 cm[NV_NP];
+            uint cs[NV_NP];
+            uint ct[NV_NP];
+            for (int k = 0; k < NV_NP; k++) \{
+                ca[k] = na[k];
+                cb[k] = nb4[k];
+                cd[k] = nd[k];
+                cm[k] = nm[k];
+                cs[k] = ns[k];
+                ct[k] = nt[k];
+            }
+            NV_LATER(NV_LOAD4((u + 32u)))
+            NV_X(u)
+            float c16 = c * -0.0625f;
+            for (int z = 0; z < 4 * NV_NP; z++) \{
+                int r = z % 4;
+                uint4 a = ca[z / 4];
+                uint4 b = cb[z / 4];
+                ushort4 dh = cd[z / 4];
+                ushort4 mh = cm[z / 4];
+                uint s = cs[z / 4];
+                uint m = (s >> 24) | (ct[z / 4] << 8);
+                uint v0 = r == 0 ? a.x : (r == 1 ? a.z : (r == 2 ? b.x : b.z));
+                uint v1 = r == 0 ? a.y : (r == 1 ? a.w : (r == 2 ? b.y : b.w));
+                float t = -c;
+    #if NV_HI
+                uint h5 = uint(NV4(ch[z / 4], r));
+                NV_W5(v0, << 18, << 22, x0.x)
+                NV_W5(v0, << 14, << 21, x0.y)
+                NV_W5(v0, << 10, << 20, x0.z)
+                NV_W5(v0, << 6, << 19, x0.w)
+                NV_W5(v0, << 2, << 18, x1.x)
+                NV_W5(v0, >> 2, << 17, x1.y)
+                NV_W5(v0, >> 6, << 16, x1.z)
+                NV_W5(v0, >> 10, << 15, x1.w)
+                NV_W5(v1, << 18, << 14, x2.x)
+                NV_W5(v1, << 14, << 13, x2.y)
+                NV_W5(v1, << 10, << 12, x2.z)
+                NV_W5(v1, << 6, << 11, x2.w)
+                NV_W5(v1, << 2, << 10, x3.x)
+                NV_W5(v1, >> 2, << 9, x3.y)
+                NV_W5(v1, >> 6, << 8, x3.z)
+                NV_W5(v1, >> 10, << 7, x3.w)
+    #else
+                NV_W(v0, << 19, 0x780000u, x0.x)
+                NV_W(v0, << 15, 0x780000u, x0.y)
+                NV_W(v0, << 11, 0x780000u, x0.z)
+                NV_W(v0, << 7, 0x780000u, x0.w)
+                NV_W(v0, << 3, 0x780000u, x1.x)
+                NV_W(v0, >> 1, 0x780000u, x1.y)
+                NV_W(v0, >> 5, 0x780000u, x1.z)
+                NV_W(v0, >> 9, 0x780000u, x1.w)
+                NV_W(v1, << 19, 0x780000u, x2.x)
+                NV_W(v1, << 15, 0x780000u, x2.y)
+                NV_W(v1, << 11, 0x780000u, x2.z)
+                NV_W(v1, << 7, 0x780000u, x2.w)
+                NV_W(v1, << 3, 0x780000u, x3.x)
+                NV_W(v1, >> 1, 0x780000u, x3.y)
+                NV_W(v1, >> 5, 0x780000u, x3.z)
+                NV_W(v1, >> 9, 0x780000u, x3.w)
+    #endif
+                float ds = nv_h(NV4(dh, r)) * float((s >> uint(6 * r)) & 63u) * NV_TOP;
+                float ms = nv_h(NV4(mh, r)) * float((m >> uint(6 * r)) & 63u) * 16.0f;
+                p[z] = fma(ds, t, fma(ms, c16, p[z]));
+            }
+        }
+    }
+    #undef NV_LOAD4
+    #undef NV_LOADH
+"""
+
+GNV_LANE6_MSL := """
+    #if NV_F6
+    static inline void nv_lane6(NV_LANE) \{
+        device const uint *w = (device const uint *)wb;
+        device const uint4 *wg = (device const uint4 *)w + long(gr * nh) * 3;
+        device const uint *sg = w + long(ng * nh) * 12 + long(gr * nh);
+        device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 13) + long(gr * (nh >> 4));
+        uint4 na[NV_NP];
+        uint4 nb[NV_NP];
+        uint4 nc[NV_NP];
+        uint ns[NV_NP];
+        ushort4 nd[NV_NP];
+        NV_Y
+    #define NV_LOAD6(u) \\
+            if (u < nh) \{ \\
+                for (int k = 0; k < NV_NP; k++) \{ \\
+                    na[k] = wg[NV_PO(16, nh * 3u) + u * 3u]; \\
+                    nb[k] = wg[NV_PO(16, nh * 3u) + u * 3u + 1u]; \\
+                    nc[k] = wg[NV_PO(16, nh * 3u) + u * 3u + 2u]; \\
+                    ns[k] = sg[NV_PO(4, nh) + u]; \\
+                    nd[k] = dg[NV_PO(8, nh >> 4) + (u >> 4)]; \\
+                } \\
+            }
+        NV_LATER(NV_LOAD6(lane))
+        NV_LATER(NV_NEXT(lane))
+        for (uint u = lane; u < nh; u += 32u) \{
+            NV_HERE(NV_LOAD6(u))
+            NV_HERE(NV_NEXT(u))
+            uint4 ca[NV_NP];
+            uint4 cb[NV_NP];
+            uint4 cc[NV_NP];
+            uint cs[NV_NP];
+            ushort4 cd[NV_NP];
+            for (int k = 0; k < NV_NP; k++) \{
+                ca[k] = na[k];
+                cb[k] = nb[k];
+                cc[k] = nc[k];
+                cs[k] = ns[k];
+                cd[k] = nd[k];
+            }
+            NV_LATER(NV_LOAD6((u + 32u)))
+            NV_X(u)
+            c = c * -1.5f;
+            for (int z = 0; z < 4 * NV_NP; z++) \{
+                int r = z % 4;
+                uint4 a = ca[z / 4];
+                uint4 b = cb[z / 4];
+                uint4 d = cc[z / 4];
+                uint s = cs[z / 4];
+                ushort4 dh = cd[z / 4];
+                uint v0 = r == 0 ? a.x : (r == 1 ? a.w : (r == 2 ? b.z : d.y));
+                uint v1 = r == 0 ? a.y : (r == 1 ? b.x : (r == 2 ? b.w : d.z));
+                uint v2 = r == 0 ? a.z : (r == 1 ? b.y : (r == 2 ? d.x : d.w));
+                float t = c;
+                NV_W(v0, << 17, 0x7E0000u, x0.x)
+                NV_W(v0, << 11, 0x7E0000u, x0.y)
+                NV_W(v0, << 5, 0x7E0000u, x0.z)
+                NV_W(v0, >> 1, 0x7E0000u, x0.w)
+                NV_W(v0, >> 7, 0x7E0000u, x1.x)
+                NV_W(v1, << 17, 0x7E0000u, x1.y)
+                NV_W(v1, << 11, 0x7E0000u, x1.z)
+                NV_W(v1, << 5, 0x7E0000u, x1.w)
+                NV_W(v1, >> 1, 0x7E0000u, x2.x)
+                NV_W(v1, >> 7, 0x7E0000u, x2.y)
+                NV_W(v2, << 17, 0x7E0000u, x2.z)
+                NV_W(v2, << 11, 0x7E0000u, x2.w)
+                NV_W(v2, << 5, 0x7E0000u, x3.x)
+                NV_W(v2, >> 1, 0x7E0000u, x3.y)
+                NV_W(v2, >> 7, 0x7E0000u, x3.z)
+                float f = as_type<float>((((v0 >> 13) & 0x60000u) | one) | ((v1 >> 11) & 0x180000u) | ((v2 >> 9) & 0x600000u));
+                t = fma(f, x3.w, t);
+                int si = int(s << (24u - 8u * uint(r))) >> 24;
+                p[z] = fma(nv_h(NV4(dh, r)) * float(si) * 64.0f, t, p[z]);
+            }
+        }
+    }
+    #endif
+
+    #if NV_F16
+    static inline void nv_lane16(NV_LANE) \{
+        device const half4 *wg = (device const half4 *)wb + long(gr * nh) * 16;
+        half4 nv[16 * NV_NP];
+        NV_Y
+    #define NV_LOAD16(u) \\
+            if (u < nh) \{ \\
+                for (int k = 0; k < NV_NP; k++) \\
+                    for (int r = 0; r < 16; r++) nv[16 * k + r] = wg[NV_PO(8, nh * 16u) + u * 16u + uint(r)]; \\
+            }
+        NV_LATER(NV_LOAD16(lane))
+        NV_LATER(NV_NEXT(lane))
+        for (uint u = lane; u < nh; u += 32u) \{
+            NV_HERE(NV_LOAD16(u))
+            NV_HERE(NV_NEXT(u))
+            half4 cv[16 * NV_NP];
+            for (int r = 0; r < 16 * NV_NP; r++) cv[r] = nv[r];
+            NV_LATER(NV_LOAD16((u + 32u)))
+            NV_X(u)
+            for (int z = 0; z < 4 * NV_NP; z++)
+                p[z] += (dot(float4(cv[4 * z]), x0) + dot(float4(cv[4 * z + 1]), x1)) + (dot(float4(cv[4 * z + 2]), x2) + dot(float4(cv[4 * z + 3]), x3));
+        }
+    }
+    #endif
+"""
+
+# Q8_0's walk; with NV_HI that of the layout 9, whose scales are for 16 columns and which has minimums.
+GNV_LANE8_MSL := """
+    static inline void NV_LN(NV_LANE) \{
+        device const uint *w = (device const uint *)wb;
+        device const uint4 *wg = (device const uint4 *)w + long(gr * nh) * 4;
+    #if NV_HI
+        device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 16) + long(gr * nh) * 2;
+        ushort4 nm[NV_NP];
+    #define NV_LOADD(u) \\
+                    nd[k] = dg[NV_PO(8, nh * 2u) + u * 2u]; \\
+                    nm[k] = dg[NV_PO(8, nh * 2u) + u * 2u + 1u];
+    #else
+        device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 16) + long(gr * (nh >> 1));
+    #define NV_LOADD(u) nd[k] = dg[NV_PO(8, nh >> 1) + (u >> 1)];
+    #endif
+        uint4 nv[4 * NV_NP];
+        ushort4 nd[NV_NP];
+        NV_Y
+    #define NV_LOAD8(u) \\
+            if (u < nh) \{ \\
+                for (int k = 0; k < NV_NP; k++) \{ \\
+                    for (int r = 0; r < 4; r++) nv[4 * k + r] = wg[NV_PO(16, nh * 4u) + u * 4u + uint(r)]; \\
+                    NV_LOADD(u) \\
+                } \\
+            }
+        NV_LATER(NV_LOAD8(lane))
+        NV_LATER(NV_NEXT(lane))
+        for (uint u = lane; u < nh; u += 32u) \{
+            NV_HERE(NV_LOAD8(u))
+            NV_HERE(NV_NEXT(u))
+            ushort4 cd[NV_NP];
+            uint4 cv[4 * NV_NP];
+            for (int k = 0; k < NV_NP; k++) cd[k] = nd[k];
+    #if NV_HI
+            ushort4 cm[NV_NP];
+            for (int k = 0; k < NV_NP; k++) cm[k] = nm[k];
+    #endif
+            for (int r = 0; r < 4 * NV_NP; r++) cv[r] = nv[r];
+            NV_LATER(NV_LOAD8((u + 32u)))
+            NV_X(u)
+            float ca = c;
+            c = c * -1.5f;
+            for (int z = 0; z < 4 * NV_NP; z++) \{
+                int r = z % 4;
+                ushort4 dh = cd[z / 4];
+                uint4 v = cv[z];
+                float t = c;
+                NV_W(v.x, << 15, 0x7F8000u, x0.x)
+                NV_W(v.x, << 7, 0x7F8000u, x0.y)
+                NV_W(v.x, >> 1, 0x7F8000u, x0.z)
+                NV_W(v.x, >> 9, 0x7F8000u, x0.w)
+                NV_W(v.y, << 15, 0x7F8000u, x1.x)
+                NV_W(v.y, << 7, 0x7F8000u, x1.y)
+                NV_W(v.y, >> 1, 0x7F8000u, x1.z)
+                NV_W(v.y, >> 9, 0x7F8000u, x1.w)
+                NV_W(v.z, << 15, 0x7F8000u, x2.x)
+                NV_W(v.z, << 7, 0x7F8000u, x2.y)
+                NV_W(v.z, >> 1, 0x7F8000u, x2.z)
+                NV_W(v.z, >> 9, 0x7F8000u, x2.w)
+                NV_W(v.w, << 15, 0x7F8000u, x3.x)
+                NV_W(v.w, << 7, 0x7F8000u, x3.y)
+                NV_W(v.w, >> 1, 0x7F8000u, x3.z)
+                NV_W(v.w, >> 9, 0x7F8000u, x3.w)
+                p[z] = fma(nv_h(NV4(dh, r)) * 256.0f, t, p[z]);
+    #if NV_HI
+                p[z] = fma(nv_h(NV4(cm[z / 4], r)), ca, p[z]);
+    #endif
+            }
+        }
+    }
+    #undef NV_LOAD8
+    #undef NV_LOADD
+"""
+
+# The walk of four bits and one scale for 32 weights: Q4_0's, or with NV_HI those whose sixteen values are a table's (IQ4_NL,
+# IQ4_XS), looked up two at a time in threadgroup memory (`lut`, made by `nv_mv`).
+GNV_LANE10_MSL := """
+    static inline void NV_LN(NV_LANE) \{
+        device const uint *w = (device const uint *)wb;
+        device const uint4 *wg = (device const uint4 *)w + long(gr * nh) * 2;
+        device const ushort4 *dg = (device const ushort4 *)(w + long(ng * nh) * 8) + long(gr * (nh >> 1));
+        uint4 na[NV_NP];
+        uint4 nb4[NV_NP];
+        ushort4 nd[NV_NP];
+        NV_Y
+    #define NV_LOADT(u) \\
+            if (u < nh) \{ \\
+                for (int k = 0; k < NV_NP; k++) \{ \\
+                    na[k] = wg[NV_PO(16, nh * 2u) + u * 2u]; \\
+                    nb4[k] = wg[NV_PO(16, nh * 2u) + u * 2u + 1u]; \\
+                    nd[k] = dg[NV_PO(8, nh >> 1) + (u >> 1)]; \\
+                } \\
+            }
+        NV_LATER(NV_LOADT(lane))
+        NV_LATER(NV_NEXT(lane))
+        for (uint u = lane; u < nh; u += 32u) \{
+            NV_HERE(NV_LOADT(u))
+            NV_HERE(NV_NEXT(u))
+            uint4 ca[NV_NP];
+            uint4 cb[NV_NP];
+            ushort4 cd[NV_NP];
+            for (int k = 0; k < NV_NP; k++) \{
+                ca[k] = na[k];
+                cb[k] = nb4[k];
+                cd[k] = nd[k];
+            }
+            NV_LATER(NV_LOADT((u + 32u)))
+            NV_X(u)
+            for (int z = 0; z < 4 * NV_NP; z++) \{
+                int r = z % 4;
+                uint4 a = ca[z / 4];
+                uint4 b = cb[z / 4];
+                ushort4 dh = cd[z / 4];
+                uint v0 = r == 0 ? a.x : (r == 1 ? a.z : (r == 2 ? b.x : b.z));
+                uint v1 = r == 0 ? a.y : (r == 1 ? a.w : (r == 2 ? b.y : b.w));
+    #if NV_HI
+                float t = 0.0f;
+                float2 e;
+    #define NV_W2(i, xa, xb) e = lut[i]; t = fma(e.x, xa, t); t = fma(e.y, xb, t);
+                NV_W2(v0 & 255u, x0.x, x0.y)
+                NV_W2((v0 >> 8) & 255u, x0.z, x0.w)
+                NV_W2((v0 >> 16) & 255u, x1.x, x1.y)
+                NV_W2(v0 >> 24, x1.z, x1.w)
+                NV_W2(v1 & 255u, x2.x, x2.y)
+                NV_W2((v1 >> 8) & 255u, x2.z, x2.w)
+                NV_W2((v1 >> 16) & 255u, x3.x, x3.y)
+                NV_W2(v1 >> 24, x3.z, x3.w)
+                p[z] = fma(nv_h(NV4(dh, r)), t, p[z]);
+    #else
+                float t = c * -1.5f;
+                NV_W(v0, << 19, 0x780000u, x0.x)
+                NV_W(v0, << 15, 0x780000u, x0.y)
+                NV_W(v0, << 11, 0x780000u, x0.z)
+                NV_W(v0, << 7, 0x780000u, x0.w)
+                NV_W(v0, << 3, 0x780000u, x1.x)
+                NV_W(v0, >> 1, 0x780000u, x1.y)
+                NV_W(v0, >> 5, 0x780000u, x1.z)
+                NV_W(v0, >> 9, 0x780000u, x1.w)
+                NV_W(v1, << 19, 0x780000u, x2.x)
+                NV_W(v1, << 15, 0x780000u, x2.y)
+                NV_W(v1, << 11, 0x780000u, x2.z)
+                NV_W(v1, << 7, 0x780000u, x2.w)
+                NV_W(v1, << 3, 0x780000u, x3.x)
+                NV_W(v1, >> 1, 0x780000u, x3.y)
+                NV_W(v1, >> 5, 0x780000u, x3.z)
+                NV_W(v1, >> 9, 0x780000u, x3.w)
+                p[z] = fma(nv_h(NV4(dh, r)) * 16.0f, t, p[z]);
+    #endif
+            }
+        }
+    }
+    #undef NV_LOADT
+    #undef NV_W2
+"""
+
+GNV_MV_END_MSL := """
+    static inline void nv_lanes(int fmt, NV_LANE) \{
+        for (int r = 0; r < 4 * NV_NP; r++) p[r] = 0.0f;
+        ss = NV_SS(0.0f);
+    #if NV_F4
+        if (fmt == 4) nv_lane4(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F5
+        if (fmt == 5) nv_lane5(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F6
+        if (fmt == 6) nv_lane6(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F8
+        if (fmt == 8) nv_lane8(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F9
+        if (fmt == 9) nv_lane9(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F10
+        if (fmt == 10) nv_lane10(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F11
+        if (fmt == 11) nv_lane11(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    #if NV_F16
+        if (fmt == 16) nv_lane16(po, wb, gr, ng, nh, x4, g4, one, lane, p, ss NV_LA);
+    #endif
+    }
+
+    #ifndef NV_MG
+    #define NV_MG 4
+    #endif
+    // NV_MG SIMD groups a threadgroup. Up to three matrices stacked in w, each at byte `off` with `ng` groups of rows, its
+    // numbers from `at` of out on; a SIMD group a group of four rows, or two of them (NV_R8). `bias` is added where hasb is not 0. With NV_OUT 2 part 1 has as many groups as part 0.
+    // With NV_SLOT the matrices are experts' (gnv_moe.ail), n2 groups in all and n0 each, and `bias` a token's `hasb` picks: 1, the
+    // gates and ups of the picked ones, a slot of out each; 2, their downs, each by its slot of x and times its weight.
+    #ifndef NV_SLOT
+    #define NV_SLOT 0
+    #endif
+    kernel void nv_mv(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]], device const float *gw [[buffer(2)]],
+        device const float *bias [[buffer(3)]], device float *out [[buffer(4)]], constant uint &cols [[buffer(5)]], constant uint &one [[buffer(6)]],
+        constant int &epsb [[buffer(7)]], constant int &hasb [[buffer(8)]], constant int &act [[buffer(9)]],
+        constant int &f0 [[buffer(10)]], constant uint &o0 [[buffer(11)]], constant uint &n0 [[buffer(12)]],
+        constant int &f1 [[buffer(13)]], constant uint &o1 [[buffer(14)]], constant uint &n1 [[buffer(15)]],
+        constant int &f2 [[buffer(16)]], constant uint &o2 [[buffer(17)]], constant uint &n2 [[buffer(18)]],
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{
+    #if NV_F11
+        threadgroup float2 lut[256];
+        for (uint z = sg * 32u + lane; z < 256u; z += uint(NV_MG) * 32u) lut[z] = float2(float(nv_iq4(z & 15u)), float(nv_iq4(z >> 4)));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    #endif
+        uint gi = g * uint(NV_MG) + sg;
+        device const float4 *x4 = (device const float4 *)x;
+        device const float4 *g4 = (device const float4 *)gw;
+        uint nh = cols / 16u;
+        float p[4 * NV_NP];
+        NV_SS ss;
+    #if NV_SLOT
+        device const int *ids = (device const int *)bias;
+    #endif
+    #if NV_SLOT == 1
+        if (gi >= n0 * uint(hasb)) return;
+        uint ge = uint(ids[gi / n0]) * n0 + gi % n0;
+    #if NV_PAIR
+        nv_lanes(f0, o1 - o0, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss NV_LA);
+        thread float *q = p + 4;
+    #else
+        nv_lanes(f0, 0u, w + long(o0), ge, n2, nh, x4, g4, one, lane, p, ss NV_LA);
+        float q[4];
+        NV_SS s2;
+        nv_lanes(f1, 0u, w + long(o1), ge, n2, nh, x4, g4, one, lane, q, s2 NV_LA);
+    #endif
+    #elif NV_SLOT == 2
+        if (gi >= n0) return;
+        uint two = 0u;
+        for (int r = 0; r < 4; r++) p[r] = 0.0f;
+        for (int s = 0; s < hasb; s++) \{
+            float q[4];
+            nv_lanes(f0, 0u, w + long(o0), uint(ids[s]) * n0 + gi, n2, nh, x4 + long(s) * long(nh * 4u), g4, one, lane, q, ss NV_LA);
+            for (int r = 0; r < 4; r++) p[r] = fma(q[r], bias[32 + s], p[r]);
+        }
+    #elif NV_PAIR
+        if (gi >= n0) return;
+        nv_lanes(f0, o1 - o0, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss NV_LA);
+        thread float *q = p + 4;
+    #elif NV_PLAIN
+        if (gi >= n0) return;
+        nv_lanes(f0, 0u, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss NV_LA);
+    #elif NV_OUT == 2
+        if (gi >= n0) return;
+        nv_lanes(f0, 0u, w + long(o0), gi, n0, nh, x4, g4, one, lane, p, ss NV_LA);
+        float q[4];
+        NV_SS s2;
+        nv_lanes(f1, 0u, w + long(o1), gi, n1, nh, x4, g4, one, lane, q, s2 NV_LA);
+    #else
+        uint h0 = (n0 + uint(NV_NP - 1)) / uint(NV_NP);
+        uint h1 = (n1 + uint(NV_NP - 1)) / uint(NV_NP);
+        uint h2 = (n2 + uint(NV_NP - 1)) / uint(NV_NP);
+        if (gi >= h0 + h1 + h2) return;
+        int m = gi < h0 ? 0 : (gi < h0 + h1 ? 1 : 2);
+        uint gr = (m == 0 ? gi : (m == 1 ? gi - h0 : gi - h0 - h1)) * uint(NV_NP);
+        uint nm = m == 0 ? n0 : (m == 1 ? n1 : n2);
+        uint two = gr + 1u < nm ? 1u : 0u;
+        // the matrices' numbers are one after the other, each from a group of its own on
+        gi = (m == 0 ? 0u : (m == 1 ? n0 : n0 + n1)) + gr;
+        nv_lanes(m == 0 ? f0 : (m == 1 ? f1 : f2), two, w + long(m == 0 ? o0 : (m == 1 ? o1 : o2)), gr, nm, nh, x4, g4,
+            one, lane, p, ss NV_LA);
+    #endif
+        // added to out: times the residual's scale, which comes in the epsilon's place
+        float k = NV_OUT == 1 ? as_type<float>(epsb) : 1.0f;
+    #if NV_MEAN
+        float2 moments = simd_sum(ss) / float(cols);
+        float mean = moments.y;
+        k = rsqrt(moments.x - mean * mean + as_type<float>(epsb));
+        device const float *wm = bias + (n0 + n1 + n2) * 4u;
+    #define NV_TAKE(v, at) v -= mean * k * wm[at];
+    #else
+    #define NV_TAKE(v, at)
+    #if NV_IN
+        k = rsqrt(simd_sum(ss) / float(cols) + as_type<float>(epsb));
+    #endif
+    #endif
+        for (int r = 0; r < (NV_OUT == 2 ? 4 : 4 * NV_NP); r++) \{
+            float v = simd_sum(p[r]) * k;
+            uint at = gi * 4u + uint(r);
+            NV_TAKE(v, at)
+    #if NV_PLAIN
+            if (lane == 0u) \{
+                if (hasb != 0) v += bias[at];
+                out[at] = nv_actf(act, v);
+            }
+    #elif NV_OUT == 2
+            float e = simd_sum(q[r]) * k;
+            NV_TAKE(e, n0 * 4u + at)
+            if (lane == 0u) \{
+    #if NV_SLOT == 0
+                if (hasb != 0) \{
+                    v += bias[at];
+                    e += bias[n0 * 4u + at];
+                }
+    #endif
+                out[at] = nv_gluf(act, v, e);
+            }
+    #else
+            if (lane == 0u && (r < 4 || two != 0u)) \{
+    #if NV_SLOT == 0
+                if (hasb != 0) v += bias[at];
+    #endif
+    #if NV_OUT == 1
+                out[at] = out[at] + v;
+    #elif NV_OUT == 3
+                out[at] = nv_actf(act, v) * gw[at];
+    #else
+                out[at] = v;
+    #endif
+            }
+    #endif
+        }
+    }
+"""
+
+# A step's rotation, cache writes and attention in one dispatch and one walk of the caches: NV_PP threadgroups of NV_SG SIMD
+# groups a query head, whose parts the next product joins (NV_READ). NV_HD numbers a head, NV_VN vectors NV_HV / NV_FV of NV_VS numbers a lane. A SIMD group takes four
+# positions in every 4 NV_SG NV_PP, with the largest score so far and sums that are rescaled as it grows, so no score is stored.
+GNV_ATTN_MSL := """
+    #define NV_HF (NV_HD / 2)
+    #if NV_VS == 4
+    #define NV_GET(a, j) float4(float(a[j]), float(a[j + 1]), float(a[j + 2]), float(a[j + 3]))
+    #define NV_DOT(a, b) dot(a, b)
+    #elif NV_VS == 2
+    #define NV_GET(a, j) float2(float(a[j]), float(a[j + 1]))
+    #define NV_DOT(a, b) dot(a, b)
+    #else
+    #define NV_GET(a, j) float(a[j])
+    #define NV_DOT(a, b) ((a) * (b))
+    #endif
+
+    // raw: a token's q of every head, k of every key head, v; rope: NV_HF cosines and NV_HF sines a position; st[0] the
+    // position; qkn: the weights of q's norm and of k's (NV_QKN).
+    kernel void nv_attn(device const float *raw [[buffer(0)]], device half *kc [[buffer(1)]], device half *vc [[buffer(2)]],
+        device const float *rope [[buffer(3)]], device const int *st [[buffer(4)]], device const float *qkn [[buffer(5)]],
+        device float *out [[buffer(6)]], constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &scaleb [[buffer(9)]],
+        constant int &epsb [[buffer(10)]],
+        uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float nq[NV_HD];
+        threadgroup float nk[NV_HD];
+        threadgroup float nv[NV_HD];
+        threadgroup float to[NV_SG * NV_HD];
+        threadgroup float tm[NV_SG];
+        threadgroup float ts[NV_SG];
+        int h = int(gid) % nh;
+        int part = int(gid) / nh;
+        int per = nh / nkv;
+        int kh = h / per;
+        int pos = st[0];
+        int w = nkv * NV_HD;
+        int ti = int(tid);
+        device const float *qr = raw + h * NV_HD;
+        device const float *kr = raw + nh * NV_HD + kh * NV_HD;
+        device const float *vr = kr + w;
+        device half *kb = kc + long(kh * NV_HD);
+        device half *vb = vc + long(kh * NV_HD);
+        float iq = 1.0f;
+        float ik = 1.0f;
+    #if NV_QKN
+        float sq = 0.0f;
+        float sk = 0.0f;
+        for (int j = int(lane); j < NV_HD; j += 32) \{
+            sq = fma(qr[j], qr[j], sq);
+            sk = fma(kr[j], kr[j], sk);
+        }
+        iq = rsqrt(simd_sum(sq) / float(NV_HD) + as_type<float>(epsb));
+        ik = rsqrt(simd_sum(sk) / float(NV_HD) + as_type<float>(epsb));
+    #endif
+        if (ti < NV_HF) \{
+            device const float *cs = rope + long(pos) * NV_HD + long(ti);
+            float c = cs[0];
+            float s = cs[NV_HF];
+            float a = qr[ti] * iq;
+            float b = qr[ti + NV_HF] * iq;
+            float d = kr[ti] * ik;
+            float e = kr[ti + NV_HF] * ik;
+    #if NV_QKN && !NV_QKA
+            a = a * qkn[ti];
+            b = b * qkn[ti + NV_HF];
+            d = d * qkn[ti + NV_HD];
+            e = e * qkn[ti + NV_HD + NV_HF];
+    #endif
+            float q0 = a * c - b * s;
+            float q1 = b * c + a * s;
+            float p0 = d * c - e * s;
+            float p1 = e * c + d * s;
+    #if NV_QKN && NV_QKA
+            q0 = q0 * qkn[ti];
+            q1 = q1 * qkn[ti + NV_HF];
+            p0 = p0 * qkn[ti + NV_HD];
+            p1 = p1 * qkn[ti + NV_HD + NV_HF];
+    #endif
+            nq[ti] = q0;
+            nq[ti + NV_HF] = q1;
+            half k0 = half(p0);
+            half k1 = half(p1);
+            half v0 = half(vr[ti]);
+            half v1 = half(vr[ti + NV_HF]);
+            nk[ti] = float(k0);
+            nk[ti + NV_HF] = float(k1);
+            nv[ti] = float(v0);
+            nv[ti + NV_HF] = float(v1);
+            if (h == kh * per && part == 0) \{
+                long at = long(pos) * long(w) + long(ti);
+                kb[at] = k0;
+                kb[at + NV_HF] = k1;
+                vb[at] = v0;
+                vb[at + NV_HF] = v1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float scale = as_type<float>(scaleb);
+        NV_FV q[NV_VN];
+        NV_FV o[NV_VN];
+        int l0 = int(lane) * NV_VS;
+        float d0 = 0.0f;
+        for (int i = 0; i < NV_VN; i++) \{
+            int j = l0 + 32 * NV_VS * i;
+            q[i] = NV_GET(nq, j);
+            o[i] = NV_GET(nv, j);
+            d0 += NV_DOT(q[i], NV_GET(nk, j));
+        }
+        // the position itself starts the sums of part 0's SIMD group 0
+        float m = NV_SOFT(simd_sum(d0) * scale);
+        float sum = 1.0f;
+    #if NV_SINK
+        NV_SINKS(qkn[h], m, sum, NV_VN, o)
+    #endif
+        if (sg != 0u || part != 0) \{
+            m = -1e30f;
+            sum = 0.0f;
+            for (int i = 0; i < NV_VN; i++) o[i] = NV_FV(0.0f);
+        }
+    #if NV_WIN
+        // a window: the walk is of the last NV_WIN positions, this one among them
+        int lo = max(pos - NV_WIN + 1, 0);
+        kb += long(lo) * long(w);
+        vb += long(lo) * long(w);
+        pos -= lo;
+    #endif
+        // the next step's keys and this step's values are on their way while this step's scores are made
+        NV_HV k[4 * NV_VN];
+        int go = NV_SG * NV_PP * 4;
+        for (int p0 = (part * NV_SG + int(sg)) * 4 - go; p0 < pos; p0 += go) \{
+            float d[4];
+            NV_HV v[4 * NV_VN];
+            int p1 = p0 + go;
+            for (int j = 0; j < 4; j++) \{
+                long at = long(min(max(p0 + j, 0), pos - 1)) * long(w) + long(l0);
+                float a = 0.0f;
+                for (int i = 0; i < NV_VN; i++) \{
+                    if (p0 >= 0) \{
+                        v[j * NV_VN + i] = *(device const NV_HV *)(vb + at + long(32 * NV_VS * i));
+                        a += NV_DOT(q[i], NV_FV(k[j * NV_VN + i]));
+                    }
+                }
+                d[j] = a;
+            }
+            if (p1 < pos) \{
+                for (int j = 0; j < 4; j++) \{
+                    long an = long(min(p1 + j, pos - 1)) * long(w) + long(l0);
+                    for (int i = 0; i < NV_VN; i++) k[j * NV_VN + i] = *(device const NV_HV *)(kb + an + long(32 * NV_VS * i));
+                }
+            }
+            if (p0 < 0) continue;
+            float4 c = NV_SOFT(simd_sum(float4(d[0], d[1], d[2], d[3])) * scale);
+            float c0 = c.x;
+            float c1 = p0 + 1 < pos ? c.y : -1e30f;
+            float c2 = p0 + 2 < pos ? c.z : -1e30f;
+            float c3 = p0 + 3 < pos ? c.w : -1e30f;
+            float n = max(max(m, c0), max(c1, max(c2, c3)));
+            float f = exp(m - n);
+            float e0 = exp(c0 - n);
+            float e1 = exp(c1 - n);
+            float e2 = exp(c2 - n);
+            float e3 = exp(c3 - n);
+            m = n;
+            sum = sum * f + ((e0 + e1) + (e2 + e3));
+            for (int i = 0; i < NV_VN; i++)
+                o[i] = o[i] * f + ((NV_FV(v[i]) * e0 + NV_FV(v[NV_VN + i]) * e1) + (NV_FV(v[2 * NV_VN + i]) * e2 + NV_FV(v[3 * NV_VN + i]) * e3));
+        }
+        // the sums of all SIMD groups, brought to the largest score
+        if (lane == 0u) tm[sg] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float top = simd_max(lane < uint(NV_SG) ? tm[lane] : -1e30f);
+        float f = exp(m - top);
+        if (lane == 0u) ts[sg] = sum * f;
+        for (int i = 0; i < NV_VN; i++) \{
+            int j = int(sg) * NV_HD + l0 + 32 * NV_VS * i;
+    #if NV_VS == 4
+            to[j] = o[i].x * f;
+            to[j + 1] = o[i].y * f;
+            to[j + 2] = o[i].z * f;
+            to[j + 3] = o[i].w * f;
+    #elif NV_VS == 2
+            to[j] = o[i].x * f;
+            to[j + 1] = o[i].y * f;
+    #else
+            to[j] = o[i] * f;
+    #endif
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float all = simd_sum(lane < uint(NV_SG) ? ts[lane] : 0.0f);
+        // a SIMD group adds four numbers of the head at a time, a lane each SIMD group's share
+        for (int j = int(sg) * 4; j < NV_HD; j += NV_SG * 4) \{
+            float4 a = float4(0.0f);
+            if (lane < uint(NV_SG)) \{
+                int z = int(lane) * NV_HD + j;
+                a = float4(to[z], to[z + 1], to[z + 2], to[z + 3]);
+            }
+            a = simd_sum(a);
+            if (lane < 4u) out[int(gid) * NV_HD + j + int(lane)] = a[lane];
+        }
+        if (ti == 0) \{
+            out[NV_PP * nh * NV_HD + 2 * int(gid)] = top;
+            out[NV_PP * nh * NV_HD + 2 * int(gid) + 1] = all;
+        }
+    }
+"""
+
+GNV_ATTG_MSL := """
+    // The same for NV_QG query heads of one key head a threadgroup, which reads each key and value once for all of them: a SIMD
+    // group walks every 4 NV_SG NV_GP th four positions. out: NV_GP parts of every head, sums by exp(score - m), then each
+    // part's m and weights' sum (`nv_join`). Scores are summed over the lanes four at a time.
+    #define NV_QB (6144 / (NV_SG * NV_HD) < 1 ? 1 : (6144 / (NV_SG * NV_HD) > NV_QG ? NV_QG : 6144 / (NV_SG * NV_HD)))
+    #if NV_QKN
+    #define NV_TURN(z, r, n, y) \{ \\
+                NV_FV a = NV_RD(r, j); \\
+                NV_FV b = NV_RD(r, jp); \\
+                sq[(z) / 4][(z) % 4] += NV_DOT(a, a); \\
+                y = NV_QKA ? (a * c + b * s) * NV_RD(qkn + (n), j) : a * NV_RD(qkn + (n), j) * c + b * NV_RD(qkn + (n), jp) * s; \\
+            }
+    #else
+    #define NV_TURN(z, r, n, y) y = NV_RD(r, j) * c + NV_RD(r, jp) * s;
+    #endif
+    #if NV_VS == 4
+    #define NV_DOTA(a, b, c) fma((a).w, (b).w, fma((a).z, (b).z, fma((a).y, (b).y, fma((a).x, (b).x, c))))
+    #elif NV_VS == 2
+    #define NV_DOTA(a, b, c) fma((a).y, (b).y, fma((a).x, (b).x, c))
+    #else
+    #define NV_DOTA(a, b, c) fma(a, b, c)
+    #endif
+    #define NV_RD(p, j) (*(device const NV_FV *)((p) + (j)))
+    kernel void nv_attg(device const float *raw [[buffer(0)]], device half *kc [[buffer(1)]], device half *vc [[buffer(2)]],
+        device const float *rope [[buffer(3)]], device const int *st [[buffer(4)]], device const float *qkn [[buffer(5)]],
+        device float *out [[buffer(6)]], constant int &nh [[buffer(7)]], constant int &nkv [[buffer(8)]], constant int &scaleb [[buffer(9)]],
+        constant int &epsb [[buffer(10)]],
+        uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float to[NV_SG * NV_QB * NV_HD];
+        threadgroup float tm[NV_SG * NV_QG];
+        int g = int(gid) % (nh / NV_QG);
+        int part = int(gid) / (nh / NV_QG);
+        int h0 = g * NV_QG;
+        int per = nh / nkv;
+        int kh = h0 / per;
+        int pos = st[0];
+        int w = nkv * NV_HD;
+        int ti = int(tid);
+        int ln = int(lane);
+        int l0 = ln * NV_VS;
+        device const float *qr = raw + h0 * NV_HD;
+        device const float *kr = raw + nh * NV_HD + kh * NV_HD;
+        device const float *vr = kr + w;
+        device half *kb = kc + long(kh * NV_HD);
+        device half *vb = vc + long(kh * NV_HD);
+        bool first = sg == 0u && part == 0;
+        float scale = as_type<float>(scaleb);
+        device const float *cs = rope + long(pos) * NV_HD;
+        NV_FV q[NV_QG * NV_VN];
+        NV_FV o[NV_QG * NV_VN];
+        NV_FV k0[NV_VN];
+        float m[NV_QG];
+        float sum[NV_QG];
+        // this lane's numbers of the head, each turned with its partner half a head on
+    #if NV_QKN
+        float4 sq[(NV_QG + 4) / 4];
+        for (int z = 0; z < (NV_QG + 4) / 4; z++) sq[z] = float4(0.0f);
+    #endif
+        for (int i = 0; i < NV_VN; i++) \{
+            int j = l0 + 32 * NV_VS * i;
+            bool low = j < NV_HF;
+            int jp = low ? j + NV_HF : j - NV_HF;
+            int jc = low ? j : j - NV_HF;
+            NV_FV c = NV_RD(cs, jc);
+            NV_FV s = NV_RD(cs, jc + NV_HF);
+            if (low) s = -s;
+            for (int z = 0; z < NV_QG; z++) NV_TURN(z, qr + z * NV_HD, 0, q[z * NV_VN + i])
+            NV_TURN(NV_QG, kr, NV_HD, k0[i])
+        }
+    #if NV_QKN
+        for (int z = 0; z < (NV_QG + 4) / 4; z++) sq[z] = rsqrt(simd_sum(sq[z]) / float(NV_HD) + as_type<float>(epsb));
+        for (int z = 0; z < NV_QG; z++) for (int i = 0; i < NV_VN; i++) q[z * NV_VN + i] = q[z * NV_VN + i] * sq[z / 4][z % 4];
+        for (int i = 0; i < NV_VN; i++) k0[i] = k0[i] * sq[NV_QG / 4][NV_QG % 4];
+    #endif
+        // the position itself: kept, and the start of the sums of part 0's SIMD group 0
+        for (int z = 0; z < NV_QG; z++) \{
+            m[z] = -1e30f;
+            sum[z] = 0.0f;
+            for (int i = 0; i < NV_VN; i++) o[z * NV_VN + i] = NV_FV(0.0f);
+        }
+        if (first) \{
+            long at = long(pos) * long(w) + long(l0);
+            NV_FV v0[NV_VN];
+            for (int i = 0; i < NV_VN; i++) \{
+                NV_HV k = NV_HV(k0[i]);
+                NV_HV v = NV_HV(NV_RD(vr, l0 + 32 * NV_VS * i));
+                if (h0 == kh * per) \{
+                    *(device NV_HV *)(kb + at + long(32 * NV_VS * i)) = k;
+                    *(device NV_HV *)(vb + at + long(32 * NV_VS * i)) = v;
+                }
+                k0[i] = NV_FV(k);
+                v0[i] = NV_FV(v);
+            }
+            for (int z = 0; z < NV_QG; z++) \{
+                float d = 0.0f;
+                for (int i = 0; i < NV_VN; i++) \{
+                    d += NV_DOT(q[z * NV_VN + i], k0[i]);
+                    o[z * NV_VN + i] = v0[i];
+                }
+                m[z] = NV_SOFT(simd_sum(d) * scale);
+                sum[z] = 1.0f;
+    #if NV_SINK
+                NV_SINKS(qkn[h0 + z], m[z], sum[z], NV_VN, (o + z * NV_VN))
+    #endif
+            }
+        }
+    #if NV_WIN
+        // a window: the walk is of the last NV_WIN positions, this one among them
+        int lo = max(pos - NV_WIN + 1, 0);
+        kb += long(lo) * long(w);
+        vb += long(lo) * long(w);
+        pos -= lo;
+    #endif
+        // the next step's keys and this step's values are on their way while this step's scores are made
+        NV_HV kn[4 * NV_VN];
+        int go = NV_SG * NV_GP * 4;
+        for (int p0 = (part * NV_SG + int(sg)) * 4 - go; p0 < pos; p0 += go) \{
+            NV_HV k[4 * NV_VN];
+            NV_HV v[4 * NV_VN];
+            for (int j = 0; j < 4 * NV_VN; j++) k[j] = kn[j];
+            int p1 = p0 + go;
+            if (p1 < pos) \{
+                for (int j = 0; j < 4; j++) \{
+                    long an = long(min(p1 + j, pos - 1)) * long(w) + long(l0);
+                    for (int i = 0; i < NV_VN; i++) kn[j * NV_VN + i] = *(device const NV_HV *)(kb + an + long(32 * NV_VS * i));
+                }
+            }
+            if (p0 < 0) continue;
+            for (int j = 0; j < 4; j++) \{
+                long at = long(min(p0 + j, pos - 1)) * long(w) + long(l0);
+                for (int i = 0; i < NV_VN; i++) v[j * NV_VN + i] = *(device const NV_HV *)(vb + at + long(32 * NV_VS * i));
+            }
+            for (int z = 0; z < NV_QG; z++) \{
+                float4 d = float4(0.0f);
+                for (int i = 0; i < NV_VN; i++)
+                    d = float4(NV_DOTA(q[z * NV_VN + i], NV_FV(k[i]), d.x), NV_DOTA(q[z * NV_VN + i], NV_FV(k[NV_VN + i]), d.y),
+                        NV_DOTA(q[z * NV_VN + i], NV_FV(k[2 * NV_VN + i]), d.z), NV_DOTA(q[z * NV_VN + i], NV_FV(k[3 * NV_VN + i]), d.w));
+                float4 c = NV_SOFT(simd_sum(d) * scale);
+                if (p0 + 1 >= pos) c.y = -1e30f;
+                if (p0 + 2 >= pos) c.z = -1e30f;
+                if (p0 + 3 >= pos) c.w = -1e30f;
+                float n = max(max(m[z], c.x), max(c.y, max(c.z, c.w)));
+                float f = exp(m[z] - n);
+                float4 e = float4(exp(c.x - n), exp(c.y - n), exp(c.z - n), exp(c.w - n));
+                m[z] = n;
+                sum[z] = sum[z] * f + ((e.x + e.y) + (e.z + e.w));
+                for (int i = 0; i < NV_VN; i++)
+                    o[z * NV_VN + i] = fma(NV_FV(v[3 * NV_VN + i]), NV_FV(e.w), fma(NV_FV(v[2 * NV_VN + i]), NV_FV(e.z),
+                        fma(NV_FV(v[NV_VN + i]), NV_FV(e.y), fma(NV_FV(v[i]), NV_FV(e.x), o[z * NV_VN + i] * f))));
+            }
+        }
+        // the sums of all SIMD groups, brought to the head's largest score
+        for (int z = 0; z < NV_QG; z++) if (lane == uint(z)) tm[int(sg) * NV_QG + z] = m[z];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device float *ms = out + NV_GP * nh * NV_HD + 2 * (part * nh + h0);
+        for (int z = 0; z < NV_QG; z++) \{
+            float top = simd_max(ln < NV_SG ? tm[ln * NV_QG + z] : -1e30f);
+            float f = exp(m[z] - top);
+            m[z] = top;
+            sum[z] *= f;
+            for (int i = 0; i < NV_VN; i++) o[z * NV_VN + i] = o[z * NV_VN + i] * f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int z = 0; z < NV_QG; z++) if (lane == uint(z)) tm[int(sg) * NV_QG + z] = sum[z];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int z = 0; z < NV_QG; z++) \{
+            float all = simd_sum(ln < NV_SG ? tm[ln * NV_QG + z] : 0.0f);
+            if (ti == 0) \{
+                ms[2 * z] = m[z];
+                ms[2 * z + 1] = all;
+            }
+        }
+        for (int b = 0; b < NV_QG; b += NV_QB) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int z = 0; z < NV_QB; z++) \{
+                if (b + z < NV_QG) \{
+                    for (int i = 0; i < NV_VN; i++)
+                        *(threadgroup NV_FV *)(to + ((int(sg) * NV_QB + z) * NV_HD + l0 + 32 * NV_VS * i)) = o[(b + z) % NV_QG * NV_VN + i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = ti; j < NV_QB * NV_HD && b * NV_HD + j < NV_QG * NV_HD; j += 32 * NV_SG) \{
+                float a = 0.0f;
+                for (int s = 0; s < NV_SG; s++) a += to[s * NV_QB * NV_HD + j];
+                out[(part * nh + h0 + b) * NV_HD + j] = a;
+            }
+        }
+    }
+
+    // The parts of `nv_attg` joined: a thread four numbers of a head.
+    kernel void nv_join(device const float *in [[buffer(0)]], device float *out [[buffer(1)]], constant int &nh [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        int h = int(i) / (NV_HD / 4);
+        device const float2 *ms = (device const float2 *)(in + NV_GP * nh * NV_HD) + h;
+        device const float4 *x = (device const float4 *)in + int(i);
+        float2 t[NV_GP];
+        float4 y[NV_GP];
+        float top = -1e30f;
+        for (int p = 0; p < NV_GP; p++) \{
+            t[p] = ms[p * nh];
+            y[p] = x[p * nh * (NV_HD / 4)];
+            top = max(top, t[p].x);
+        }
+        float all = 0.0f;
+        float4 a = float4(0.0f);
+        for (int p = 0; p < NV_GP; p++) \{
+            float f = exp(t[p].x - top);
+            all = fma(t[p].y, f, all);
+            a = fma(y[p], float4(f), a);
+        }
+        ((device float4 *)out)[i] = a * (1.0f / all);
+    }
+"""
+
+# The largest of the logits, the lowest place among equals: 64 threadgroups of 256 a part each, then one of 64 the whole.
+GNV_MAX_MSL := """
+    static inline void nv_best(thread float &v, thread int &at) \{
+        float m = simd_max(v);
+        at = simd_min(v == m ? at : 2147483647);
+        v = m;
+    }
+
+    kernel void nv_max1(device const float *x [[buffer(0)]], device float2 *part [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float tv[8];
+        threadgroup int ta[8];
+        float v = -INFINITY;
+        int at = 2147483647;
+        for (int c = int(i); c < n; c += 16384) \{
+            float y = x[c];
+            if (y > v) \{
+                v = y;
+                at = c;
+            }
+        }
+        nv_best(v, at);
+        if (lane == 0u) \{
+            tv[sg] = v;
+            ta[sg] = at;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) \{
+            v = lane < 8u ? tv[lane] : -INFINITY;
+            at = lane < 8u ? ta[lane] : 2147483647;
+            nv_best(v, at);
+            if (lane == 0u) part[g] = float2(v, as_type<float>(at));
+        }
+    }
+
+    // And the step's end: the token goes to its places, the position moves on.
+    kernel void nv_max2(device const float2 *part [[buffer(0)]], device int *st [[buffer(1)]],
+        uint i [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float tv[2];
+        threadgroup int ta[2];
+        float2 y = part[i];
+        float v = y.x;
+        int at = as_type<int>(y.y);
+        nv_best(v, at);
+        if (lane == 0u) \{
+            tv[sg] = v;
+            ta[sg] = at;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i == 0u) \{
+            int best = tv[1] > tv[0] || (tv[1] == tv[0] && ta[1] < ta[0]) ? ta[1] : ta[0];
+            int k = st[1];
+            st[0] = st[0] + 1;
+            st[1] = k + 1;
+            st[64] = best;
+            st[128 + k] = best;
+        }
+    }
+"""
+
+# 16 x 16 cooperative matrices, the card's tensor cores; with NV_COOP 0 plain sums of the same numbers, for a device without
+# them (the tests). `NV_ACCS` declares n sums of 16 x 16, `NV_MUL` adds a matrix A (rows r, k along the row) times a B.
+GNV_COOP_MSL := """
+    static inline void nv_st4(threadgroup half *p, half4 y) \{
+        p[0] = y.x;
+        p[1] = y.y;
+        p[2] = y.z;
+        p[3] = y.w;
+    }
+    #if NV_COOP
+    #define NV_ACCS(c, n) coop_float16x16_acc c[n]; for (int z = 0; z < n; z++) c[z] = coop_float16x16_acc(0.0f);
+    #define NV_ZERO(c, n) for (int z = 0; z < n; z++) c[z] = coop_float16x16_acc(0.0f);
+    #define NV_LDA(m, n) coop_half16x16_a m[n];
+    #define NV_LDB(m, n) coop_half16x16_b m[n];
+    #define NV_GETA(m, p, o, s) coop_load(m, p + (o), s, 0);
+    #define NV_GETB(m, p, o, s, t) coop_load(m, p + (o), s, t);
+    #define NV_MUL(c, i, a, pa, sa, b, pb, sb, t) coop_multiply_accumulate(c[i], a, b, c[i]);
+    #define NV_PUT(c, i, p, o, s) coop_store(c[i], p + (o), s, 0);
+    #define NV_GETC(c, i, p, o, s) coop_load(c[i], p + (o), s, 0);
+    #else
+    #define NV_ACCS(c, n) float c[(n) * 8]; for (int z = 0; z < (n) * 8; z++) c[z] = 0.0f;
+    #define NV_ZERO(c, n) for (int z = 0; z < (n) * 8; z++) c[z] = 0.0f;
+    #define NV_LDA(m, n) int m[n];
+    #define NV_LDB(m, n) int m[n];
+    #define NV_GETA(m, p, o, s) m = o;
+    #define NV_GETB(m, p, o, s, t) m = o;
+    #define NV_MUL(c, i, a, pa, sa, b, pb, sb, t) \\
+        for (int z = 0; z < 8; z++) \{ \\
+            int zr = (int(lane) + 32 * z) / 16; \\
+            int zc = (int(lane) + 32 * z) % 16; \\
+            for (int zk = 0; zk < 16; zk++) \\
+                c[(i) * 8 + z] += float(pa[a + zr * sa + zk]) * float(pb[b + (t ? zc * sb + zk : zk * sb + zc)]); \\
+        }
+    #define NV_PUT(c, i, p, o, s) \\
+        for (int z = 0; z < 8; z++) p[(o) + (int(lane) + 32 * z) / 16 * s + (int(lane) + 32 * z) % 16] = c[(i) * 8 + z];
+    #define NV_GETC(c, i, p, o, s) \\
+        for (int z = 0; z < 8; z++) c[(i) * 8 + z] = p[(o) + (int(lane) + 32 * z) / 16 * s + (int(lane) + 32 * z) % 16];
+    #endif
+    // A tile in threadgroup memory: written 16 bytes at a time, read as halves by the cores.
+    #if NV_COOP
+    #define NV_TILE uint4
+    #define NV_TN 8
+    #define NV_ST8(a, i, v) a[(i) / 8] = v;
+    #define NV_TGETA(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 0);
+    #define NV_TGETB(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 1);
+    #define NV_TGETBV(m, a, o, s) coop_load(m, a + (o) / 8, (s) / 8, 0);
+    #else
+    #define NV_TILE half
+    #define NV_TN 1
+    #define NV_ST8(a, i, v) \{ \\
+            uint4 t8 = v; \\
+            for (int z8 = 0; z8 < 4; z8++) \{ \\
+                half2 h8 = as_type<half2>(t8[z8]); \\
+                a[(i) + 2 * z8] = h8.x; \\
+                a[(i) + 2 * z8 + 1] = h8.y; \\
+            } \\
+        }
+    #define NV_TGETA(m, a, o, s) m = o;
+    #define NV_TGETB(m, a, o, s) m = o;
+    #define NV_TGETBV(m, a, o, s) m = o;
+    #endif
+"""
+
+# A prompt pass's product by a matrix of format NV_F: out[t * stride + at + r] = `mul` times row r . x[t], added to what is
+# there with `add`. A threadgroup of NV_GR threads makes NV_GT tokens by NV_GR rows, 32 columns a step: a thread unpacks 16
+# weights of two rows a step, reads and writes 16 bytes at a time (small reads are what holds a product back the most), and
+# looks at nothing it loaded before the next step, so that no step waits for memory. Up to three matrices of one format, one
+# after the other, are one job; where a prompt is too short to give every processor a tile, the columns are split too.
+GNV_GEMM_MSL := """
+    #ifndef NV_K
+    #define NV_K 32
+    #endif
+    #ifndef NV_SH
+    #define NV_SH 2
+    #endif
+    #ifndef NV_GLU
+    #define NV_GLU 0
+    #endif
+    // with NV_GLU a tile is 64 rows of the gate and the same 64 of the up matrix (w2 words on), and the result act(gate) up / 16 in
+    // halves: `add` holds the activation, `mulb` w2
+    // with NV_EXP the matrices are `hasb` experts' (gnv_moe.ail), rows0 each, and a tile's tokens those of one of them: `bias` is the
+    // pass's plan, `ntok` its tiles; the tokens' x are where the plan says (gate and up) or in its order (down), the results in its order
+    #ifndef NV_EXP
+    #define NV_EXP 0
+    #endif
+    #if NV_GLU
+    #undef NV_GR
+    #define NV_GR 128
+    #define NV_RR 64
+    #else
+    #define NV_RR NV_GR
+    #endif
+    #if NV_GLU || NV_EXP
+    #define NV_OT half
+    #else
+    #define NV_OT float
+    #endif
+    // a step of a row pair is a thread's: 16 columns
+    #define NV_TH (NV_GR * NV_K / 32)
+    #define NV_XC (NV_K / 8)
+    // a SIMD group makes NV_NI strips of 16 tokens by NV_SH of 16 rows; NV_RW SIMD groups across the rows, NV_TW across the tokens
+    #define NV_RW (NV_GR / 16 / NV_SH)
+    #define NV_TW (NV_TH / 32 / NV_RW)
+    #define NV_NI (NV_GT / 16 / NV_TW)
+    #define NV_GL (NV_K + 8)
+    #define NV_GP 8
+    // x's numbers of a step: eight at a time, NV_Q times a thread
+    #define NV_Q (NV_GT * NV_K / 8 / NV_TH)
+    #define NV_U(v, sh, m) half(fma(as_type<float>(((v sh) & m) | one), fa, fb))
+    #define NV_U5(v, sh, hi) half(fma(as_type<float>((((v sh) & 0x3C0000u) | ((h5 hi) & 0x400000u)) | one), fa, fb))
+    #define NV_U2(v, s0, s1, m) as_type<uint>(half2(NV_U(v, s0, m), NV_U(v, s1, m)))
+
+    kernel void nv_gemm(device const uint *w [[buffer(0)]], device const half *x [[buffer(1)]], device NV_OT *out [[buffer(2)]],
+        device const float *bias [[buffer(3)]], constant int &cols [[buffer(4)]], constant int &rows0 [[buffer(5)]], constant int &ntok [[buffer(6)]],
+        constant uint &one [[buffer(7)]], constant int &add [[buffer(8)]], constant int &stride [[buffer(9)]], constant int &at0 [[buffer(10)]],
+        constant int &hasb [[buffer(11)]], constant int &mulb [[buffer(12)]],
+        constant int &pc [[buffer(13)]], constant int &rows1 [[buffer(14)]], constant uint &w1 [[buffer(15)]],
+        constant int &rows2 [[buffer(16)]], constant uint &w2 [[buffer(17)]],
+        uint tgi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup NV_TILE xs[2 * NV_GT * NV_GL / NV_TN];
+        threadgroup NV_TILE ws[2 * NV_GR * NV_GL / NV_TN];
+        threadgroup float cs[8 * NV_TH];
+        uint nh = uint(cols) / 16u;
+        int rt0 = (rows0 + NV_RR - 1) / NV_RR;
+        int rt1 = (rows1 + NV_RR - 1) / NV_RR;
+        uint nrt = uint(rt0 + rt1 + (rows2 + NV_RR - 1) / NV_RR);
+    #if NV_EXP
+        uint ntt = uint(ntok);
+    #else
+        uint ntt = uint(ntok + NV_GT - 1) / uint(NV_GT);
+    #endif
+        uint tg = tgi % (nrt * ntt);
+        // a piece of `pc` of the columns (256s), its sums apart from the others' in `out`
+        int piece = int(tgi / (nrt * ntt));
+        int cb = piece * pc;
+        int ce = min(cols, cb + pc);
+        uint pan = tg / (uint(NV_GP) * ntt);
+        uint pw = min(nrt - pan * uint(NV_GP), uint(NV_GP));
+        uint inp = tg - pan * uint(NV_GP) * ntt;
+        int ri = int(pan * uint(NV_GP) + inp % pw);
+        int rows = rows0;
+        int at = at0;
+        if (ri >= rt0) \{
+            ri -= rt0;
+            w += w1;
+            at += (rows0 + 3) / 4 * 4;
+            rows = rows1;
+            if (ri >= rt1) \{
+                ri -= rt1;
+                w += w2;
+                at += (rows1 + 3) / 4 * 4;
+                rows = rows2;
+            }
+        }
+        uint ng = uint(rows + 3) / 4u;
+        int r0 = ri * NV_RR;
+    #if NV_EXP
+        device const int *plan = (device const int *)bias;
+        int ex = plan[inp / pw * 4u];
+        int t0 = plan[inp / pw * 4u + 1u];
+        int tend = plan[inp / pw * 4u + 2u];
+        if (tend == 0) return;
+        tend += t0;
+    #else
+        int t0 = int(inp / pw) * NV_GT;
+        int tend = ntok;
+    #endif
+        int st = int(sg) / NV_RW * 16;
+        int sr = int(sg) % NV_RW * 16;
+        NV_ACCS(acc, NV_NI * NV_SH)
+    #if NV_HALF
+        coop_half16x16_acc hac[NV_NI * NV_SH];
+        for (int i = 0; i < NV_NI * NV_SH; i++) hac[i] = coop_half16x16_acc(half(0.0f));
+    #endif
+    #if NV_GLU
+        if (tid >= uint(NV_TH / 2)) w += uint(mulb);
+    #endif
+        // a thread unpacks 16 columns of two rows a step: unit `un` of the step, rows `rp` and the next of a group of four
+        uint rp = tid % 2u * 2u;
+        uint un = tid % uint(NV_XC) / 2u;
+        uint gw = uint(r0) / 4u + tid / uint(NV_XC) % uint(NV_RR / 4);
+        if (gw >= ng) gw = 0u;
+    #if NV_EXP
+        gw += uint(ex) * ng;
+        ng = ng * uint(hasb);
+    #endif
+        uint all = ng * nh;
+        // the thread's place: in x (rows past the last token are read too, and their results dropped), in the two tiles
+        uint xo = (uint(t0) + tid / uint(NV_XC)) * uint(cols) + tid % uint(NV_XC) * 8u;
+        uint xq = uint(NV_TH / NV_XC) * uint(cols);
+    #if NV_EXP && NV_GLU
+        uint xg[NV_Q];
+        for (int q = 0; q < NV_Q; q++)
+            xg[q] = uint(plan[4 * ntok + min(t0 + int(tid) / NV_XC + q * (NV_TH / NV_XC), tend - 1)]) * uint(cols) + tid % uint(NV_XC) * 8u;
+    #define NV_XO(q) xg[q]
+    #else
+    #define NV_XO(q) (xo + uint(q) * xq)
+    #endif
+        int xt = int(tid / uint(NV_XC)) * NV_GL + int(tid % uint(NV_XC)) * 8;
+        int wo = int(tid / uint(NV_XC) * 4u + rp) * NV_GL + 16 * int(un);
+    #if NV_F == 4 || NV_F == 5
+        uint nb = uint(cols) / 256u;
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 8u) + rp / 2u;
+        device const ushort *dp = (device const ushort *)(w + all * 8u) + gw * (nb * 8u) + rp;
+        device const uint *sp = w + all * 8u + ng * nb * 4u + gw * (nb * 8u) + un / 2u;
+        device const ushort *tp = (device const ushort *)(w + all * 8u + ng * nb * 12u) + gw * (nb * 8u) + un / 2u;
+        uint4 v;
+        uint sw;
+        ushort tw;
+        ushort2 dd;
+        ushort2 dm;
+    #if NV_F == 5
+        device const ushort *hp = (device const ushort *)(w + all * 8u + ng * nb * 16u) + (gw * nh + un) * 4u + rp;
+        ushort2 hv;
+    #endif
+    #elif NV_F == 16
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 32u) + rp * 2u;
+        uint4 v;
+        uint4 v2;
+        uint4 v3;
+        uint4 v4;
+    #elif NV_F == 10 || NV_F == 11
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 8u) + rp / 2u;
+        device const ushort *dp = (device const ushort *)(w + all * 8u) + gw * (nh * 2u) + un / 2u * 4u + rp;
+        uint4 v;
+        ushort2 dd;
+    #if NV_F == 11
+        // two weights' values for each byte
+        threadgroup uint lut[256];
+        for (uint z = tid; z < 256u; z += uint(NV_TH)) lut[z] = as_type<uint>(half2(half(float(nv_iq4(z & 15u))), half(float(nv_iq4(z >> 4)))));
+    #endif
+    #elif NV_F == 6
+        device const uint *wp = w + (gw * nh + un) * 12u;
+        device const uint *sp = w + all * 12u + gw * nh + un;
+        device const ushort *dp = (device const ushort *)(w + all * 13u) + gw * (nh / 4u) + rp;
+        uint4 v;
+        uint2 v2;
+        uint sw;
+        ushort2 dd;
+    #else
+        device const uint4 *wp = (device const uint4 *)(w + (gw * nh + un) * 16u) + rp;
+    #if NV_F == 9
+        device const ushort *dp = (device const ushort *)(w + all * 16u) + (gw * nh + un) * 8u + rp;
+        ushort2 dm;
+    #else
+        device const ushort *dp = (device const ushort *)(w + all * 16u) + gw * (nh * 2u) + un / 2u * 4u + rp;
+    #endif
+        uint4 v;
+        uint4 v2;
+        ushort2 dd;
+    #endif
+        uint4 u[NV_Q];
+        // While columns k0 on are multiplied in one half of the tiles, the next NV_K are unpacked into the other half and those
+        // after them are on their way from memory: one barrier a step.
+        for (int k0 = cb - 2 * NV_K; k0 < ce; k0 += NV_K) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int odd = (k0 / NV_K) & 1;
+            int ka = k0 + NV_K;
+            if (ka >= cb && ka < ce) \{
+                int xb = (1 - odd) * NV_GT * NV_GL + xt;
+                int wb = (1 - odd) * NV_GR * NV_GL + wo;
+                for (int q = 0; q < NV_Q; q++) NV_ST8(xs, xb + q * (NV_TH / NV_XC) * NV_GL, u[q])
+                for (int e = 0; e < 2; e++) \{
+                    int o = wb + e * NV_GL;
+                    uint sh = 6u * (rp + uint(e));
+    #if NV_F == 4
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * float((sw >> sh) & 63u) * 16.0f;
+                    float fb = -fa - nv_h(e == 0 ? dm.x : dm.y) * float((((sw >> 24) | (uint(tw) << 8)) >> sh) & 63u);
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+                    NV_ST8(ws, o, uint4(NV_U2(v0, << 19, << 15, 0x780000u), NV_U2(v0, << 11, << 7, 0x780000u), NV_U2(v0, << 3, >> 1, 0x780000u),
+                        NV_U2(v0, >> 5, >> 9, 0x780000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(v1, << 19, << 15, 0x780000u), NV_U2(v1, << 11, << 7, 0x780000u), NV_U2(v1, << 3, >> 1, 0x780000u),
+                        NV_U2(v1, >> 5, >> 9, 0x780000u)))
+    #elif NV_F == 5
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * float((sw >> sh) & 63u) * 32.0f;
+                    float fb = -fa - nv_h(e == 0 ? dm.x : dm.y) * float((((sw >> 24) | (uint(tw) << 8)) >> sh) & 63u);
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+                    uint h5 = uint(e == 0 ? hv.x : hv.y);
+                    NV_ST8(ws, o, uint4(as_type<uint>(half2(NV_U5(v0, << 18, << 22), NV_U5(v0, << 14, << 21))), as_type<uint>(half2(NV_U5(v0, << 10, << 20), NV_U5(v0, << 6, << 19))),
+                        as_type<uint>(half2(NV_U5(v0, << 2, << 18), NV_U5(v0, >> 2, << 17))), as_type<uint>(half2(NV_U5(v0, >> 6, << 16), NV_U5(v0, >> 10, << 15)))))
+                    NV_ST8(ws, o + 8, uint4(as_type<uint>(half2(NV_U5(v1, << 18, << 14), NV_U5(v1, << 14, << 13))), as_type<uint>(half2(NV_U5(v1, << 10, << 12), NV_U5(v1, << 6, << 11))),
+                        as_type<uint>(half2(NV_U5(v1, << 2, << 10), NV_U5(v1, >> 2, << 9))), as_type<uint>(half2(NV_U5(v1, >> 6, << 8), NV_U5(v1, >> 10, << 7)))))
+    #elif NV_F == 10
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * 16.0f;
+                    float fb = fa * -1.5f;
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+                    NV_ST8(ws, o, uint4(NV_U2(v0, << 19, << 15, 0x780000u), NV_U2(v0, << 11, << 7, 0x780000u), NV_U2(v0, << 3, >> 1, 0x780000u),
+                        NV_U2(v0, >> 5, >> 9, 0x780000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(v1, << 19, << 15, 0x780000u), NV_U2(v1, << 11, << 7, 0x780000u), NV_U2(v1, << 3, >> 1, 0x780000u),
+                        NV_U2(v1, >> 5, >> 9, 0x780000u)))
+    #elif NV_F == 11
+                    half2 h2 = half2(as_type<half>(ushort(e == 0 ? dd.x : dd.y)));
+                    uint v0 = e == 0 ? v.x : v.z;
+                    uint v1 = e == 0 ? v.y : v.w;
+    #define NV_UT(i) as_type<uint>(as_type<half2>(lut[i]) * h2)
+                    NV_ST8(ws, o, uint4(NV_UT(v0 & 255u), NV_UT((v0 >> 8) & 255u), NV_UT((v0 >> 16) & 255u), NV_UT(v0 >> 24)))
+                    NV_ST8(ws, o + 8, uint4(NV_UT(v1 & 255u), NV_UT((v1 >> 8) & 255u), NV_UT((v1 >> 16) & 255u), NV_UT(v1 >> 24)))
+    #elif NV_F == 16
+                    NV_ST8(ws, o, (e == 0 ? v : v3))
+                    NV_ST8(ws, o + 8, (e == 0 ? v2 : v4))
+    #elif NV_F == 6
+                    int si = int(sw << (24u - 8u * (rp + uint(e)))) >> 24;
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * float(si) * 64.0f;
+                    float fb = fa * -1.5f;
+                    // the six words of the two rows are v and v2 (rows 0 and 1) or v2 and v (rows 2 and 3)
+                    uint v0 = e == 0 ? (rp == 0u ? v.x : v2.x) : (rp == 0u ? v.w : v.y);
+                    uint v1 = e == 0 ? (rp == 0u ? v.y : v2.y) : (rp == 0u ? v2.x : v.z);
+                    uint v3 = e == 0 ? (rp == 0u ? v.z : v.x) : (rp == 0u ? v2.y : v.w);
+                    uint vl = ((v0 >> 13) & 0x60000u) | ((v1 >> 11) & 0x180000u) | ((v3 >> 9) & 0x600000u);
+                    NV_ST8(ws, o, uint4(NV_U2(v0, << 17, << 11, 0x7E0000u), NV_U2(v0, << 5, >> 1, 0x7E0000u),
+                        as_type<uint>(half2(NV_U(v0, >> 7, 0x7E0000u), NV_U(v1, << 17, 0x7E0000u))), NV_U2(v1, << 11, << 5, 0x7E0000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(v1, >> 1, >> 7, 0x7E0000u), NV_U2(v3, << 17, << 11, 0x7E0000u), NV_U2(v3, << 5, >> 1, 0x7E0000u),
+                        as_type<uint>(half2(NV_U(v3, >> 7, 0x7E0000u), half(fma(as_type<float>(vl | one), fa, fb))))))
+    #else
+                    float fa = nv_h(e == 0 ? dd.x : dd.y) * 256.0f;
+                    float fb = fa * -1.5f;
+    #if NV_F == 9
+                    fb += nv_h(e == 0 ? dm.x : dm.y);
+    #endif
+                    uint4 y = e == 0 ? v : v2;
+                    NV_ST8(ws, o, uint4(NV_U2(y.x, << 15, << 7, 0x7F8000u), NV_U2(y.x, >> 1, >> 9, 0x7F8000u), NV_U2(y.y, << 15, << 7, 0x7F8000u),
+                        NV_U2(y.y, >> 1, >> 9, 0x7F8000u)))
+                    NV_ST8(ws, o + 8, uint4(NV_U2(y.z, << 15, << 7, 0x7F8000u), NV_U2(y.z, >> 1, >> 9, 0x7F8000u), NV_U2(y.w, << 15, << 7, 0x7F8000u),
+                        NV_U2(y.w, >> 1, >> 9, 0x7F8000u)))
+    #endif
+                }
+            }
+            int k1 = k0 + 2 * NV_K;
+            if (k1 < ce) \{
+                // what the loads bring is not looked at before the next step
+                for (int q = 0; q < NV_Q; q++) u[q] = *(device const uint4 *)(x + (NV_XO(q) + uint(k1)));
+                uint c = uint(k1) / 16u;
+    #if NV_F == 4 || NV_F == 5
+    #if NV_F == 5
+                hv = *(device const ushort2 *)(hp + c * 4u);
+    #endif
+                v = wp[c * 2u];
+                sw = sp[c >> 1];
+                tw = tp[c >> 1];
+                if (k1 % 256 == 0) \{
+                    dd = *(device const ushort2 *)(dp + (c >> 4) * 8u);
+                    dm = *(device const ushort2 *)(dp + (c >> 4) * 8u + 4u);
+                }
+    #elif NV_F == 10 || NV_F == 11
+                v = wp[c * 2u];
+                dd = *(device const ushort2 *)(dp + (c >> 1) * 4u);
+    #elif NV_F == 16
+                v = wp[c * 8u];
+                v2 = wp[c * 8u + 1u];
+                v3 = wp[c * 8u + 2u];
+                v4 = wp[c * 8u + 3u];
+    #elif NV_F == 6
+                v = *(device const uint4 *)(wp + c * 12u + 4u * rp);
+                v2 = *(device const uint2 *)(wp + c * 12u + 4u + rp);
+                sw = sp[c];
+                if (k1 % 256 == 0) dd = *(device const ushort2 *)(dp + (c >> 4) * 4u);
+    #else
+                v = wp[c * 4u];
+                v2 = wp[c * 4u + 1u];
+    #if NV_F == 9
+                dd = *(device const ushort2 *)(dp + c * 8u);
+                dm = *(device const ushort2 *)(dp + c * 8u + 4u);
+    #else
+                dd = *(device const ushort2 *)(dp + (c >> 1) * 4u);
+    #endif
+    #endif
+            }
+            if (k0 < cb) continue;
+            int xo0 = odd * NV_GT * NV_GL;
+            int wo0 = odd * NV_GR * NV_GL;
+            for (int kk = 0; kk < NV_K; kk += 16) \{
+                NV_LDB(bm, NV_SH)
+                for (int j = 0; j < NV_SH; j++) NV_TGETB(bm[j], ws, wo0 + (sr + 16 * NV_RW * j) * NV_GL + kk, NV_GL)
+                for (int i = 0; i < NV_NI; i++) \{
+                    NV_LDA(am, 1)
+                    NV_TGETA(am[0], xs, xo0 + (st + 16 * NV_TW * i) * NV_GL + kk, NV_GL)
+    #if NV_HALF
+                    for (int j = 0; j < NV_SH; j++) coop_multiply_accumulate(hac[i * NV_SH + j], am[0], bm[j], hac[i * NV_SH + j]);
+    #else
+                    for (int j = 0; j < NV_SH; j++) NV_MUL(acc, i * NV_SH + j, am[0], xs, NV_GL, bm[j], ws, NV_GL, 1)
+    #endif
+                }
+            }
+    #if NV_HALF
+            if ((uint(k0) + uint(NV_K)) % uint(NV_HALF) == 0u || k0 + NV_K >= ce) \{
+                for (int i = 0; i < NV_NI * NV_SH; i++) \{
+                    coop_add(acc[i], hac[i]);
+                    hac[i] = coop_half16x16_acc(half(0.0f));
+                }
+            }
+    #endif
+        }
+        // the results, each SIMD group's own 16 x 16 at a time
+    #if NV_GLU
+        uint up = uint(rows + 3) / 4u * 4u;
+        for (int i = 0; i < NV_NI; i++)
+            for (int j = 0; j < NV_SH / 2; j++) \{
+                float v[8];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                NV_PUT(acc, i * NV_SH + j, cs, int(sg) * 256, 16)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int q = 0; q < 8; q++) v[q] = cs[int(sg) * 256 + int(lane) + 32 * q];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                NV_PUT(acc, i * NV_SH + j + NV_SH / 2, cs, int(sg) * 256, 16)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int q = 0; q < 8; q++) \{
+                    int z = int(lane) + 32 * q;
+                    int t = t0 + st + 16 * NV_TW * i + z / 16;
+                    int r = r0 + sr + 16 * NV_RW * j + z % 16;
+                    if (t < tend && r < rows) \{
+                        float g = v[q];
+                        float e = cs[int(sg) * 256 + z];
+    #if NV_EXP == 0
+                        if (hasb != 0) \{
+                            g += bias[r];
+                            e += bias[up + uint(r)];
+                        }
+    #endif
+                        out[uint(t) * uint(rows) + uint(r)] = half(nv_gluf(add, g, e) * 0.0625f);
+                    }
+                }
+            }
+    #else
+        float mul = as_type<float>(mulb);
+        for (int i = 0; i < NV_NI; i++)
+            for (int j = 0; j < NV_SH; j++) \{
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                NV_PUT(acc, i * NV_SH + j, cs, int(sg) * 256, 16)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int q = 0; q < 8; q++) \{
+                    int z = int(lane) + 32 * q;
+                    int t = t0 + st + 16 * NV_TW * i + z / 16;
+                    int r = r0 + sr + 16 * NV_RW * j + z % 16;
+                    if (t < tend && r < rows) \{
+                        uint o = (uint(piece) * uint(ntok) + uint(t)) * uint(stride) + uint(at + r);
+                        float y = cs[int(sg) * 256 + z] * mul;
+    #if NV_EXP
+                        out[o] = half(y);
+    #else
+                        if (hasb != 0 && piece == 0) y += bias[at + r];
+                        out[o] = add != 0 ? out[o] + y : y;
+    #endif
+                    }
+                }
+            }
+    #endif
+    }
+"""
+
+# The rest of a prompt pass: norms, rotation and cache writes, attention on tensor cores, the activation.
+GNV_PASS_MSL := """
+    // y = the RMS norm of each token's x by w, x itself (`plain` 1) or its LayerNorm by w and the bias after it (2): a threadgroup of 128 a token.
+    kernel void nv_rms(device const float4 *x [[buffer(0)]], device const float4 *w [[buffer(1)]], device half4 *y [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &plain [[buffer(5)]],
+        uint tid [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float sh[4];
+        int n4 = n / 4;
+        long o = long(g) * long(n4);
+        if (plain != 0) \{
+            float4 m4 = float4(0.0f);
+            if (plain == 2) \{
+                for (int i = int(tid); i < n4; i += 128) m4 += x[o + i];
+                m4 = simd_sum(m4);
+                if (lane == 0u) sh[sg] = (m4.x + m4.y) + (m4.z + m4.w);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float mean = ((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(n);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float v = 0.0f;
+                for (int i = int(tid); i < n4; i += 128) v += dot(x[o + i] - mean, x[o + i] - mean);
+                v = simd_sum(v);
+                if (lane == 0u) sh[sg] = v;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float k = rsqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(n) + as_type<float>(epsb));
+                for (int i = int(tid); i < n4; i += 128) y[o + i] = half4((x[o + i] - mean) * w[i] * k + w[n4 + i]);
+                return;
+            }
+            for (int i = int(tid); i < n4; i += 128) y[o + i] = half4(x[o + i]);
+            return;
+        }
+        float s = 0.0f;
+        for (int i = int(tid); i < n4; i += 128) s += dot(x[o + i], x[o + i]);
+        s = simd_sum(s);
+        if (lane == 0u) sh[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k = rsqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(n) + as_type<float>(epsb));
+        for (int i = int(tid); i < n4; i += 128) y[o + i] = half4(x[o + i] * w[i] * k);
+    }
+
+    // x += scale times the RMSNorm of y, a token a threadgroup: a sublayer's output with a norm of its own.
+    kernel void nv_post(device const float4 *y [[buffer(0)]], device const float4 *w [[buffer(1)]], device float4 *x [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &scaleb [[buffer(5)]], uint tid [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float sh[4];
+        int n4 = n / 4;
+        long o = long(g) * long(n4);
+        float s = 0.0f;
+        for (int i = int(tid); i < n4; i += 128) s += dot(y[o + i], y[o + i]);
+        s = simd_sum(s);
+        if (lane == 0u) sh[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k = as_type<float>(scaleb) * rsqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(n) + as_type<float>(epsb));
+        for (int i = int(tid); i < n4; i += 128) x[o + i] = x[o + i] + y[o + i] * w[i] * k;
+    }
+
+    // The sums of a product's `np` pieces of columns, 4 `n` numbers each: to out, or added to it.
+    kernel void nv_sum(device const float4 *part [[buffer(0)]], device float4 *out [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &np [[buffer(3)]], constant int &add [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        float4 v = part[i];
+        for (int p = 1; p < np; p++) v += part[uint(p) * uint(n) + i];
+        out[i] = add != 0 ? out[i] + v : v;
+    }
+
+    // mid = act(gate) up / 16 of each token, or act(up) / 16 (`plain`), `n` numbers each: a thread four.
+    kernel void nv_act(device const float4 *gu [[buffer(0)]], device half4 *mid [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &act [[buffer(3)]], constant int &plain [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        int n4 = n / 4;
+        if (plain != 0) \{
+            float4 y = gu[i];
+            mid[i] = half4(float4(nv_actf(act, y.x), nv_actf(act, y.y), nv_actf(act, y.z), nv_actf(act, y.w)) * 0.0625f);
+            return;
+        }
+        long t = long(int(i) / n4);
+        long c = long(int(i) % n4);
+        float4 v = gu[t * long(2 * n4) + c];
+        float4 e = gu[t * long(2 * n4) + c + long(n4)];
+        mid[i] = half4(float4(nv_gluf(act, v.x, e.x), nv_gluf(act, v.y, e.y), nv_gluf(act, v.z, e.z), nv_gluf(act, v.w, e.w)) * 0.0625f);
+    }
+
+    // Each token's queries, normed, rotated and scaled, to qb, its keys and values to the caches: a SIMD group a head.
+    kernel void nv_put(device const float *raw [[buffer(0)]], device half *qb [[buffer(1)]], device half *kc [[buffer(2)]],
+        device half *vc [[buffer(3)]], device const float *rope [[buffer(4)]], device const float *qkn [[buffer(5)]],
+        constant int &nh [[buffer(6)]], constant int &nkv [[buffer(7)]], constant int &pos0 [[buffer(8)]], constant int &scaleb [[buffer(9)]],
+        constant int &epsb [[buffer(10)]], uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int t = int(g) / (nh + nkv);
+        int h = int(g) % (nh + nkv);
+        bool isk = h >= nh;
+        int hf = NV_HD / 2;
+        device const float *r = raw + long(t) * long((nh + 2 * nkv) * NV_HD) + long(h * NV_HD);
+        float k = 1.0f;
+    #if NV_QKN
+        float s = 0.0f;
+        for (int j = int(lane); j < NV_HD; j += 32) s = fma(r[j], r[j], s);
+        k = rsqrt(simd_sum(s) / float(NV_HD) + as_type<float>(epsb));
+    #endif
+        device const float *cs = rope + long(pos0 + t) * NV_HD;
+        float m = isk ? 1.0f : as_type<float>(scaleb);
+        device half *o = isk ? kc + long(pos0 + t) * long(nkv * NV_HD) + long((h - nh) * NV_HD) : qb + long(t) * long(nh * NV_HD) + long(h * NV_HD);
+        device half *v = vc + long(pos0 + t) * long(nkv * NV_HD) + long((h - nh) * NV_HD);
+        for (int j = int(lane); j < hf; j += 32) \{
+            float a = r[j] * k;
+            float b = r[j + hf] * k;
+    #if NV_QKN && !NV_QKA
+            a = a * qkn[isk ? j + NV_HD : j];
+            b = b * qkn[isk ? j + NV_HD + hf : j + hf];
+    #endif
+            float c = cs[j];
+            float z = cs[j + hf];
+            float y = (a * c - b * z) * m;
+            float e = (b * c + a * z) * m;
+    #if NV_QKN && NV_QKA
+            y = y * qkn[isk ? j + NV_HD : j];
+            e = e * qkn[isk ? j + NV_HD + hf : j + hf];
+    #endif
+            o[j] = half(y);
+            o[j + hf] = half(e);
+            if (isk) \{
+                v[j] = half(r[j + nkv * NV_HD]);
+                v[j + hf] = half(r[j + nkv * NV_HD + hf]);
+            }
+        }
+    }
+
+    // Attention of a prompt's tokens, a strip of 16 in a query head a SIMD group: a threadgroup takes NV_AH query heads of one
+    // key head and strips of NV_ASG / NV_AH SIMD groups, so that a read of the caches serves them all. One walk of the caches,
+    // NV_AK positions a step: while a step is made, the next one's keys and values go to the other half of the threadgroup's
+    // copy and those after them are on their way from memory. One barrier a step, and all else is a SIMD group's own. The
+    // values are summed by exp(score - m), m a token's largest score when it was last looked at: once a score is NV_RISE
+    // above, the sums so far are scaled down to the new m.
+    #ifndef NV_ASG
+    #define NV_ASG 4
+    #endif
+    #ifndef NV_AH
+    #define NV_AH 1
+    #endif
+    #ifndef NV_AK
+    #define NV_AK 16
+    #endif
+    #define NV_HS (NV_HD / 16)
+    #define NV_AY (NV_AK / 2)
+    #define NV_AB (NV_AK * NV_HD)
+    #define NV_RISE 6.0f
+    // a thread's part of a tile: 8 numbers of NV_AR rows, `NV_AW` apart
+    #define NV_AC (NV_HD / 8)
+    #define NV_AW (32 * NV_ASG / NV_AC)
+    #define NV_AR ((NV_AK + NV_AW - 1) / NV_AW)
+    #define NV_AU ((64 + NV_AW - 1) / NV_AW)
+    #if NV_ENC
+    #define NV_IN_WIN && yp + j >= low
+    #elif NV_WIN
+    #define NV_IN_WIN && yp + j > mine - NV_WIN
+    #else
+    #define NV_IN_WIN
+    #endif
+    // with NV_ENC an encoder's (enc_card.ail): a token sees the positions from its `lohi` on up to the next number, and out is in `float`
+    #ifndef NV_ENC
+    #define NV_ENC 0
+    #endif
+    // the plans of gkprod_nv.ail take out in `float` too
+    #ifndef NV_OF
+    #define NV_OF NV_ENC
+    #endif
+    kernel void nv_att(device const half *qb [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+    #if NV_ENC
+        device float *out [[buffer(3)]], device const int *lohi [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]],
+        constant int &pos0 [[buffer(7)]], constant int &ntok [[buffer(8)]], uint g
+    #else
+    #if NV_OF
+        device float *out [[buffer(3)]],
+    #else
+        device half *out [[buffer(3)]],
+    #endif
+    #if NV_SINK
+        device const float *sinks [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nkv [[buffer(6)]],
+        constant int &pos0 [[buffer(7)]], constant int &ntok [[buffer(8)]], uint g
+    #else
+        constant int &nh [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &pos0 [[buffer(6)]],
+        constant int &ntok [[buffer(7)]], uint g
+    #endif
+    #endif
+        [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        // two halves of keys, then two of values; first the queries, 4 SIMD groups' at a time
+        threadgroup NV_TILE kv[4 * NV_AB / NV_TN];
+    #if NV_COOP
+    #define NV_QS kv
+    #else
+        threadgroup NV_TILE qs[16 * NV_ASG * NV_HD / NV_TN];
+    #define NV_QS qs
+    #endif
+        threadgroup float ss[NV_ASG * 16 * NV_AK];
+        threadgroup half es[NV_ASG * 16 * NV_AK];
+        threadgroup float tf[NV_ASG * 16];
+        int nhg = nh / NV_AH;
+        int ts = NV_ASG / NV_AH;
+    #if NV_ENC
+        int from = lohi[2 * (int(g) / nhg * (16 * ts))] / NV_AK * NV_AK;
+    #elif NV_WIN
+        int from = max(pos0 + int(g) / nhg * (16 * ts) - NV_WIN + 1, 0) / NV_AK * NV_AK;
+    #else
+        int from = 0;
+    #endif
+        int h0 = int(g) % nhg * NV_AH;
+        int t0 = int(g) / nhg * (16 * ts);
+        int kh = h0 / (nh / nkv);
+        uint w = uint(nkv * NV_HD);
+        int nt = min(ntok - t0, 16 * ts);
+    #if NV_ENC
+        int last = lohi[2 * (t0 + nt - 1) + 1];
+    #else
+        int last = pos0 + t0 + nt;
+    #endif
+        int ti = int(tid);
+        int s0 = int(sg);
+        int ln = int(lane);
+        int tok = ln % 16;
+        int mine = pos0 + t0 + s0 % ts * 16 + tok;
+    #if NV_ENC
+        // a lane past the last token looks where that one does; what it makes is not written
+        int low = lohi[2 * min(mine, ntok - 1)];
+        mine = lohi[2 * min(mine, ntok - 1) + 1] - 1;
+    #endif
+        int row = ti / NV_AC;
+        int col = ti % NV_AC * 8;
+        int st = s0 * 16;
+        device const half *kb = kc + uint(kh * NV_HD + col);
+        device const half *vb = vc + uint(kh * NV_HD + col);
+        NV_LDA(qm, NV_HS)
+        for (int r = 0; r < NV_ASG; r += 4) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int qo = NV_COOP ? 0 : r * 16 * NV_HD;
+            for (int i = 0; i < NV_AU; i++) \{
+                int z = row + i * NV_AW;
+                if (row < NV_AW && z < 64 && r * 16 + z < 16 * NV_ASG) \{
+                    int q = r + z / 16;
+                    int t = q % ts * 16 + z % 16;
+                    uint4 y = uint4(0u);
+                    if (t < nt) y = *(device const uint4 *)(qb + (uint(t0 + t) * uint(nh * NV_HD) + uint((h0 + q / ts) * NV_HD + col)));
+                    NV_ST8(NV_QS, qo + z * NV_HD + col, y)
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (s0 >= r && s0 < r + 4)
+                for (int k = 0; k < NV_HS; k++) \{ NV_TGETA(qm[k], NV_QS, qo + (s0 - r) * 16 * NV_HD + 16 * k, NV_HD) }
+        }
+        threadgroup float *mo = ss + s0 * (16 * NV_AK);
+        // above a masked score, so that a block wholly before the window adds nothing
+    #if NV_SINK
+        float m = sinks[h0 + s0 / ts];
+        float sum = ln < 16 ? 1.0f : 0.0f;
+        bool fresh = false;
+    #else
+        float m = -1e20f;
+        float sum = 0.0f;
+        bool fresh = true;
+    #endif
+        NV_ACCS(o, NV_HS)
+        uint4 kn[NV_AR];
+        uint4 vn[NV_AR];
+        for (int p0 = from - 2 * NV_AK; p0 < last; p0 += NV_AK) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int odd = (p0 / NV_AK) & 1;
+            int pa = p0 + NV_AK;
+            if (pa >= from && pa < last) \{
+                int z = (1 - odd) * NV_AB + row * NV_HD + col;
+                for (int i = 0; i < NV_AR; i++)
+                    if (row < NV_AW && row + i * NV_AW < NV_AK) \{
+                        NV_ST8(kv, z + i * NV_AW * NV_HD, kn[i])
+                        NV_ST8(kv, 2 * NV_AB + z + i * NV_AW * NV_HD, vn[i])
+                    }
+            }
+            int pb = pa + NV_AK;
+            if (pb < last) \{
+                for (int i = 0; i < NV_AR; i++) \{
+                    uint a = uint(min(pb + row + i * NV_AW, last - 1)) * w;
+                    kn[i] = *(device const uint4 *)(kb + a);
+                    vn[i] = *(device const uint4 *)(vb + a);
+                }
+            }
+            if (p0 < from) continue;
+            int kz = odd * NV_AB;
+            int vz = (2 + odd) * NV_AB;
+            for (int c = 0; c < NV_AK; c += 16) \{
+                NV_ACCS(s, 1)
+                for (int k = 0; k < NV_HS; k++) \{
+                    NV_LDB(bm, 1)
+                    NV_TGETB(bm[0], kv, kz + c * NV_HD + 16 * k, NV_HD)
+                    NV_MUL(s, 0, qm[k], NV_QS, NV_HD, bm[0], kv, NV_HD, 1)
+                }
+                NV_PUT(s, 0, ss, st * NV_AK + c, NV_AK)
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            // a lane has half a step's positions of one token, and its partner the others
+            float y[NV_AY];
+            float n = -1e30f;
+            int yo = (st + tok) * NV_AK + ln / 16 * NV_AY;
+            int yp = p0 + ln / 16 * NV_AY;
+            for (int j = 0; j < NV_AY; j++) \{
+                y[j] = yp + j <= mine && yp + j < last NV_IN_WIN ? NV_SOFT(ss[yo + j]) : -1e30f;
+                n = max(n, y[j]);
+            }
+            n = max(n, simd_shuffle_xor(n, 16u));
+            if (simd_max(n - m) > NV_RISE) \{
+                n = max(n, m);
+                float f = exp(m - n);
+                m = n;
+                sum *= f;
+                if (!fresh) \{
+                    if (ln < 16) tf[st + tok] = f;
+                    for (int j = 0; j < NV_HS; j++) \{
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        NV_PUT(o, j, mo, 0, 16)
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        for (int i = 0; i < 8; i++) mo[ln + 32 * i] *= tf[st + (ln + 32 * i) / 16];
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        NV_GETC(o, j, mo, 0, 16)
+                    }
+                }
+                fresh = false;
+            }
+            for (int j = 0; j < NV_AY; j++) \{
+                float e = exp(y[j] - m);
+                sum += e;
+                es[yo + j] = half(e);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int c = 0; c < NV_AK; c += 16) \{
+                NV_LDA(am, 1)
+                NV_GETA(am[0], es, st * NV_AK + c, NV_AK)
+                for (int j = 0; j < NV_HS; j++) \{
+                    NV_LDB(bm, 1)
+                    NV_TGETBV(bm[0], kv, vz + c * NV_HD + 16 * j, NV_HD)
+                    NV_MUL(o, j, am[0], es, NV_AK, bm[0], kv, NV_HD, 0)
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        sum = 1.0f / (sum + simd_shuffle_xor(sum, 16u));
+        // a lane writes 8 numbers of a token at a time
+        int lt = ln / 2;
+        sum = simd_shuffle(sum, ushort(lt));
+        int lo = lt * 16 + ln % 2 * 8;
+        int tl = s0 % ts * 16 + lt;
+    #if NV_OF
+        device float *ob = out + (
+    #else
+        device half *ob = out + (
+    #endif
+            uint(t0 + tl) * uint(nh * NV_HD) + uint((h0 + s0 / ts) * NV_HD + ln % 2 * 8));
+        for (int j = 0; j < NV_HS; j++) \{
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            NV_PUT(o, j, mo, 0, 16)
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+    #if NV_OF
+            if (tl < nt) \{
+                *(device float4 *)(ob + 16 * j) = float4(mo[lo], mo[lo + 1], mo[lo + 2], mo[lo + 3]) * sum;
+                *(device float4 *)(ob + 16 * j + 4) = float4(mo[lo + 4], mo[lo + 5], mo[lo + 6], mo[lo + 7]) * sum;
+            }
+    #else
+            uint4 y;
+            for (int i = 0; i < 4; i++) y[i] = as_type<uint>(half2(half(mo[lo + 2 * i] * sum), half(mo[lo + 2 * i + 1] * sum)));
+            if (tl < nt) *(device uint4 *)(ob + 16 * j) = y;
+    #endif
+        }
+    }
+"""

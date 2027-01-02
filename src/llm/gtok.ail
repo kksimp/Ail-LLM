@@ -1436,6 +1436,8 @@ pub struct DTok
     sd SDev?
     ## `--gpu-token q35`, `dory` and `hyb`: ail-llm's own plans (gown.ail); `none` otherwise.
     own OwnDev? = none
+    ## `--gpu-token stdh` and `stdf` by the plan for CUDA and Vulkan (gnv.ail), where it runs the model.
+    nv NvDev? = none
     st ref TokState
     pub maxn int
 
@@ -1703,7 +1705,9 @@ fn tdev_prefill(m Model, td TDev, toks List[int], pos0 int, want int) TokOut ! F
 ## the CPU reference in the CPU mode (whose cache must hold `pos` positions).
 fn dtok_token(m Model, dt DTok, tok int, pos int, want int) TokOut ! Fail
     if qd := dt.own
-        return q35_tok(m, qd, [tok], embed_row(m, tok), pos, want)
+        return q35_tok(m, qd, [tok], own_xs(m, qd, [tok]), pos, want)
+    if nd := dt.nv
+        return nv_read(m, nd, [tok], pos, want)
     if sd := dt.sd
         return sdev_token(m, dt, sd, tok, pos, want)
     if td := dt.g
@@ -1741,6 +1745,8 @@ fn dtok_prefill(m Model, dt DTok, toks List[int], pos0 int, want int) TokOut ! F
             )?
             i += nt
         return out
+    if nd := dt.nv
+        return nv_read(m, nd, toks, pos0, want)
     if sd := dt.sd
         return sdev_prefill(m, dt, sd, toks, pos0, want)
     if td := dt.g
@@ -1864,8 +1870,19 @@ pub fn use_gpu_token(mut m Model, name str, picked bool = false) str
     if is_dory(m)
         return "--gpu-token {name}: not run: Dory 2.0 has its own plan, --gpu-token dory; decoding stays on the CPU"
     if picked
+        if not has_metal()
+            # Off a Mac only the plan of gnv.ail is faster than the CPU at everything.
+            most := if std_ctx_set(m) then ctx else std_limit(m, ctx, q35_grow_room())
+            if said := use_nv_token(mut m, name, most)
+                return said
         if why := nonempty(auto_waits(m))
             return "{why}; decoding stays on the CPU"
+        if not has_metal()
+            return "--gpu-token {name}: the plan for NVIDIA cards does not take this model or device (AIL_LLM_NV=1 says why; --gpu-token stdh runs the other forms); decoding stays on the CPU"
+    if (name == "stdf" or name == "stdh") and not has_metal() and not is_hyb(m) and hyb_takes(m)
+        # gnv.ail knows some of what std.gpu.token does not (gpt-oss), with faster experts than ghyb.ail's.
+        if said := use_nv_token(mut m, name, ctx)
+            return said
     if name == "hyb" or (name == "stdf" or name == "stdh") and (is_hyb(m) or hyb_takes(m))
         return use_hyb_token(mut m, name, ctx)
     if name == "gem" or (is_g4(m) or is_g3n(m)) and (name == "stdf" or name == "stdh")
@@ -1874,6 +1891,10 @@ pub fn use_gpu_token(mut m Model, name str, picked bool = false) str
         if std_kq(m)
             return use_std_token(mut m, name, planes, ctx)
         if why := nonempty(std_fmt_why(m))
+            # NVIDIA cards have products for more formats (gnv.ail).
+            if planes <= 0
+                if said := use_nv_token(mut m, name, ctx)
+                    return said
             return "--gpu-token {name}: not run: {why}; decoding stays on the CPU"
     if why := nonempty(arch_device_note(m))
         return "--gpu-token {name}: not run: {why}; decoding stays on the CPU"
@@ -2005,6 +2026,11 @@ pub fn tok_generate_after(
             or (std_float_drafts() and (sd0.on.pf != none or (sd0.on.dec == none and sd0.sim == none)))
         is_std = true
     drafting := o.lookup and want == 1 and can_draft
+    # The plan of gnv.ail makes several greedy tokens a run, kept in `ready` as a draft's are; its cache holds all but the last.
+    chained := want == 1 and dt.nv != none
+    # So does a plan of our own, where its steps need only the token (`OwnDev.steps`). Its states cannot be cut, so the device's ids are
+    # at once all that it read.
+    mut runs := want == 1 and dt.own != none
     mut hist := new_index()
     if drafting
         for t in prompt
@@ -2069,14 +2095,56 @@ pub fn tok_generate_after(
         if out.len() == o.max_tokens
             break
         pos := prompt.len() + out.len() - 1
-        if drafting and not cpu
-            hist.add(nxt)
+        if (drafting or chained or runs) and not cpu
+            if drafting
+                hist.add(nxt)
             if known and fed > 0
                 # A drafted token the model chose: the cache holds it.
                 fed -= 1
-                dt.st.ids.push(nxt)
+                if not runs
+                    dt.st.ids.push(nxt)
                 continue
         passes += 1
+        if not cpu and chained
+            if nd := dt.nv
+                # one token first, then more as the output grows: a short answer runs few steps for nothing
+                k := out.len().min(o.max_tokens - out.len()).min(dt.maxn - pos)
+                if got := nd.steps(m, nxt, pos, k)
+                    dt.st.ids.push(nxt)
+                    ready = got
+                    fed = got.len() - 1
+                    sizes[1] += got.len()
+                    passes += got.len() - 1
+                    continue
+                else err
+                    io.eprint("--gpu-token: {err.msg}; the generation goes on on the CPU")
+                    cpu = true
+                    ls = feed(m, mut c, prompt.concat(out), false)
+                    continue
+        if not cpu and runs
+            if qd := dt.own
+                k := out.len().min(o.max_tokens - out.len()).min(dt.maxn - pos)
+                if got := qd.steps(m, nxt, pos, k)
+                    if ts := got
+                        if ts.any(|t| t < 0 or t >= qd.vocab())
+                            io.eprint("--gpu-token: {NAN_SCORES}; the generation goes on on the CPU")
+                            cpu = true
+                            ls = feed(m, mut c, prompt.concat(out), false)
+                            continue
+                        dt.st.ids.push(nxt)
+                        dt.st.ids.extend(ts[..ts.len() - 1])
+                        ready = ts
+                        fed = ts.len() - 1
+                        sizes[1] += ts.len()
+                        passes += ts.len() - 1
+                        continue
+                    elif k > 1
+                        runs = false
+                else err
+                    io.eprint("--gpu-token: {err.msg}; the generation goes on on the CPU")
+                    cpu = true
+                    ls = feed(m, mut c, prompt.concat(out), false)
+                    continue
         if not cpu
             mut d := List[int]()
             mut alt := List[int]()

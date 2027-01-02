@@ -96,10 +96,11 @@ A prompt on the command line and `serve` start each model with the fastest setti
 | Mac | other models without experts | `--gpu-token stdh`; the CPU where the GPU does not take the model yet, as standard error says |
 | Mac | mixtures of experts | the CPU, which generates more than twice as fast as the GPU forms ([#820](https://github.com/kksimp/Ail-LLM/issues/820)) |
 | Mac | weights over 60% of the machine's memory | the CPU, which also runs files larger than memory; the GPU forms were never tried there |
-| Windows, Linux | all | the CPU |
+| Windows, Linux with an NVIDIA driver | GGUF files of the families the plan of `src/llm/gnv.ail` takes: Llama, Mistral, Qwen 2 and 3, Gemma 3, Granite, MiniCPM, SmolLM2 and others with RMSNorm and a gated feed-forward | `--gpu-token stdh`, on CUDA; the CPU where the card has no memory for the model |
+| Windows, Linux | all others | the CPU |
 
 On the CPU a GGUF file runs with `--act 8`, which loses what llama.cpp loses ([QUALITY.md](QUALITY.md)); an MLX directory
-runs in the exact mode. On Windows and Linux the GPU forms are experimental and have to be asked for.
+runs in the exact mode. On Windows and Linux the other GPU forms are experimental and have to be asked for.
 
 - The GPU's cache grows with the text, up to the trained context and an eighth of the machine's memory (at least 4,096 positions); a longer
   request, or one past a size set with `--gpu-ctx`, runs on the CPU as in the last row.
@@ -2630,6 +2631,30 @@ tokens (`rt.vec_rows4q8t_*`, x86-64), a Q8_0 product of 2 tokens costs about 1.7
 token's instead of 4. Compare plain and drafted runs with `tools/draftbench/mtp/mtpbench.py`.
 Where a pass costs more than it brings, the self-check turns the blocks off.
 
+## Language models on an NVIDIA card
+
+On CUDA and on Vulkan `--gpu-token stdh` and `stdf` run a GGUF model on a plan of their own (`src/llm/gnv.ail`, kernels in
+`src/llm/gnv_msl.ail`) where it takes the model, else on `std.gpu.token`'s. The load turns the matrices on the card into rows
+of four, up to 8 greedy tokens are made in one run without the host, and a prompt is read on the tensor cores in passes of up
+to 1,536 tokens.
+
+- It takes models with RMSNorm and a gated feed-forward (Llama, Mistral, Qwen 2 and 3, SmolLM, Gemma 2 and 3 with their windows,
+  later norms and soft caps, OLMo 2, Granite, MiniCPM, Hunyuan), those with LayerNorms and plain feed-forwards, also both sublayers of one
+  input (GPT-2, GPT-NeoX, StarCoder 2, Falcon, StableLM 2), and matrices in Q2_K to Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4, F16 and BF16.
+  Q4_0, IQ4_NL and IQ4_XS stay at 4.5 bits a weight on the card.
+  With experts too (`src/llm/gnv_moe.ail`): Granite 3.1's, OLMoE's, Qwen 3's, with a shared expert where the file has one, also
+  one with a gate (Qwen 2 MoE), and gpt-oss's with its sinks. It does not take groups of experts, experts with a norm after them, ALiBi, heads that
+  are no multiple of 32 numbers wide (Phi 2), IQ1 to IQ3 or MLX directories. `AIL_LLM_NV=1` says why a model is not taken, `AIL_LLM_NV=0` turns the plan off.
+- The cache starts with room for 4,096 positions (`AIL_LLM_GPU_START`) and grows with the text, up to what `--gpu-ctx`'s
+  default allows. Where the card has no memory left the generation goes on on the CPU.
+- The numbers are not the CPU's bits; the greedy tokens were the CPU's on the checked prompts.
+- For measuring: `AIL_LLM_NV_TIME=1` prints the time of each run, `=2` also that of each kind of job in a prompt's passes;
+  `AIL_LLM_NV_PASS` is the longest pass, `AIL_LLM_NV_HALF` the columns summed in half precision before they join the full sums
+  (0: none), `AIL_LLM_NV_SPLIT` the least width of a matrix's column pieces in short passes (0: none), `AIL_LLM_NV_ASG`, `_AH`,
+  `_AK` and `_QG` the attention's threadgroups, `AIL_LLM_NV_WARM=0` leaves out the first runs at the load.
+- `embed --gpu` and rerankers make their attention in the same tiles on a card with tensor cores; `AIL_LLM_ENC_CARD=threads` makes it a
+  thread a query instead, `=tiles` takes the tiles without tensor cores too.
+
 ## Recurrent and hybrid models on the GPU
 
 `--gpu-token hyb` (`stdf` and `stdh` mean the same for these models) runs whole tokens and prompts of up to 256 tokens a pass
@@ -2668,11 +2693,26 @@ of 32, 64, 128 or 256 numbers.
 
 `tools/gpu_kinds.sh` makes a small file of random weights for each of these kinds and compares the GPU's text with the exact CPU mode's.
 
-`AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
+`AIL_LLM_HYB_PROF=1` prints each stage's time a pass, each job run alone, `=2` what each stage costs the whole run (its tokens are then not right), `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
 a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the matrices that read the same input into one.
 `AIL_LLM_HYB_ATTP="HEADS PARTS"` sets how a written token's attention is spread: the query heads a threadgroup and the parts of the
-positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more.
-On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`); `AIL_LLM_HYB_AHEAD=0` turns that off.
+positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more on
+Metal. On CUDA and Vulkan one query head is a threadgroup and the parts are as many as fill a card of 46 processors, 8 at most.
+A group of lanes takes four positions at a time there; `AIL_LLM_HYB_ATTB=1` makes it one.
+On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`), on CUDA and Vulkan the list of a step's jobs
+is made once for all positions; `AIL_LLM_HYB_AHEAD=0` turns both off. `AIL_LLM_OWN_TIME=1` prints how long each step's launches and the
+wait for the card take there.
+On CUDA and Vulkan a step has fewer jobs than elsewhere (`src/llm/gkprod_lean.ail`): a product adds to the residual itself and the one
+after it norms its own input; an attention makes its own query, key and value from their product
+(`src/llm/ghyb_attq.ail`); `AIL_LLM_NV_LEAN=0` turns both off. Where a step needs nothing but its token, up to 8 greedy tokens are made
+in one run, each step taking its embedding row from the packed table on the card; `AIL_LLM_OWN_STEPS=1` makes one a run.
+On CUDA and Vulkan these plans, Gemma 4's and Dory's pack their matrices and multiply as the plan for NVIDIA cards does
+(`src/llm/gkprod_nv.ail`), gate, up and the activation in one product; the routed experts stay in the file's blocks. Hybrid kinds and
+Gemma 4 also make a pass's attention in that plan's tiles (`src/llm/gnv_attw.ail` for heads of 512 numbers), a token's in parts on all
+of the card, a delta net's pass with kernels of its own (`src/llm/gnv_gdn.ail`), and take up to 1,024 tokens a pass there, not 256. The card unpacks a pass's rows of the embedding table
+and of Gemma 4's per-layer table (`src/llm/gkrows.ail`), where they are in Q4_K, Q5_K, Q6_K or Q8_0.
+`AIL_LLM_NV_TILES=0` turns the attention's tiles off, `AIL_LLM_NV=0` all of it. With `AIL_LLM_NV_FOLD=1` the product after
+a token's attention adds the attention's parts itself (off until it is timed).
 
 ## Gemma 4 on the GPU
 
@@ -4270,9 +4310,12 @@ src/llm/ernie5.ail     ERNIE 5.5 Flash: DeepSeek V4's streams and compressed att
 src/llm/maxwell.ail    Maxwell V1 Flash: MiniMax M3's block-sparse attention in DeepSeek V4's streams (`maxwell-moe`)
 src/llm/nemo.ail       NemoChonk: three residual streams, delta-net layers of three updates a token, picked attention (`nemochonk`)
 src/llm/gdory.ail      Dory 2.0's whole-token GPU plan (`--gpu-token dory`)
+src/llm/gnv.ail        the whole-token plan for NVIDIA cards on CUDA and Vulkan (`--gpu-token stdh`); its kernels in gnv_msl.ail
 src/llm/ghyb.ail       the whole-token GPU plan of recurrent and hybrid models (`--gpu-token hyb`); RWKV in ghyb_rwkv.ail and ghyb_rwkv6.ail, latent attention in ghyb_mla.ail, experts in ghyb_moe.ail, delta nets in ghyb_gdn.ail, other attention kinds in ghyb_attx.ail, a token's attention over the whole chip in ghyb_attp.ail, biases, norms and activations in ghyb_opts.ail
 src/llm/ggem.ail       the whole-token GPU plan of Gemma 4 (`--gpu-token gem`)
 src/llm/gkprod.ail     the matrix products of gdory.ail's, ghyb.ail's and ggem.ail's plans, in the file's GGUF blocks
+src/llm/gkprod_nv.ail  the same products on CUDA and Vulkan, with the packed matrices and kernels of gnv.ail
+src/llm/gkrows.ail     the rows of a pass's tokens in an embedding table, unpacked on the card (CUDA, Vulkan)
 src/llm/gahead.ail     the next token's step of ghyb.ail's and ggem.ail's plans encoded while one runs (Metal)
 src/llm/gown.ail       what gq35.ail's, gdory.ail's, ghyb.ail's and ggem.ail's plans have in common: states, caches, prompts' starts
 src/llm/dory2.ail      Dory 2.0: Gated DeltaProducts, attention and MLPs, the middle layers looped under a condition (`dory2`)

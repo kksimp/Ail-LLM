@@ -1,0 +1,200 @@
+# A pass of a gated delta net on CUDA and Vulkan: `q35_conv_pre` and `q35_gdn_simd` with Q35_PRE (gq35_pass.ail, gq35.ail), same
+# buffers and numbers. A head's state goes token by token, so a pass takes as long as its tokens' chain of waits: here the next
+# token's numbers are on their way from memory while one is worked on, and four rows' sums over the lanes are made together.
+# A single token has two jobs in place of three: every group of rows makes the sums of the convolution it needs itself, and the
+# kept inputs move on in the norm's job, when nobody reads them any more.
+
+GNV_GDN_MSL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    #define ND_AT 8
+
+    kernel void nv_conv_pre(device float *raw [[buffer(0)]], device float *hist [[buffer(1)]], device const float *cw [[buffer(2)]],
+        device float *out [[buffer(3)]], device const float *dt [[buffer(4)]], device const float *A [[buffer(5)]],
+        constant int &C [[buffer(6)]], constant int &nt [[buffer(7)]], constant int &rs [[buffer(8)]], constant int &nk [[buffer(9)]],
+        constant int &nv [[buffer(10)]], constant int &hk [[buffer(11)]], constant int &bo [[buffer(12)]],
+        uint gid [[thread_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float sh[ND_AT * Q35_PER];
+        int c = int(gid);
+        if (c >= C) \{
+            int tt = (c - C) / nv;
+            int h = (c - C) % nv;
+            if (tt >= nt) return;
+            device float *b = raw + long(tt) * long(rs) + long(bo);
+            float av = b[Q35_AI(h)] + dt[h];
+            float sp = av > 20.0f ? av : log(1.0f + exp(av));
+            b[Q35_AI(h)] = exp(A[h] * sp);
+            b[Q35_BI(h)] = 1.0f / (1.0f + exp(-b[Q35_BI(h)]));
+            return;
+        }
+        // the three inputs before the next ND_AT, then those
+        float v[3 + ND_AT];
+        for (int i = 0; i < 3; i++) v[i] = hist[i * C + c];
+        float w0 = cw[4 * c];
+        float w1 = cw[4 * c + 1];
+        float w2 = cw[4 * c + 2];
+        float w3 = cw[4 * c + 3];
+        int head = c / hk;
+        float qs = head < nk ? rsqrt(float(hk)) : 1.0f;
+        for (int t0 = 0; t0 < nt; t0 += ND_AT) \{
+            for (int i = 0; i < ND_AT; i++) v[3 + i] = raw[long(min(t0 + i, nt - 1)) * long(rs) + long(c)];
+            float z[ND_AT];
+            for (int i = 0; i < ND_AT; i++) \{
+                z[i] = w0 * v[i] + w1 * v[i + 1] + w2 * v[i + 2] + w3 * v[i + 3];
+                z[i] = z[i] / (1.0f + exp(-z[i]));
+            }
+            if (head < 2 * nk) \{
+                float4 a = float4(z[0], z[1], z[2], z[3]);
+                float4 b = float4(z[4], z[5], z[6], z[7]);
+                a = simd_sum(a * a);
+                b = simd_sum(b * b);
+                if (lane < ND_AT) sh[int(sg) * ND_AT + int(lane)] = lane < 4 ? a[lane] : b[lane - 4];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int i = 0; i < ND_AT; i++) \{
+                    float s = 0.0f;
+                    for (int k = 0; k < Q35_PER; k++) s += sh[k * ND_AT + i];
+                    z[i] *= rsqrt(s + Q35_L2) * qs;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int i = 0; i < ND_AT; i++)
+                if (t0 + i < nt) out[long(t0 + i) * long(C) + long(c)] = z[i];
+            int n = min(nt - t0, ND_AT);
+            float h0 = v[n];
+            float h1 = v[n + 1];
+            float h2 = v[n + 2];
+            v[0] = h0;
+            v[1] = h1;
+            v[2] = h2;
+        }
+        for (int i = 0; i < 3; i++) hist[i * C + c] = v[i];
+    }
+
+    kernel void nv_gdn_pre(device const float *cv [[buffer(0)]], device const float *ba [[buffer(1)]],
+        device const float *dt [[buffer(2)]], device const float *A [[buffer(3)]], device float *S [[buffer(4)]], device float *o [[buffer(5)]],
+        constant int &nk [[buffer(6)]], constant int &nv [[buffer(7)]], constant int &hk [[buffer(8)]], constant int &hv [[buffer(9)]],
+        constant int &nt [[buffer(10)]], constant int &conv [[buffer(11)]], constant int &rs [[buffer(12)]], constant int &bo [[buffer(13)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int row = int(tid) / 32 * 4;
+        if (row >= nv * hv) return;
+        int h = row / hv;
+        int kh = Q35_KH;
+        float4 s[Q35_PER];
+        device float *S0 = S + long(row) * long(hk) + long(lane);
+        for (int r = 0; r < Q35_PER; r++) s[r] = float4(S0[32 * r], S0[hk + 32 * r], S0[2 * hk + 32 * r], S0[3 * hk + 32 * r]);
+        device const float *q = cv + long(kh * hk + int(lane));
+        device const float *k = q + nk * hk;
+        device const float4 *vp = (device const float4 *)(cv + long(2 * nk * hk + row));
+        device const float *gp = ba + long(bo + Q35_AI(h));
+        device const float *bp = ba + long(bo + Q35_BI(h));
+        float qn[Q35_PER];
+        float kn[Q35_PER];
+        for (int r = 0; r < Q35_PER; r++) \{ qn[r] = q[32 * r]; kn[r] = k[32 * r]; }
+        float4 vn = vp[0];
+        float gn = gp[0];
+        float bn = bp[0];
+        for (int tt = 0; tt < nt; tt++) \{
+            float qv[Q35_PER];
+            float kc[Q35_PER];
+            for (int r = 0; r < Q35_PER; r++) \{ qv[r] = qn[r]; kc[r] = kn[r]; }
+            float4 v = vn;
+            float g = gn;
+            float beta = bn;
+            long a = long(min(tt + 1, nt - 1));
+            for (int r = 0; r < Q35_PER; r++) \{ qn[r] = q[a * long(conv) + long(32 * r)]; kn[r] = k[a * long(conv) + long(32 * r)]; }
+            vn = vp[a * long(conv / 4)];
+            gn = gp[a * long(rs)];
+            bn = bp[a * long(rs)];
+            float4 kv = float4(0.0f);
+            for (int r = 0; r < Q35_PER; r++) \{ s[r] = s[r] * g; kv += s[r] * kc[r]; }
+            kv = simd_sum(kv);
+            float4 d = (v - kv) * beta;
+            float4 y = float4(0.0f);
+            for (int r = 0; r < Q35_PER; r++) \{ s[r] = s[r] + kc[r] * d; y += s[r] * qv[r]; }
+            y = simd_sum(y);
+            if (lane == 0) *(device float4 *)(o + (long(tt) * long(nv * hv) + long(row))) = y;
+        }
+        for (int r = 0; r < Q35_PER; r++) \{
+            S0[32 * r] = s[r].x;
+            S0[hk + 32 * r] = s[r].y;
+            S0[2 * hk + 32 * r] = s[r].z;
+            S0[3 * hk + 32 * r] = s[r].w;
+        }
+    }
+
+    // One token: the convolution, the head's rate and decay, and four rows of its state.
+    kernel void nv_gdn_one(device const float *raw [[buffer(0)]], device const float *hist [[buffer(1)]], device const float *cw [[buffer(2)]],
+        device const float *dt [[buffer(3)]], device const float *A [[buffer(4)]], device float *S [[buffer(5)]], device float *o [[buffer(6)]],
+        constant int &nk [[buffer(7)]], constant int &nv [[buffer(8)]], constant int &hk [[buffer(9)]], constant int &hv [[buffer(10)]],
+        constant int &C [[buffer(11)]], constant int &bo [[buffer(12)]],
+        uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int row = int(tid) / 32 * 4;
+        if (row >= nv * hv) return;
+        int h = row / hv;
+        int kh = Q35_KH;
+        float4 s[Q35_PER];
+        device float *S0 = S + long(row) * long(hk) + long(lane);
+        for (int r = 0; r < Q35_PER; r++) s[r] = float4(S0[32 * r], S0[hk + 32 * r], S0[2 * hk + 32 * r], S0[3 * hk + 32 * r]);
+        float av = raw[bo + Q35_AI(h)] + dt[h];
+        float g = exp(A[h] * (av > 20.0f ? av : log(1.0f + exp(av))));
+        float beta = 1.0f / (1.0f + exp(-raw[bo + Q35_BI(h)]));
+        // this lane's numbers of the query's and the key's head
+        float2 qk[Q35_PER];
+        float2 n2 = float2(0.0f);
+        for (int r = 0; r < Q35_PER; r++) \{
+            int cq = kh * hk + int(lane) + 32 * r;
+            int ck = cq + nk * hk;
+            float4 wq = *(device const float4 *)(cw + 4 * cq);
+            float4 wk = *(device const float4 *)(cw + 4 * ck);
+            float2 z = float2(wq.x * hist[cq] + wq.y * hist[C + cq] + wq.z * hist[2 * C + cq] + wq.w * raw[cq],
+                wk.x * hist[ck] + wk.y * hist[C + ck] + wk.z * hist[2 * C + ck] + wk.w * raw[ck]);
+            z = z / (1.0f + exp(-z));
+            qk[r] = z;
+            n2 += z * z;
+        }
+        n2 = simd_sum(n2);
+        float qi = rsqrt(n2.x + Q35_L2) * rsqrt(float(hk));
+        float ki = rsqrt(n2.y + Q35_L2);
+        float4 v = float4(0.0f);
+        int c = 2 * nk * hk + row + int(lane);
+        if (lane < 4) \{
+            float a = cw[4 * c] * hist[c] + cw[4 * c + 1] * hist[C + c] + cw[4 * c + 2] * hist[2 * C + c] + cw[4 * c + 3] * raw[c];
+            v[lane] = a / (1.0f + exp(-a));
+        }
+        float4 kv = v;
+        for (int r = 0; r < Q35_PER; r++) \{ s[r] = s[r] * g; kv -= s[r] * (qk[r].y * ki); }
+        float4 d = simd_sum(kv) * beta;
+        float4 y = float4(0.0f);
+        for (int r = 0; r < Q35_PER; r++) \{ s[r] = s[r] + (qk[r].y * ki) * d; y += s[r] * (qk[r].x * qi); }
+        y = simd_sum(y);
+        if (lane == 0) *(device float4 *)(o + row) = y;
+        for (int r = 0; r < Q35_PER; r++) \{
+            S0[32 * r] = s[r].x;
+            S0[hk + 32 * r] = s[r].y;
+            S0[2 * hk + 32 * r] = s[r].z;
+            S0[3 * hk + 32 * r] = s[r].w;
+        }
+    }
+
+    // `q35_gnorm_simd` of one token, and the convolution's inputs move on: each of the C channels is one thread's.
+    kernel void nv_gnorm_one(device const float *o [[buffer(0)]], device const float *raw [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *out [[buffer(3)]], device float *hist [[buffer(4)]], constant int &hv [[buffer(5)]], constant int &epsb [[buffer(6)]],
+        constant int &nv [[buffer(7)]], constant int &C [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int i = int(g) * hv + int(t);
+        float v = o[i];
+        sh[sg] = simd_sum(v * v);
+        for (int c = i; c < C; c += nv * hv) \{
+            hist[c] = hist[C + c];
+            hist[C + c] = hist[2 * C + c];
+            hist[2 * C + c] = raw[c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < hv / 32; k++) a += sh[k];
+        float inv = rsqrt(a / float(hv) + as_type<float>(epsb));
+        float zv = raw[C + i];
+        out[i] = v * inv * w[t] * Q35_ZF(zv);
+    }
+"""

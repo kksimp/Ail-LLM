@@ -1,0 +1,114 @@
+use std.gpu
+
+# Rows of a table of the file made on the device: the host copies the tokens' packed rows, 4 to 8 times smaller than their
+# numbers, and a kernel unpacks them. The hybrid plans' and Gemma 4's embeddings and per-layer rows on an NVIDIA card.
+
+struct KRows
+    dev gpu.Device
+    p gpu.Pipeline
+    q QLin
+    raw gpu.Buffer
+    ## The most numbers of a row that are wanted.
+    cols int
+    scale float
+
+## The bytes of the first `n` numbers of a row in `fmt`, 0 where no kernel here unpacks them.
+fn krows_bytes(fmt int, n int) int
+    if fmt == FMT_Q8_0
+        return if n % 32 == 0 then n / 32 * 34 else 0
+    if not [FMT_Q4_K, FMT_Q5_K, FMT_Q6_K].contains(fmt) or n % 256 != 0
+        return 0
+    n / 256 * kblock_bytes(fmt)
+
+## The first `n` numbers of `q`'s rows times `scale`, up to `tm` rows at a time, or none where the host makes them.
+fn krows_open(dev gpu.Device, q QLin, n int, scale float, tm int) KRows? ! Fail
+    rb := krows_bytes(q.fmt, n)
+    if not nv_on(dev) or rb == 0 or krows_bytes(q.fmt, q.cols) == 0 or n > q.cols or q.dv != none
+        return none
+    f := if q.fmt
+        == FMT_Q8_0 then 8 elif q.fmt
+        == FMT_Q6_K then 6 elif q.fmt
+        == FMT_Q5_K then 5 else 4
+    p := dev.pipeline("#define KR_F {f}\n{GNV_HEAD_MSL}\n{KROWS_MSL}", "kr_rows") else err
+        return Fail(msg: "kr_rows: {err}")
+    KRows(dev: dev, p: p, q: q, raw: nv_buf(dev, tm * rb + 16)?, cols: n, scale: scale)
+
+## Copies the first `n` numbers of the rows `toks` packed and gives the job that writes them to `out`, one row after the other.
+fn KRows.job(self, d bytes, toks List[int], n int, out gpu.Buffer) gpu.Job
+    rb := krows_bytes(self.q.fmt, n)
+    step := krows_bytes(self.q.fmt, self.q.cols)
+    all := bytes.concat([d[self.q.woff + t * step..self.q.woff + t * step + rb] for t in toks])
+    self.raw.put_range(0, all, 0, all.len())
+    gpu.Job(p: self.p, bufs: [self.raw, out], consts: [n, rb, fbits(self.scale)], n: toks.len() * n)
+
+# A thread a number. KR_F is the format: 4 Q4_K, 5 Q5_K, 6 Q6_K, 8 Q8_0.
+KROWS_MSL := """
+    kernel void kr_rows(device const uchar *q [[buffer(0)]], device float *out [[buffer(1)]], constant uint &cols [[buffer(2)]],
+        constant uint &rb [[buffer(3)]], constant int &scaleb [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        uint c = i % cols;
+        device const uchar *row = q + long(i / cols) * long(rb);
+        float v;
+    #if KR_F == 8
+        device const uchar *b = row + long(c >> 5) * 34;
+        int z = int(b[2u + (c & 31u)]);
+        v = nv_h(ushort(uint(b[0]) | (uint(b[1]) << 8))) * float(z > 127 ? z - 256 : z);
+    #elif KR_F == 6
+        device const uchar *b = row + long(c >> 8) * 210;
+        uint n = (c >> 7) & 1u;
+        uint k = (c >> 5) & 3u;
+        uint l = c & 31u;
+        uint lo = (uint(b[64u * n + 32u * (k & 1u) + l]) >> (4u * (k >> 1))) & 15u;
+        uint hi = (uint(b[128u + 32u * n + l]) >> (2u * k)) & 3u;
+        int s = int(b[192u + 8u * n + 2u * k + (l >> 4)]);
+        v = nv_h(ushort(uint(b[208]) | (uint(b[209]) << 8))) * float(s > 127 ? s - 256 : s) * float(int(lo | (hi << 4)) - 32);
+    #else
+        uint bb = KR_F == 5 ? 176u : 144u;
+        device const uchar *b = row + long(c >> 8) * long(bb);
+        uint s = (c >> 5) & 7u;
+        uint l = c & 31u;
+        uint z = (uint(b[bb - 128u + 32u * (s >> 1) + l]) >> (4u * (s & 1u))) & 15u;
+    #if KR_F == 5
+        z |= ((uint(b[16u + l]) >> s) & 1u) << 4;
+    #endif
+        uint j = s & 3u;
+        uint ls;
+        uint lm;
+        if (s < 4u) \{
+            ls = uint(b[4u + j]) & 63u;
+            lm = uint(b[8u + j]) & 63u;
+        } else \{
+            ls = (uint(b[12u + j]) & 15u) | ((uint(b[4u + j]) >> 6) << 4);
+            lm = (uint(b[12u + j]) >> 4) | ((uint(b[8u + j]) >> 6) << 4);
+        }
+        v = nv_h(ushort(uint(b[0]) | (uint(b[1]) << 8))) * float(ls) * float(z)
+            - nv_h(ushort(uint(b[2]) | (uint(b[3]) << 8))) * float(lm);
+    #endif
+        out[i] = v * as_type<float>(scaleb);
+    }
+"""
+
+## Whole rows and their starts are `dequant_row`'s numbers.
+@needs(fs) @test fn rows_of_a_table_are_the_hosts()
+    dev := gpu.open() else return
+    if not nv_on(dev)
+        return
+    bf := f16_table()
+    for fmt in [FMT_Q4_K, FMT_Q5_K, FMT_Q6_K, FMT_Q8_0]
+        cols := 768
+        d := nvt_blocks(fmt, 9 * cols / (if fmt == FMT_Q8_0 then 32 else 256), 5)
+        q := test_glin(0, 9, cols, fmt, 0, 0)
+        r := krows_open(dev, q, cols, 1.5, 4)? else
+            assert(false, "no kernel for {fmt_name(fmt)}")
+            return
+        toks := [7, 0, 8, 3]
+        for n in [cols, 256]
+            out := nv_buf(dev, 16 * cols)?
+            dev.run_all([r.job(d, toks, n, out)]) else err
+                return nv_fail(err)
+            got := out.read_f32(4 * n)
+            for i in 0..4 * n
+                want := dequant_row(d, q, bf, toks[i / n])[i % n] * 1.5
+                assert(
+                    (got[i] - want).abs() <= 0.000001 * want.abs() + 0.0000000001,
+                    "{fmt_name(fmt)}, {n} a row, {i}: {got[i]} for {want}",
+                )

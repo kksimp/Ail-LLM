@@ -1,0 +1,150 @@
+# A prompt pass's attention for heads of 512 numbers on CUDA and Vulkan (Gemma 4's layers without a window): `nv_att` (gnv_msl.ail)
+# keeps a head's queries and sums in one SIMD group's registers, which hold 256 numbers at most. Needs GNV_COOP_MSL before it.
+
+NV_ATTW_SG := 8
+
+GNV_ATTW_MSL := """
+    // A query head of NV_HD numbers and strips of 16 tokens a threadgroup of NV_WG SIMD groups: NV_WP of them share a strip, each with
+    // 128 numbers of the head, and add up each other's scores. One walk of the caches, 16 positions a step, whose keys and then whose
+    // values are in the same threadgroup memory; the next step's are on their way from memory meanwhile. The values are summed as
+    // nv_att sums them.
+    #define NV_WP (NV_HD / 128)
+    #define NV_WS (NV_WG / NV_WP)
+    #define NV_RISE 6.0f
+    // a thread's part of 16 positions' keys: 8 numbers, NV_WC times
+    #define NV_WC (16 * NV_HD / (32 * NV_WG) / 8)
+    #define NV_WR (2 * NV_WG)
+    kernel void nv_attw(device const half *qb [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &pos0 [[buffer(6)]],
+        constant int &ntok [[buffer(7)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup NV_TILE kv[16 * NV_HD / NV_TN];
+    #if NV_COOP
+    #define NV_WQ kv
+    #else
+        threadgroup NV_TILE qs[NV_WS * 16 * NV_HD / NV_TN];
+    #define NV_WQ qs
+    #endif
+        threadgroup float ss[NV_WG * 256];
+        threadgroup half es[NV_WG * 256];
+        threadgroup float tf[NV_WG * 16];
+        int h0 = int(g) % nh;
+        int t0 = int(g) / nh * (16 * NV_WS);
+        int nt = min(ntok - t0, 16 * NV_WS);
+        int last = pos0 + t0 + nt;
+        int from = NV_WIN > 0 ? max(pos0 + t0 - NV_WIN + 1, 0) / 16 * 16 : 0;
+        uint w = uint(nkv * NV_HD);
+        int s0 = int(sg);
+        int ln = int(lane);
+        int strip = s0 / NV_WP;
+        int part = s0 % NV_WP * 128;
+        int tok = ln % 16;
+        int mine = pos0 + t0 + strip * 16 + tok;
+        int row = int(tid) / (2 * NV_WG);
+        int col = int(tid) % (2 * NV_WG) * (8 * NV_WC);
+        uint kh = uint(h0 / (nh / nkv) * NV_HD + col);
+        NV_LDA(qm, 8)
+        for (int r = 0; r < NV_WS; r++) \{
+            int qo = NV_COOP ? 0 : r * 16 * NV_HD;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int t = r * 16 + row;
+            for (int i = 0; i < NV_WC; i++) \{
+                uint4 y = uint4(0u);
+                if (t < nt) y = *(device const uint4 *)(qb + (uint(t0 + t) * uint(nh * NV_HD) + uint(h0 * NV_HD + col + 8 * i)));
+                NV_ST8(NV_WQ, qo + row * NV_HD + col + 8 * i, y)
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (strip == r)
+                for (int k = 0; k < 8; k++) \{ NV_TGETA(qm[k], NV_WQ, qo + part + 16 * k, NV_HD) }
+        }
+        threadgroup float *mo = ss + s0 * 256;
+        float m = -1e20f;
+        float sum = 0.0f;
+        bool fresh = true;
+        NV_ACCS(o, 8)
+        uint4 kn[NV_WC];
+        uint4 vn[NV_WC];
+        for (int i = 0; i < NV_WC; i++) \{
+            uint a = uint(min(from + row, last - 1)) * w + kh + uint(8 * i);
+            kn[i] = *(device const uint4 *)(kc + a);
+            vn[i] = *(device const uint4 *)(vc + a);
+        }
+        for (int p0 = from; p0 < last; p0 += 16) \{
+            uint next = uint(min(p0 + 16 + row, last - 1)) * w + kh;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = 0; i < NV_WC; i++) NV_ST8(kv, row * NV_HD + col + 8 * i, kn[i])
+            for (int i = 0; i < NV_WC; i++) kn[i] = *(device const uint4 *)(kc + (next + uint(8 * i)));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            NV_ACCS(s, 1)
+            for (int k = 0; k < 8; k++) \{
+                NV_LDB(bm, 1)
+                NV_TGETB(bm[0], kv, part + 16 * k, NV_HD)
+                NV_MUL(s, 0, qm[k], NV_WQ, NV_HD, bm[0], kv, NV_HD, 1)
+            }
+            NV_PUT(s, 0, ss, s0 * 256, 16)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = 0; i < NV_WC; i++) NV_ST8(kv, row * NV_HD + col + 8 * i, vn[i])
+            for (int i = 0; i < NV_WC; i++) vn[i] = *(device const uint4 *)(vc + (next + uint(8 * i)));
+            // a lane has half a step's positions of one token, and its partner the others
+            float y[8];
+            float n = -1e30f;
+            int yp = p0 + ln / 16 * 8;
+            for (int j = 0; j < 8; j++) \{
+                float v = 0.0f;
+                for (int k = 0; k < NV_WP; k++) v += ss[(strip * NV_WP + k) * 256 + tok * 16 + ln / 16 * 8 + j];
+                y[j] = yp + j <= mine && yp + j < last && (NV_WIN == 0 || yp + j > mine - NV_WIN) ? v : -1e30f;
+                n = max(n, y[j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            n = max(n, simd_shuffle_xor(n, 16u));
+            if (simd_max(n - m) > NV_RISE) \{
+                n = max(n, m);
+                float f = exp(m - n);
+                m = n;
+                sum *= f;
+                if (!fresh) \{
+                    if (ln < 16) tf[s0 * 16 + tok] = f;
+                    for (int j = 0; j < 8; j++) \{
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        NV_PUT(o, j, mo, 0, 16)
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        for (int i = 0; i < 8; i++) mo[ln + 32 * i] *= tf[s0 * 16 + (ln + 32 * i) / 16];
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        NV_GETC(o, j, mo, 0, 16)
+                    }
+                }
+                fresh = false;
+            }
+            for (int j = 0; j < 8; j++) \{
+                float e = exp(y[j] - m);
+                sum += e;
+                es[s0 * 256 + tok * 16 + ln / 16 * 8 + j] = half(e);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            NV_LDA(am, 1)
+            NV_GETA(am[0], es, s0 * 256, 16)
+            for (int j = 0; j < 8; j++) \{
+                NV_LDB(bm, 1)
+                NV_TGETBV(bm[0], kv, part + 16 * j, NV_HD)
+                NV_MUL(o, j, am[0], es, 16, bm[0], kv, NV_HD, 0)
+            }
+        }
+        sum = 1.0f / (sum + simd_shuffle_xor(sum, 16u));
+        // a lane writes 8 numbers of a token at a time
+        int lt = ln / 2;
+        sum = simd_shuffle(sum, ushort(lt));
+        int lo = lt * 16 + ln % 2 * 8;
+        int tl = strip * 16 + lt;
+        device float *ob = out + (uint(t0 + tl) * uint(nh * NV_HD) + uint(h0 * NV_HD + part + ln % 2 * 8));
+        // the other SIMD groups have read the scores this one's memory held
+        for (int j = 0; j < 8; j++) \{
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            NV_PUT(o, j, mo, 0, 16)
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (tl < nt) \{
+                *(device float4 *)(ob + 16 * j) = float4(mo[lo], mo[lo + 1], mo[lo + 2], mo[lo + 3]) * sum;
+                *(device float4 *)(ob + 16 * j + 4) = float4(mo[lo + 4], mo[lo + 5], mo[lo + 6], mo[lo + 7]) * sum;
+            }
+        }
+    }
+"""

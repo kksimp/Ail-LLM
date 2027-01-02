@@ -1,0 +1,461 @@
+use std.gpu
+
+# Experts on gnv.ail's plan. A layer's experts are two stacks, all gates and ups and all downs, repacked as every matrix is,
+# so an expert is a range of groups of four rows. A token takes four dispatches: the router, with the norm of its input and
+# the pick (`nv_score`, `nv_pick`; a pass has one job for both, `nv_route`); the picked experts' gate and up, a slot each; and their down matrices in one walk, each times its
+# expert's weight, added to the residual.
+#
+# A prompt pass puts the (token, slot) pairs in the order of their experts on the card (`nv_plan`), and a product's tile is
+# up to NV_GT tokens of one expert: no tile waits for the host, and those past the last do nothing. What the down matrices
+# make stays a row a pair, and each token sums its own (`nv_gather`).
+
+struct NvMoe
+    n int
+    used int
+    ffn int
+    ## The router's rows in `float`, and its bias and what is added to the scores to pick by, `n` numbers each.
+    router gpu.Buffer
+    bias gpu.Buffer
+    gu NvMat
+    down NvMat
+    ## `GATE_SOFTMAX`, `GATE_SIGMOID` or `GATE_SOFTMAX_WEIGHT`.
+    gating int
+    norm bool
+    scale float
+    ## The weights of the shared expert's gate.
+    shg gpu.Buffer? = none
+
+## The most picks a token may have, and the numbers a token's picks take: their experts, then their weights.
+NV_PICKS := 32
+
+## The tokens of a tile of a pass's expert products, and the most tokens of a pass with experts.
+NV_MOE_GT := 32
+NV_MOE_PASS := 1024
+
+## Why the experts of `l` cannot run here, or "".
+fn nv_moe_why(d bytes, c Config, l Layer) str
+    mo := l.moe else return ""
+    if why := nonempty(std_moe_why(c, l))
+        return why
+    if c.norm_ln or c.parallel
+        return "experts behind LayerNorms and in parallel blocks are"
+    if mo.router_raw or mo.xo.len() > 0
+        return "a router of the layer's input is"
+    if mo.gating == GATE_SQRT_SOFTPLUS or mo.used > NV_PICKS or mo.router.rows != mo.n
+        return "this router is"
+    if mo.gstride != mo.ffn or mo.goff != 0 or mo.uoff != 0
+        return "gates and ups in one tensor are"
+    if mo.act != MOE_OAI and mo.act != (if c.act == ACT_GELU_TANH then MOE_GELU else MOE_SILU)
+        return "experts of another activation are"
+    if mo.dpad > 0 or not mo.exp_scale.is_empty() or mo.xin != none or mo.xdn != none
+        return "folded or scaled experts are"
+    for q in [mo.gate, mo.up, mo.down]
+        if not q.bias.is_empty() or q.rows % 4 != 0
+            return "experts with biases are"
+        if why := nonempty(nv_mat_why(d, q))
+            return "{why} is"
+    ""
+
+## The experts of `l` on the card, none for a layer without.
+fn NvUp.experts(self, m Model, l Layer) NvMoe? ! Fail
+    if not has_moe(l)
+        return none
+    mo := l.moe else return none
+    zeros := [0.0 for _ in 0..mo.n]
+    b := if mo.router.bias.is_empty() then zeros else mo.router.bias
+    s := if mo.sel_bias.is_empty() then zeros else mo.sel_bias
+    NvMoe(
+        n: mo.n,
+        used: mo.used,
+        ffn: mo.ffn,
+        router: fbuf(self.dev, nv_router(m, mo.router))?,
+        bias: fbuf(self.dev, b.concat(s))?,
+        gu: self.mat(m, [mo.gate, mo.up], [0, 0])?,
+        down: self.mat(m, [mo.down], [0])?,
+        gating: mo.gating,
+        norm: mo.norm,
+        scale: if mo.scale == 0.0 then 1.0 else mo.scale,
+        shg: if mo.sh_inp.is_empty() or mo.sh.is_empty() then none else fbuf(self.dev, mo.sh_inp)?,
+    )
+
+## The numbers of a router, whatever its format.
+fn nv_router(m Model, r Router) List[float]
+    if r.q.len() > 0
+        return [v for e in 0..r.rows for v in gdequant_row(m.d, r.q[0], m.bf, e)]
+    n := r.rows * r.cols
+    match r.dtype
+        "F32" => [m.d.f32_le(r.off + 4 * i) for i in 0..n]
+        "F16" => [m.d.f16_le(r.off + 2 * i) for i in 0..n]
+        _ => bf16_list(m.d, bf16_table(), r.off, n)
+
+GNV_MOE_MSL := """
+    // The experts of the token of each threadgroup and their weights: the norm of its x, a dot product an expert, the
+    // probabilities, the `k` largest (of equal ones the first). out: NV_PK numbers a token for the experts, as many for the weights.
+    // NV_PICK: x has the scores (`nv_score`), and a SIMD group picks.
+    #if NV_PICK
+    #define NV_ROUTE nv_pick
+    #else
+    #define NV_ROUTE nv_route
+    #endif
+    kernel void NV_ROUTE(device const float4 *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device const float4 *gw [[buffer(2)]],
+        device const float *bias [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], constant int &dim [[buffer(6)]],
+        constant int &k [[buffer(7)]], constant int &epsb [[buffer(8)]], constant int &gating [[buffer(9)]], constant int &norm [[buffer(10)]],
+        constant int &scaleb [[buffer(11)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float tp[512];
+        threadgroup float ts[512];
+    #if NV_PICK
+        for (int e = int(lane); e < n; e += 32) tp[e] = ((device const float *)x)[e];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    #else
+        int n4 = dim / 4;
+        device const float4 *xt = x + long(g) * long(n4);
+        float ss = 0.0f;
+        for (int i = int(lane); i < n4; i += 32) ss += dot(xt[i], xt[i]);
+        float c = rsqrt(simd_sum(ss) / float(dim) + as_type<float>(epsb));
+        for (int e = int(sg); e < n; e += 16) \{
+            device const float4 *we = w + long(e) * long(n4);
+            float s = 0.0f;
+            for (int i = int(lane); i < n4; i += 32) s += dot(we[i], xt[i] * gw[i]);
+            s = simd_sum(s) * c + bias[e];
+            if (lane == 0u) tp[e] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0u) return;
+    #endif
+        int l = int(lane);
+        float top = -INFINITY;
+        for (int e = l; e < n; e += 32) top = max(top, tp[e]);
+        top = simd_max(top);
+        float all = 0.0f;
+        for (int e = l; e < n; e += 32) all += exp(tp[e] - top);
+        all = simd_sum(all);
+        for (int e = l; e < n; e += 32) \{
+            float s = tp[e];
+            float q = gating == 1 ? exp(s - top) / all : (gating == 2 ? 1.0f / (1.0f + exp(-s)) : s);
+            tp[e] = q;
+            ts[e] = q + bias[n + e];
+        }
+        int id = 0;
+        for (int j = 0; j < k; j++) \{
+            float v = -INFINITY;
+            int at = 2147483647;
+            for (int e = l; e < n; e += 32) \{
+                float y = ts[e];
+                if (y > v) \{
+                    v = y;
+                    at = e;
+                }
+            }
+            float m = simd_max(v);
+            at = simd_min(v == m ? at : 2147483647);
+            if (at % 32 == l) ts[at] = -INFINITY;
+            if (l == j) id = at;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float q = l < k ? tp[id] : 0.0f;
+        if (gating == 3) \{
+            float m = simd_max(l < k ? q : -INFINITY);
+            float e = l < k ? exp(q - m) : 0.0f;
+            q = e / simd_sum(e);
+        }
+        if (norm != 0) q = q / max(simd_sum(q), 0.00006103515625f);
+        if (l < k) \{
+            out[long(g) * 64 + long(l)] = as_type<float>(id);
+            out[long(g) * 64 + 32 + long(l)] = q * as_type<float>(scaleb);
+        }
+    }
+
+    // The router's scores of one token: a SIMD group an expert.
+    kernel void nv_score(device const float4 *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device const float4 *gw [[buffer(2)]],
+        device const float *bias [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], constant int &dim [[buffer(6)]],
+        constant int &epsb [[buffer(7)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int e = int(i) / 32;
+        int n4 = dim / 4;
+        device const float4 *we = w + long(e) * long(n4);
+        float ss = 0.0f;
+        float s = 0.0f;
+        for (int j = int(lane); j < n4; j += 32) \{
+            float4 y = x[j];
+            ss += dot(y, y);
+            s += dot(we[j], y * gw[j]);
+        }
+        s = simd_sum(s) * rsqrt(simd_sum(ss) / float(dim) + as_type<float>(epsb)) + bias[e];
+        if (lane == 0u) out[e] = s;
+    }
+
+    // A pass's picks in the order of their experts, one threadgroup, a thread an expert. plan: 4 numbers a tile of up to
+    // NV_GT tokens (the expert, the first place, the tiles' tokens), `most` tiles, those past the last with no tokens; from
+    // 4 most on the token at each place; from 4 most + nt k on the place of each token's picks.
+    kernel void nv_plan(device const int *pick [[buffer(0)]], device int *plan [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &k [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &most [[buffer(5)]],
+        uint i0 [[thread_position_in_threadgroup]]) \{
+        threadgroup int tc[512];
+        int i = int(i0);
+        int c = 0;
+        if (i < n) \{
+            for (int t = 0; t < nt; t++)
+                for (int s = 0; s < k; s++) c += pick[t * 64 + s] == i ? 1 : 0;
+        }
+        tc[i] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int at = 0;
+        int tl = 0;
+        int all = 0;
+        for (int e = 0; e < n; e++) \{
+            int z = tc[e];
+            int y = (z + NV_GT - 1) / NV_GT;
+            at += e < i ? z : 0;
+            tl += e < i ? y : 0;
+            all += y;
+        }
+        if (i < n) \{
+            for (int j = 0; j * NV_GT < c; j++) \{
+                plan[4 * (tl + j)] = i;
+                plan[4 * (tl + j) + 1] = at + j * NV_GT;
+                plan[4 * (tl + j) + 2] = min(c - j * NV_GT, NV_GT);
+            }
+            int o = at;
+            for (int t = 0; t < nt; t++)
+                for (int s = 0; s < k; s++)
+                    if (pick[t * 64 + s] == i) \{
+                        plan[4 * most + o] = t;
+                        plan[4 * most + nt * k + t * k + s] = o;
+                        o = o + 1;
+                    }
+        }
+        for (int j = all + i; j < most; j += 512) plan[4 * j + 2] = 0;
+    }
+
+    // x += scale times the sum of each token's experts' outputs, by their weights: a thread four numbers.
+    kernel void nv_gather(device const half4 *y [[buffer(0)]], device const float *pick [[buffer(1)]], device const int *plan [[buffer(2)]],
+        device float4 *x [[buffer(3)]], constant int &dim [[buffer(4)]], constant int &k [[buffer(5)]], constant int &nt [[buffer(6)]],
+        constant int &most [[buffer(7)]], constant int &scaleb [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        int n4 = dim / 4;
+        int t = int(i) / n4;
+        int c = int(i) % n4;
+        float4 v = float4(0.0f);
+        for (int s = 0; s < k; s++)
+            v += float4(y[long(plan[4 * most + nt * k + t * k + s]) * long(n4) + long(c)]) * pick[t * 64 + 32 + s];
+        x[i] = x[i] + v * as_type<float>(scaleb);
+    }
+
+    // The shared expert's gate: a threadgroup a token.
+    #define NV_SHG(NAME, NV_T4, NORMED) \\
+    kernel void NAME(device const float4 *w [[buffer(0)]], device const NV_T4 *x [[buffer(1)]], device const float4 *gw [[buffer(2)]], \\
+        device NV_T4 *mid [[buffer(3)]], constant int &d4 [[buffer(4)]], constant int &n4 [[buffer(5)]], constant int &epsb [[buffer(6)]], \\
+        uint g [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], \\
+        uint lane [[thread_index_in_simdgroup]]) \{ \\
+        threadgroup float2 part[4]; \\
+        float2 s = float2(0.0f); \\
+        for (int i = int(ti); i < d4; i += 128) \{ \\
+            float4 y = float4(x[long(g) * long(d4) + long(i)]); \\
+            s += NORMED ? float2(dot(w[i], y), 0.0f) : float2(dot(w[i], y * gw[i]), dot(y, y)); \\
+        } \\
+        s = simd_sum(s); \\
+        if (lane == 0u) part[sg] = s; \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        s = (part[0] + part[1]) + (part[2] + part[3]); \\
+        float z = NORMED ? s.x : s.x * rsqrt(s.y / float(4 * d4) + as_type<float>(epsb)); \\
+        z = 1.0f / (1.0f + exp(-z)); \\
+        for (int i = int(ti); i < n4; i += 128) mid[long(g) * long(n4) + long(i)] = NV_T4(float4(mid[long(g) * long(n4) + long(i)]) * z); \\
+    }
+    NV_SHG(nv_shg, float4, false)
+    NV_SHG(nv_shgh, half4, true)
+
+    // The RMSNorm over all heads of the queries (even threadgroups) and keys (odd ones) of each token's `raw`, in place.
+    kernel void nv_qkall(device float4 *raw [[buffer(0)]], device const float4 *w [[buffer(1)]], constant int &nq [[buffer(2)]],
+        constant int &nk [[buffer(3)]], constant int &epsb [[buffer(4)]], uint tid [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float sh[4];
+        bool isk = g % 2u == 1u;
+        int n4 = (isk ? nk : nq) / 4;
+        int wo = isk ? nq / 4 : 0;
+        long o = long(g / 2u) * long((nq + 2 * nk) / 4) + long(wo);
+        float s = 0.0f;
+        for (int i = int(tid); i < n4; i += 128) s += dot(raw[o + i], raw[o + i]);
+        s = simd_sum(s);
+        if (lane == 0u) sh[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k = rsqrt(((sh[0] + sh[1]) + (sh[2] + sh[3])) / float(4 * n4) + as_type<float>(epsb));
+        for (int i = int(tid); i < n4; i += 128) raw[o + i] = raw[o + i] * w[wo + i] * k;
+    }
+"""
+
+## Compiles what the experts `e` take for steps.
+fn NvDev.need_experts(self, e NvMoe) ! Fail
+    if not self.ps.m.contains("route")
+        lib := self.dev.library("#define NV_GT {NV_MOE_GT}\n{GNV_HEAD_MSL}\n{GNV_MOE_MSL}") else err
+            return nv_fail(err)
+        self.ps.m["pick"] = self.dev.pipeline(
+            "#define NV_PICK 1\n#define NV_GT {NV_MOE_GT}\n{GNV_HEAD_MSL}\n{GNV_MOE_MSL}",
+            "nv_pick",
+        ) else err
+            return Fail(msg: "nv_pick: {err}")
+        for k in ["route", "score", "plan", "gather", "shg", "shgh"]
+            self.ps.m[k] = lib.pipeline(self.dev, "nv_{k}") else err
+                return Fail(msg: "nv_{k}: {err}")
+    for z in [(e.gu, 1), (e.down, 2)]
+        k := nv_slot_name(z.0, z.1)
+        if self.ps.m.contains(k)
+            continue
+        self.ps.m[k] = self.dev.pipeline(
+            "#define NV_SLOT {z.1}\n#define NV_PP 0\n{nv_mv_head(z.0, z.1 == 1, if z.1 == 1 then 2 else 1)}{GNV_HEAD_MSL}\n{nv_mv_msl(z.0)}",
+            "nv_mv",
+        ) else err
+            return Fail(msg: "nv_mv of experts: {err}")
+
+fn nv_slot_name(a NvMat, slot int) str
+    "{nv_mv_name(a, slot == 1, if slot == 1 then 2 else 1)} slot"
+
+## The router's job for `nt` tokens: their picks to `pick`.
+fn NvDev.route(self, e NvMoe, ln2 gpu.Buffer, x gpu.Buffer, pick gpu.Buffer, nt int) gpu.Job
+    gpu.Job(
+        p: self.ps.m["route"],
+        bufs: [e.router, x, ln2, e.bias, pick],
+        consts: [
+            e.n,
+            self.dim,
+            e.used,
+            fbits(self.eps),
+            e.gating,
+            if e.norm then 1 else 0,
+            fbits(e.scale),
+        ],
+        n: nt * 512,
+        tg: 512,
+    )
+
+## A step's product by the picked experts' gates and ups (`slot` 1: of the normed `x`, a slot each in `out`) or downs (2).
+fn NvDev.slots(self, e NvMoe, x gpu.Buffer, norm gpu.Buffer, out gpu.Buffer, slot int) gpu.Job
+    a := if slot == 1 then e.gu else e.down
+    each := if slot == 1 then e.ffn / 4 else self.dim / 4
+    groups := if slot == 1 then each * e.used else each
+    second := if slot == 1 then a.parts[1] else a.parts[0]
+    gpu.Job(
+        p: self.ps.m[nv_slot_name(a, slot)],
+        bufs: [a.w, x, norm, self.pick, out],
+        consts: [
+            a.cols,
+            NV_ONE,
+            fbits(if slot == 1 then self.eps else self.res_scale),
+            e.used,
+            self.act,
+            a.parts[0].fmt,
+            a.parts[0].off,
+            each,
+            second.fmt,
+            second.off,
+            each,
+            0,
+            0,
+            each * e.n,
+        ],
+        n: (groups + 3) / 4 * 128,
+        tg: 128,
+    )
+
+## The jobs of the feed-forward with experts of a step in layer `l`.
+fn NvDev.expert_step(self, l NvLayer, e NvMoe, mut js List[gpu.Job])
+    js.push(gpu.Job(
+        p: self.ps.m["score"],
+        bufs: [e.router, self.x, l.ln2, e.bias, self.scores],
+        consts: [e.n, self.dim, fbits(self.eps)],
+        n: 32 * e.n,
+        tg: 32,
+    ))
+    mut pick := self.route(e, l.ln2, self.scores, self.pick, 1)
+    pick.p = self.ps.m["pick"]
+    pick.n = 32
+    pick.tg = 32
+    js.push(pick)
+    js.push(self.slots(e, self.x, l.ln2, self.mid, 1))
+    # the shared expert reads the residual before the others add to it
+    if l.gu.parts.len() > 0
+        js.push(self.mv(l.gu, self.x, l.ln2, self.mids, 2))
+        if w := e.shg
+            js.push(self.sh_gate(w, self.x, l.ln2, self.mids, nv_ffn(l.gu), 1))
+    js.push(self.slots(e, self.mid, self.none, self.x, 2))
+    if l.gu.parts.len() > 0
+        js.push(self.mv(l.down, self.mids, none, self.x, 1))
+
+## `mid`, `n` numbers of each of `nt` tokens, times the sigmoid of the token's product by `w`: of the residual `x` normed by
+## `norm`, or of a pass's normed halves and `mid` in halves.
+fn NvDev.sh_gate(
+    self,
+    w gpu.Buffer,
+    x gpu.Buffer,
+    norm gpu.Buffer?,
+    mid gpu.Buffer,
+    n int,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: self.ps.m[(if norm == none then "shgh" else "shg")],
+        bufs: [w, x, norm else self.none, mid],
+        consts: [self.dim / 4, (n + 3) / 4, fbits(self.eps)],
+        n: nt * 128,
+        tg: 128,
+    )
+
+## The tiles of tokens that `nt` tokens' picks of `e` make at most.
+fn nv_tiles_most(e NvMoe, nt int) int
+    nt * e.used / NV_MOE_GT + e.n.min(nt * e.used)
+
+## A pass's product kernel by experts: gate, up and the activation (`glu`) of gathered tokens, or the down matrices.
+fn NvDev.expert_tile(self, f int, glu bool) gpu.Pipeline ! Fail
+    name := "gemm {f} experts {glu}"
+    if p := self.ps.m.get(name)
+        return p
+    p := self.dev.pipeline(
+        "#define NV_EXP 1\n{nv_tile_msl(self.ps.coop, self.half_sums(), f, NV_MOE_GT, 64, 32, glu)}",
+        "nv_gemm",
+    ) else err
+        return Fail(msg: "nv_gemm of experts: {err}")
+    self.ps.m[name] = p
+    p
+
+## The jobs of a pass's experts: those of `nt` tokens whose normed residuals are in `p.h`.
+fn NvDev.expert_pass(self, p NvPass, l NvLayer, e NvMoe, nt int, mut js List[gpu.Job]) ! Fail
+    most := nv_tiles_most(e, nt)
+    js.push(self.route(e, l.ln2, p.x, p.pick, nt))
+    js.push(gpu.Job(
+        p: self.ps.m["plan"],
+        bufs: [p.pick, p.plan],
+        consts: [e.n, e.used, nt, most],
+        n: 512,
+        tg: 512,
+    ))
+    for glu in [true, false]
+        a := if glu then e.gu else e.down
+        rows := if glu then e.ffn else self.dim
+        per := if glu then 128 else 64
+        js.push(gpu.Job(
+            p: self.expert_tile(a.parts[0].fmt, glu)?,
+            bufs: [a.w, (if glu then p.h else p.mid), (if glu then p.mid else p.ey), p.plan],
+            consts: [
+                a.cols,
+                rows,
+                most,
+                NV_ONE,
+                if glu then self.act else 0,
+                rows,
+                0,
+                e.n,
+                if glu then (a.parts[1].off - a.parts[0].off) / 4 else fbits(1.0),
+                (a.cols + 255) / 256 * 256,
+                0,
+                0,
+                0,
+                0,
+            ],
+            n: most * ((rows + 63) / 64) * per,
+            tg: per,
+            offs: [a.parts[0].off],
+        ))
+    js.push(gpu.Job(
+        p: self.ps.m["gather"],
+        bufs: [p.ey, p.pick, p.plan, p.x],
+        consts: [self.dim, e.used, nt, most, fbits(16.0 * self.res_scale)],
+        n: nt * self.dim / 4,
+    ))

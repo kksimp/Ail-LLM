@@ -1,0 +1,346 @@
+use std.env
+use std.gpu
+
+# One token's attention on CUDA and Vulkan with the job before it in it: `hyb_prep` and `gem_prep` norm and turn a token's queries
+# and its key and put the key and the value in the cache, and `hyb_attp` (ghyb_attp.ail) walks the cache. Here each group of lanes
+# makes the query it needs itself, and the one that starts with the token's own position makes and keeps its key and value, which
+# nobody else reads in the same job.
+
+## The jobs `js` (and their names `ns`, where there are any) of one token with each `prep` and the attention by `w` after it made one.
+## `gem`: `prep` is `gem_prep`, else `hyb_prep`. `AIL_LLM_NV_LEAN=0`: as they are.
+fn KNv.joined(
+    self,
+    js List[gpu.Job],
+    ns List[str],
+    prep gpu.Pipeline,
+    w HybAttp,
+    gem bool,
+)(List[gpu.Job], List[str]) ! Fail
+    if w.nq != 1 or not w.four or w.hd % 64 != 0 or env.get("AIL_LLM_NV_LEAN") == "0"
+        return (js, ns)
+    mut out := List[gpu.Job]()
+    mut names := List[str]()
+    for i, j in js.enumerate()
+        if i > 0 and j.p == w.one and js[i - 1].p == prep
+            if both := self.attq_job(js[i - 1], j, w, gem)?
+                out[out.len() - 1] = both
+                if i < ns.len()
+                    names[names.len() - 1] = ns[i]
+                continue
+        out.push(j)
+        if i < ns.len()
+            names.push(ns[i])
+    (out, names)
+
+## The job of `a`, an attention by `w`, and of `p` before it, which makes its inputs; none where the kernel cannot make them.
+fn KNv.attq_job(self, p gpu.Job, a gpu.Job, w HybAttp, gem bool) gpu.Job? ! Fail
+    c := p.consts
+    nh := a.consts[1]
+    nkv := a.consts[2]
+    hd := a.consts[3]
+    if p.bufs[3] != a.bufs[0] or p.bufs[4] != a.bufs[1] or p.bufs[5] != a.bufs[2]
+        return none
+    if not p.offs.is_empty() or c[1] != nh or c[3] != hd or c[4] != a.consts[0]
+        return none
+    # own keys, turned, normed, values normed, eps, magnitude, the numbers that turn
+    how := if gem then [
+        if c[2] > 0 then 1 else 0,
+        c[5],
+        1,
+        c[6],
+        c[7],
+        fbits(1.0),
+        hd,
+    ] else [1, c[6], c[5] % 256, 0, c[7], c[10], c[8]]
+    if c[2] != nkv and not (gem and c[2] == 0)
+        or how[2] > 1
+        or how[1] > 2
+        or not gem and (c[5] >= 512 or c[9] != hd)
+        return none
+    gates := if a.offs.len() > 3 then a.offs[3] / 4 else 0
+    k := "attq {w.parts} {w.sgs} {hd} {gates} {w.head.len()} {w.head}"
+    if not self.ps.m.contains(k)
+        self.ps.m[k] = self.dev.pipeline(
+            "{w.head}#define HQ_G {gates}\n{HYB_ATTQ_MSL}",
+            "hyb_attq",
+        ) else err
+            return Fail(msg: "hyb_attq: {err}")
+    gpu.Job(
+        p: self.ps.m[k],
+        bufs: [
+            p.bufs[0],
+            a.bufs[1],
+            a.bufs[2],
+            a.bufs[0],
+            a.bufs[4],
+            a.bufs[5],
+            p.bufs[1],
+            p.bufs[2],
+        ],
+        consts: a.consts.concat([c[0]]).concat(how),
+        n: a.n,
+        tg: a.tg,
+    )
+
+HYB_ATTQ_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+    #ifndef HY_KV
+    #define HY_KV half
+    #define HY_KV4 half4
+    #endif
+    // Number t of a head's row after its norm (r times the weights qw) and its turn; those from nr on do not turn.
+    static inline float hq_turn(device const float *row, device const float *qw, device const float *inv, int t, int nr, int rot,
+        int normed, float r, float pos, float mag) \{
+        if (rot == 0 || t >= nr) return normed != 0 ? row[t] * r * qw[t] : row[t];
+        int h2 = nr / 2;
+        int i = t % h2;
+        int ia = rot == 2 ? 2 * i : i;
+        int ib = rot == 2 ? 2 * i + 1 : i + h2;
+        float a = row[ia];
+        float b = row[ib];
+        if (normed != 0) \{
+            a = a * r * qw[ia];
+            b = b * r * qw[ib];
+        }
+        float an = pos * inv[i];
+        float cs = cos(an) * mag;
+        float sn = sin(an) * mag;
+        return t < h2 ? a * cs - b * sn : b * cs + a * sn;
+    }
+
+    // HQ_G: the number of qo the queries' gates go to (each query's row is then followed by its gates), 0: none.
+    kernel void hyb_attq(device const float *raw [[buffer(0)]], device HY_KV *kc [[buffer(1)]], device HY_KV *vc [[buffer(2)]],
+        device float *qo [[buffer(3)]], device float *out [[buffer(4)]], device float *pb [[buffer(5)]],
+        device const float *qk [[buffer(6)]], device const float *inv [[buffer(7)]],
+        constant int &pos [[buffer(8)]], constant int &nh [[buffer(9)]], constant int &nkv [[buffer(10)]], constant int &hd [[buffer(11)]],
+        constant int &scaleb [[buffer(12)]], constant int &rs [[buffer(13)]], constant int &own [[buffer(14)]],
+        constant int &rot [[buffer(15)]], constant int &normed [[buffer(16)]], constant int &vn [[buffer(17)]],
+        constant int &epsb [[buffer(18)]], constant int &magb [[buffer(19)]],
+        constant int &nr [[buffer(20)]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup float to[HP_N * 32 * HP_HP];
+        threadgroup float tm[HP_N];
+        threadgroup float ts[HP_N];
+        int part = int(gid) % HP_P;
+        int h = int(gid) / HP_P;
+        int per = nh / nkv;
+        int kh = h / per;
+        int ln = int(lane);
+        float scale = as_type<float>(scaleb);
+        float eps = as_type<float>(epsb);
+        float mag = as_type<float>(magb);
+        int qs = HQ_G > 0 ? 2 : 1;
+        device const float *qr = raw + qs * h * hd;
+        device const float *kr = raw + (qs * nh + kh) * hd;
+        device const float *vr = kr + nkv * hd;
+        float qv[HP_HP];
+        float o[HP_HP];
+        float r2 = 0.0f;
+        for (int r = 0; r < HP_HP; r++) \{
+            float y = qr[ln + 32 * r];
+            r2 += y * y;
+            o[r] = 0.0f;
+        }
+        if (normed != 0) r2 = rsqrt(simd_sum(r2) / float(hd) + eps);
+        for (int r = 0; r < HP_HP; r++) qv[r] = hq_turn(qr, qk, inv, ln + 32 * r, nr, rot, normed, r2, float(pos), mag) * scale;
+        float m = -1e30f;
+        float sum = 0.0f;
+        long w = long(nkv * hd);
+        if (part == 0 && sg == 0) \{
+            // the position itself
+            device HY_KV *k = kc + long(pos) * w + long(kh * hd + ln);
+            device HY_KV *v = vc + long(pos) * w + long(kh * hd + ln);
+            float d = 0.0f;
+            if (own != 0) \{
+                float2 n = float2(0.0f);
+                for (int r = 0; r < HP_HP; r++) \{
+                    float2 y = float2(kr[ln + 32 * r], vr[ln + 32 * r]);
+                    n += y * y;
+                }
+                n = rsqrt(simd_sum(n) / float(hd) + eps);
+                for (int r = 0; r < HP_HP; r++) \{
+                    HY_KV a = HY_KV(hq_turn(kr, qk + hd, inv, ln + 32 * r, nr, rot, normed, n.x, float(pos), mag));
+                    HY_KV b = HY_KV(vn != 0 ? vr[ln + 32 * r] * n.y : vr[ln + 32 * r]);
+                    if (h == kh * per) \{
+                        k[32 * r] = a;
+                        v[32 * r] = b;
+                    }
+                    d += qv[r] * float(a);
+                    o[r] = float(b);
+                }
+            } else \{
+                for (int r = 0; r < HP_HP; r++) \{
+                    d += qv[r] * float(k[32 * r]);
+                    o[r] = float(v[32 * r]);
+                }
+            }
+            m = simd_sum(d);
+            sum = 1.0f;
+        }
+    #if HQ_G > 0
+        if (part == 0)
+            for (int j = int(sg) * 32 + ln; j < hd; j += HP_N * 32) qo[HQ_G + h * hd + j] = qr[hd + j];
+    #endif
+        int from = HP_WIN > 0 ? max(0, pos + 1 - HP_WIN) : 0;
+        for (int p0 = from + (part * HP_N + int(sg)) * 4; p0 < pos; p0 += HP_N * HP_P * 4) \{
+            float4 d = float4(0.0f);
+            HY_KV4 vs[HP_HP];
+            for (int j = 0; j < 4; j++) \{
+                long at = long(min(p0 + j, pos - 1)) * w + long(kh * hd + ln);
+                device const HY_KV *k = kc + at;
+                device const HY_KV *v = vc + at;
+                for (int r = 0; r < HP_HP; r++) \{
+                    d[j] += qv[r] * float(k[32 * r]);
+                    vs[r][j] = v[32 * r];
+                }
+            }
+            d = simd_sum(d);
+            for (int j = 1; j < 4; j++) if (p0 + j >= pos) d[j] = -1e30f;
+            float nm = max(max(m, d.x), max(d.y, max(d.z, d.w)));
+            float f = exp(m - nm);
+            float4 e = float4(exp(d.x - nm), exp(d.y - nm), exp(d.z - nm), exp(d.w - nm));
+            m = nm;
+            sum = sum * f + ((e.x + e.y) + (e.z + e.w));
+            for (int r = 0; r < HP_HP; r++) o[r] = o[r] * f + dot(e, float4(vs[r]));
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        for (int r = 0; r < HP_HP; r++) to[int(sg) * hd + ln + 32 * r] = o[r];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float top = tm[0];
+        for (int i = 1; i < HP_N; i++) top = max(top, tm[i]);
+        float all = 0.0f;
+        for (int i = 0; i < HP_N; i++) all += ts[i] * exp(tm[i] - top);
+        float fac = lane < HP_N ? exp(tm[lane] - top) : 0.0f;
+    #if HP_P > 1
+        device float *pp = pb + long(part * nh + h) * long(hd);
+        device float *pt = pb + long(HP_P * nh) * long(hd) + long(2 * (part * nh + h));
+        if (sg == 0 && lane == 0) \{
+            pt[0] = top;
+            pt[1] = all;
+        }
+    #else
+        fac = fac / all;
+    #endif
+        for (int j = int(sg) * 4; j < hd; j += HP_N * 4) \{
+            float4 a = float4(0.0f);
+            if (lane < HP_N) \{
+                int z = ln * hd + j;
+                a = float4(to[z], to[z + 1], to[z + 2], to[z + 3]) * fac;
+            }
+            a = simd_sum(a);
+            if (lane < 4) \{
+    #if HP_P > 1
+                pp[j + ln] = a[lane];
+    #elif HQ_G > 0
+                out[h * hd + j + ln] = a[lane] / HP_GATE(qr[hd + j + ln]);
+    #else
+                out[h * hd + j + ln] = a[lane];
+    #endif
+            }
+        }
+    }
+"""
+
+## Skipped where there is no NVIDIA plan. Steps at positions that fill no part, one and many: the two jobs apart and as one give the
+## same numbers and leave the same caches, with norms, both turns and without; with gates; values normed and keys of another layer.
+@needs(fs) @test fn attention_with_its_inputs_is_both_jobs()
+    dev := gpu.open() else return
+    if not nv_on(dev)
+        return
+    hd := 64
+    nh := 8
+    nkv := 2
+    kp := kprod_open(
+        dev,
+        [test_glin(0, 64, 1024, FMT_Q8_0, 0, 0)],
+        "HYB",
+        nv: 130,
+        d: nvt_blocks(FMT_Q8_0, 2048, 3),
+    )?
+    v := kp.nv else
+        assert(false, "no packed products")
+        return
+    for c in [
+        [0, 0, 1, 0, 0, 6],
+        [0, 1, 257, 0, 0, 1],
+        [0, 2, 0, 0, 40, 6],
+        [0, 1, 1, 1, 0, 6],
+        [0, 1, 0, 1, 0, 1],
+        [1, 1, 1, 0, 100, 6],
+        [1, 0, 0, 0, 0, 3],
+    ]
+        gem := c[0] == 1
+        qg := if c[3] == 1 then nh * hd else 0
+        w := hyb_attp_of(
+            dev,
+            1,
+            c[5],
+            nh,
+            hd,
+            if qg > 0 then "(1.0f + exp(-(g)))" else "1.0f",
+            win: c[4],
+            sgs: 8,
+        )? else continue
+        prep := dev.pipeline(
+            if gem then GEM_MSL else "#define HY_QG {qg}\n#define HY_QK 0\n{hyb_msl(4, 4, 4, 3)}",
+            if gem then "gem_prep" else "hyb_prep",
+        ) else err
+            return hyb_fail(err)
+        rs := (nh * (if qg > 0 then 2 else 1) + 2 * nkv) * hd
+        raw := fbuf(dev, q35_noise(rs, 7))?
+        qk := fbuf(dev, [1.0 + 0.2 * z for z in q35_noise(2 * hd, 9)])?
+        inv := fbuf(dev, [0.5 + 0.1 * z for z in q35_noise(hd / 2, 11)])?
+        for pos in [0, 1, 9, 130, 700]
+            n := (pos + 1) * nkv * hd
+            halves := |xs List[float]| [(z * 1024.0).round() / 1024.0 for z in xs]
+            mut got := List[List[float]]()
+            for one in [false, true]
+                st := DevState(
+                    gdn: false,
+                    s0: hyb_test_halves(dev, halves(q35_noise(n, 3)))?,
+                    s1: hyb_test_halves(dev, halves(q35_noise(n, 5)))?,
+                )
+                qb := hyb_zeros(dev, 2 * nh * hd)?
+                out := hyb_zeros(dev, nh * hd)?
+                eps := fbits(0.00001)
+                p := gpu.Job(
+                    p: prep,
+                    bufs: [raw, qk, inv, qb, st.s0, st.s1],
+                    consts: if gem then [rs, nh, if c[2] == 1 then nkv else 0, hd, pos, c[1], 1, eps] else [
+                        rs,
+                        nh,
+                        nkv,
+                        hd,
+                        pos,
+                        c[2],
+                        c[1],
+                        eps,
+                        if c[0] == 0 and c[5] == 1 then hd / 4 else hd,
+                        hd,
+                        fbits(1.1),
+                    ],
+                    n: (nh + (if gem then 2 * (if c[2] == 1 then nkv else 0) else nkv)) * hd,
+                    tg: hd,
+                )
+                mut js := [p].concat(w.jobs(qb, 4 * qg, st, out, pos, [nh, nkv, hd], 0.3))
+                before := js.len()
+                if one
+                    less := v.joined(js, [], prep, w, gem)?
+                    js = less.0
+                    assert_eq(js.len(), before - 1)
+                for j in js
+                    hyb_test_run(dev, [j])?
+                ks := st.s0.take(2 * n)
+                vs := st.s1.take(2 * n)
+                got.push(
+                    out
+                        .read_f32(nh * hd)
+                        .concat(if qg > 0 then qb.read_f32(2 * qg)[qg..] else [])
+                        .concat([ks.f16_le(2 * z) for z in n - nkv * hd..n])
+                        .concat([vs.f16_le(2 * z) for z in n - nkv * hd..n]),
+                )
+            far := q35_far(got[0], got[1])
+            assert(far < 2e-3, "form {c}, position {pos}: {far}")
