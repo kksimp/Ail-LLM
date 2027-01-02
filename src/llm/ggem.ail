@@ -34,6 +34,9 @@ struct GemLayer
     nkv int
     win int
     rope bool
+    ## The experts beside the dense MLP and the weights of their norms (`G4Mix`).
+    moe HybMoe? = none
+    mix List[gpu.Buffer] = []
 
 ## The kernels of one shape of attention (`gem_shape`).
 struct GemAtt
@@ -51,6 +54,11 @@ pub struct GemDev
     kp KProd
     layers List[GemLayer]
     kv ref HybKv
+    ## The experts' kernels and buffers, the normed inputs of the experts and of their router, and what the experts add.
+    ex HybExperts?
+    eh gpu.Buffer
+    er gpu.Buffer
+    ey gpu.Buffer
     ## Gemma 3n's streams.
     n3 G3nDev?
     pl_embd QLin
@@ -121,8 +129,14 @@ fn gem_why(m Model) str
     for i, l in m.layers.enumerate()
         gl := g.layers[i]
         nkv := g4_nkv(m, l)
-        if gl.mix != none or has_moe(l)
-            return "Gemma 4's experts are not in the plan yet"
+        if (gl.mix != none) != has_moe(l)
+            return "a layer's experts have no norms"
+        if has_moe(l)
+            if why := nonempty(hyb_moe_why(m, l, raw: true))
+                return why
+            if mo := l.moe
+                if not mo.lat.is_empty() or not hyb_moe_sh(mo).is_empty() or gem_moe_odd(mo)
+                    return "these experts are not in the plan"
         if not [32, 64, 128, 256, 512].contains(gl.hd) or c.n_heads % nkv != 0
             return "{c.n_heads} heads of {gl.hd} with {nkv} of keys"
         if not [0, gl.hd].contains(l.qn.len()) or not [0, gl.hd].contains(l.kn.len())
@@ -138,6 +152,15 @@ fn gem_why(m Model) str
             if not q.bias.is_empty()
                 return "a matrix has a bias"
     ""
+
+## Whether the experts `mo` need more than AIL's pick and activation (`HybMoe.own`, `kind`, `before`).
+fn gem_moe_odd(mo Moe) bool
+    mo.weight_before
+        or mo.clamp > 0.0
+        or mo.act == MOE_RELU_SAT
+        or mo.gating == GATE_SQRT_SOFTPLUS
+        or mo.sel_logits
+        or mo.groups > 1
 
 ## The most banned tokens the plan takes.
 GEM_BANS := 65536
@@ -157,6 +180,8 @@ fn gem_mats(m Model, g G4, i int) List[QLin]
     qs.extend([l.o, l.gate, l.up, l.down])
     if g.pl > 0
         qs.extend([g.layers[i].inp_gate, g.layers[i].proj])
+    if has_moe(l)
+        qs.extend(hyb_moe_mats(l))
     qs
 
 ## The small matrix `q` on the device, from bf16 where the file's f32 numbers are all that (`g4_bf16`).
@@ -244,7 +269,9 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         dev,
         mats,
         "GEM",
-        more: [std_fmt(FMT_BF16)].concat(if g.pl > 0 then [std_fmt(g.pl_proj.fmt)] else []),
+        more: [std_fmt(FMT_BF16)]
+            .concat(hyb_router_fmts(m))
+            .concat(if g.pl > 0 then [std_fmt(g.pl_proj.fmt)] else []),
     )?
     mut ps := Map[str, gpu.Pipeline]()
     lib := dev.library(GEM_MSL) else err
@@ -252,6 +279,13 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
     for e in GEM_KERNELS
         ps[e] = lib.pipeline(dev, "gem_{e}") else err
             return Fail(msg: "gem_{e}: {err}")
+    mut moes := List[HybMoe]()
+    if m.layers.any(|l| has_moe(l))
+        mlib := dev.library(hyb_msl(4, 4, 4, 3)) else err
+            return hyb_fail(err)
+        for e in ["wscale", "add"]
+            ps["hyb_{e}"] = mlib.pipeline(dev, "hyb_{e}") else err
+                return Fail(msg: "hyb_{e}: {err}")
     qlib := dev.library("#define Q35_XT half\n#define Q35_XT4 half4\n#define Q35_NQ 1\n{Q35_MSL}") else err
         return hyb_fail(err)
     ps["argmax"] = qlib.pipeline(dev, "q35_argmax") else err
@@ -277,6 +311,14 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         rs = rs.max(qkv.rows)
         wide = wide.max(c.n_heads * hd)
         ffn = ffn.max(l.up.rows)
+        mut moe := none
+        mut mix := List[gpu.Buffer]()
+        if e := hyb_moe(dev, m, l)?
+            moe = e
+            moes.push(e)
+        if mx := gl.mix
+            for w in [mx.pre, mx.router, mx.post_dense, mx.post_exps]
+                mix.push(fbuf(dev, w)?)
         layers.push(GemLayer(
             ln: fbuf(dev, l.ln1)?,
             qkv: qkv,
@@ -303,6 +345,8 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
             nkv: nkv,
             win: win,
             rope: l.rope,
+            moe: moe,
+            mix: mix,
         ))
         if src == i
             n := (2 * maxn * nkv * hd + 3) / 4
@@ -331,6 +375,10 @@ fn gem_open(m Model, maxn int) GemDev ! Fail
         kp: kp,
         layers: layers,
         kv: kv,
+        ex: hyb_experts(dev, moes, c.dim, tm)?,
+        eh: hyb_zeros(dev, if moes.is_empty() then 1 else tm * c.dim)?,
+        er: hyb_zeros(dev, if moes.is_empty() then 1 else tm * c.dim)?,
+        ey: hyb_zeros(dev, if moes.is_empty() then 1 else tm * c.dim)?,
         n3: n3,
         pl_embd: g.pl_embd,
         head: kmat(dev, m, [m.head], apart)?,
@@ -448,6 +496,9 @@ fn GemDev.layer_jobs(self, li int, pos0 int, nt int, at int, stride int, mut js 
     js.hold(self.join(l.post1, 1.0, nt))
     self.norm_x(l.ln2, nt, mut js)
     self.mlp_jobs(l, none, nt, mut js)
+    if e := l.moe
+        if b := self.ex
+            self.moe_jobs(e, b, l.mix, nt, mut js)
     ig := l.ig else
         js.hold(self.join(l.post2, l.scale, nt))
         return
@@ -457,6 +508,38 @@ fn GemDev.layer_jobs(self, li int, pos0 int, nt int, at int, stride int, mut js 
     js.add("glu", [self.gate_job(nt, at, stride)])
     js.add("pl proj", kp.prod(back, self.ga, 0, self.y, self.dim, nt, false, true))
     js.hold(self.join(l.post3, l.scale, nt))
+
+## The experts of `nt` tokens beside the dense MLP, whose output `y` holds: both normed, their sum in `y`. `w`: the weights of the
+## norms of the experts' input, their router's, the MLP's output and theirs.
+fn GemDev.moe_jobs(self, m HybMoe, b HybExperts, w List[gpu.Buffer], nt int, mut js HybJobs)
+    e := m.shape
+    no := self.pl_norm
+    js.add("norm", [self.norm(self.x, w[0], self.eh, nt), self.norm(self.x, w[1], self.er, nt)])
+    js.add("router", self.kp.prod(m.router, self.er, 0, b.lg, e.n, nt, false, false))
+    js.add("pick", [b.ks.pick_job(e, b.lg, m.sel else no, m.sel != none, b.ids, b.wt, nt)])
+    if s := m.sc
+        js.add("pick", [gpu.Job(
+            p: self.ps["hyb_wscale"],
+            bufs: [b.wt, b.ids, s],
+            consts: [nt * e.used],
+            n: nt * e.used,
+        )])
+    g := m.gate.parts[0]
+    d := m.down.parts[0]
+    js.add("experts", [
+        b.ks.gu_job(e, g.fmt, g.w, m.up.parts[0].w, self.eh, b.ids, b.a, no, no, false, nt),
+        b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, self.ey, no, false, nt),
+    ])
+    js.add("norm", [
+        self.norm(self.y, w[2], self.y, nt),
+        self.norm(self.ey, w[3], self.ey, nt),
+        gpu.Job(
+            p: self.ps["hyb_add"],
+            bufs: [self.y, self.ey],
+            consts: [fbits(1.0), nt * self.dim],
+            n: nt * self.dim,
+        ),
+    ])
 
 ## The queries, and the keys and values of a layer that keeps its own, from the rows `raw`.
 fn GemDev.prep_job(self, l GemLayer, li int, st DevState, pos0 int, nt int) gpu.Job

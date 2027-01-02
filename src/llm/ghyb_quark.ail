@@ -1,0 +1,184 @@
+use std.gpu
+
+# Quark's parts (quark.ail) on the plan of ghyb.ail: values that take in the first layer's, and window layers whose attention is
+# blended with a short convolution of the same normed input.
+
+struct HybQuark
+    ps Map[str, gpu.Pipeline]
+    layers List[HybQuarkLayer]
+    ## The first layer's key heads, a pass's values of it, and its products of `z`.
+    n0 int
+    v0 gpu.Buffer
+    zp gpu.Buffer
+
+struct HybQuarkLayer
+    z KMat? = none
+    lambda gpu.Buffer? = none
+    ## A window layer's convolution: its products, taps, blend and history.
+    cin KMat? = none
+    cout KMat? = none
+    cw gpu.Buffer? = none
+    mix gpu.Buffer? = none
+    st DevState? = none
+
+fn hyb_quark_mats(m Model) List[QLin]
+    mut out := List[QLin]()
+    if q := m.quark
+        for l in q.layers
+            for x in [l.z, l.conv_in, l.conv_out]
+                if e := x
+                    out.push(e)
+    out
+
+## Why the plan cannot run `d`, or "".
+fn hyb_quark_why(d Quark) str
+    if hyb_quark_taps(d) < 2 or hyb_quark_taps(d) > 8
+        return "convolutions of {hyb_quark_taps(d)} taps"
+    for l in d.layers
+        if v := l.conv
+            if v.l != hyb_quark_taps(d)
+                return "convolutions of several lengths"
+        for x in [l.z, l.conv_in, l.conv_out]
+            if e := x
+                if not e.bias.is_empty()
+                    return "a matrix has a bias"
+    ""
+
+fn hyb_quark_taps(d Quark) int
+    for l in d.layers
+        if v := l.conv
+            return v.l
+    3
+
+fn hyb_quark(dev gpu.Device, m Model, tm int) HybQuark? ! Fail
+    d := m.quark else return none
+    c := m.cfg
+    mut ls := List[HybQuarkLayer]()
+    mut wide := 1
+    for l in d.layers
+        mut y := HybQuarkLayer(lambda: hyb_floats(dev, l.lambda)?, mix: hyb_floats(dev, l.mix)?)
+        if z := l.z
+            y.z = kmat(dev, m, [z], true)?
+            wide = wide.max(z.rows)
+        if v := l.conv
+            y.cw = fbuf(dev, v.w)?
+            y.st = DevState(
+                gdn: true,
+                s0: hyb_zeros(dev, (v.l - 1) * c.dim)?,
+                s1: hyb_zeros(dev, 1)?,
+            )
+        if q := l.conv_in
+            y.cin = kmat(dev, m, [q], true)?
+        if q := l.conv_out
+            y.cout = kmat(dev, m, [q], true)?
+        ls.push(y)
+    lib := dev.library(HYB_QUARK_MSL) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["keep", "values", "lerp"]
+        ps[e] = lib.pipeline(dev, "quark_{e}") else err
+            return Fail(msg: "quark_{e}: {err}")
+    n0 := hyb_nkv(c, m.layers[0])
+    HybQuark(
+        ps: ps,
+        layers: ls,
+        n0: n0,
+        v0: hyb_zeros(dev, tm * n0 * c.hd)?,
+        zp: hyb_zeros(dev, tm * wide)?,
+    )
+
+## The values of `nt` tokens in the rows `raw` of `rs` numbers, number `vo` of each on: the first layer's are kept, the others' mixed
+## with them.
+fn HybDev.quark_values(self, d HybQuark, li int, rs int, vo int, nkv int, nt int, mut js HybJobs)
+    w := d.layers[li]
+    z := w.z else
+        n := nt * d.n0 * self.hd
+        js.add("values", [gpu.Job(
+            p: d.ps["keep"],
+            bufs: [self.raw, d.v0],
+            consts: [rs, vo, d.n0 * self.hd, n],
+            n: n,
+        )])
+        return
+    js.add("values", self.kp.prod(z, self.h, 0, d.zp, z.rows, nt, false, false))
+    n := nt * nkv * self.hd
+    js.add("values", [gpu.Job(
+        p: d.ps["values"],
+        bufs: [self.raw, d.zp, w.lambda else self.ones, d.v0],
+        consts: [rs, vo, nkv, d.n0, self.hd, fbits(1.0 / self.dim.to_float().sqrt()), n],
+        n: n,
+    )])
+
+## The convolution of `nt` tokens' normed inputs, its output of the last `m` in `mid`.
+fn HybDev.quark_conv(self, d HybQuark, li int, nt int, m int, mut js HybJobs)
+    w := d.layers[li]
+    cin := w.cin else return
+    cout := w.cout else return
+    st := w.st else return
+    js.add("conv in", self.kp.prod(cin, self.h, 0, self.raw, 3 * self.dim, nt, false, false))
+    js.add("sconv", [gpu.Job(
+        p: self.ps["sconv"],
+        bufs: [self.raw, st.s0, w.cw else self.ones, self.o2],
+        consts: [self.dim, nt],
+        n: self.dim,
+    )])
+    if m > 0
+        js.add("conv out", self.kp.prod(
+            cout,
+            self.o2,
+            4 * (nt - m) * self.dim,
+            self.mid,
+            self.dim,
+            m,
+            false,
+            false,
+        ))
+
+## The attention's output `y` of `nt` tokens blended with the convolution's.
+fn HybDev.quark_blend(self, d HybQuark, li int, nt int, mut js HybJobs)
+    mix := d.layers[li].mix else return
+    n := nt * self.dim
+    js.add("blend", [gpu.Job(
+        p: d.ps["lerp"],
+        bufs: [self.mid, self.y, mix],
+        consts: [self.dim, n],
+        n: n,
+    )])
+
+HYB_QUARK_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // v0 = the w numbers from vo on of each row of rs.
+    kernel void quark_keep(device const float *raw [[buffer(0)]], device float *v0 [[buffer(1)]], constant int &rs [[buffer(2)]],
+        constant int &vo [[buffer(3)]], constant int &w [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) v0[i] = raw[long(int(i) / w) * long(rs) + long(vo + int(i) % w)];
+    }
+
+    // `qk_values` (quark.ail) in place, each row's values from number vo on.
+    kernel void quark_values(device float *raw [[buffer(0)]], device const float *zp [[buffer(1)]], device const float *lambda [[buffer(2)]],
+        device const float *v0 [[buffer(3)]], constant int &rs [[buffer(4)]], constant int &vo [[buffer(5)]], constant int &nkv [[buffer(6)]],
+        constant int &n0 [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &kb [[buffer(9)]], constant int &n [[buffer(10)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int f = int(i) % hd;
+        int th = int(i) / hd;
+        int t = th / nkv;
+        int g = th % nkv;
+        float k = as_type<float>(kb);
+        device const float *z = zp + long(t) * long(nkv * (1 + n0));
+        device float *v = raw + long(t) * long(rs) + long(vo + g * hd + f);
+        float r = *v * 2.0f / (1.0f + exp(-z[g] * k));
+        for (int h = 0; h < n0; h++)
+            r += (tanh(z[nkv + g * n0 + h] * k) + lambda[g * n0 + h]) * v0[(t * n0 + h) * hd + f];
+        *v = r;
+    }
+
+    // y = a + (y - a) m, rows of w numbers.
+    kernel void quark_lerp(device const float *a [[buffer(0)]], device float *y [[buffer(1)]], device const float *m [[buffer(2)]],
+        constant int &w [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) y[i] = a[i] + (y[i] - a[i]) * m[int(i) % w];
+    }
+"""

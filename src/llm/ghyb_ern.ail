@@ -1,0 +1,148 @@
+use std.gpu
+
+# ERNIE 5.5 (ernie5.ail) on the plan of ghyb.ail: DeepSeek 4's compressed layers (ghyb_ds4.ail) beside latent attention with an indexer
+# (ghyb_mla.ail, ghyb_dsa.ail). What both have here: a mix of the heads' outputs, a gate made of the normed query latent, and a
+# second router whose sigmoids join the first's.
+
+struct HybErn
+    ps Map[str, gpu.Pipeline]
+    ## Each layer's head mix and gate.
+    vha List[gpu.Buffer]
+    gates List[KMat]
+    ## A pass's gate products, mixed heads and products of both routers.
+    g gpu.Buffer
+    t gpu.Buffer
+    lg gpu.Buffer
+
+## Why the plan cannot run ERNIE 5.5's own parts, or "".
+fn hyb_ern_why(m Model, er Ernie5) str
+    w := m.cfg.multimax
+    if w.len() == 8 and (w[4] >= 1.0 or w[5] <= -1.0 or w[6] > 0.0 or w[7] < 0.0)
+        return "limits on the logits that change their order"
+    for i, l in m.layers.enumerate()
+        if l.att_gate.len() != 1
+            return "an attention without a gate"
+        if mo := l.moe
+            if not [1, 2].contains(mo.router.rows / mo.n.max(1))
+                or mo.router.rows > mo.n and not mo.router.bias.is_empty()
+                return "{mo.router.rows} rows of routers for {mo.n} experts"
+        if er.mix[i].len() != m.cfg.n_heads * m.cfg.n_heads
+            return "a head mix of {er.mix[i].len()} numbers"
+    ""
+
+## The parts for passes of `tm` tokens; none for another model.
+fn hyb_ern(dev gpu.Device, m Model, tm int) HybErn? ! Fail
+    er := m.ern else return none
+    lib := dev.library(HYB_ERN_MSL) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in ["mix", "gate", "routers"]
+        ps[n] = lib.pipeline(dev, "ern_{n}") else err
+            return hyb_fail(err)
+    mut gates := List[KMat]()
+    mut wide := 1
+    mut heads := m.cfg.n_heads * er.d4.hd
+    mut rt := 1
+    for l in m.layers
+        for g in l.att_gate
+            gates.push(kmat(dev, m, [g], true)?)
+            wide = wide.max(g.rows)
+        if a := l.mla
+            heads = heads.max(a.nh * a.vd)
+        if mo := l.moe
+            rt = rt.max(mo.router.rows)
+    HybErn(
+        ps: ps,
+        vha: [fbuf(dev, x)? for x in er.mix],
+        gates: gates,
+        g: hyb_zeros(dev, tm * wide)?,
+        t: hyb_zeros(dev, tm * heads)?,
+        lg: hyb_zeros(dev, tm * rt)?,
+    )
+
+## The gate's products of a pass's `nt` query latents `q`.
+fn HybDev.ern_gate(self, li int, q gpu.Buffer, nt int, mut js HybJobs)
+    e := self.ern else return
+    g := e.gates[li]
+    js.add("att gate", self.kp.prod(g, q, 0, e.g, g.rows, nt, false, false))
+
+## Each of `nt` tokens' `nh` heads of `w` numbers in `x` as layer `li`'s mix of them all, into `HybErn.t`.
+fn HybDev.ern_mix(self, e HybErn, li int, x gpu.Buffer, nh int, w int, nt int) gpu.Job
+    gpu.Job(p: e.ps["mix"], bufs: [x, e.vha[li], e.t], consts: [nh, w, nt * nh * w], n: nt * nh * w)
+
+## `n` numbers of `x` times the sigmoids of the gate's products, into `out`.
+fn HybDev.ern_gated(self, e HybErn, x gpu.Buffer, out gpu.Buffer, n int) gpu.Job
+    gpu.Job(p: e.ps["gate"], bufs: [x, e.g, out], consts: [n], n: n)
+
+HYB_ERN_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Number f of a token's head i: the sum over its nh heads j of m[i nh + j] times theirs.
+    kernel void ern_mix(device const float *x [[buffer(0)]], device const float *m [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &nh [[buffer(3)]], constant int &w [[buffer(4)]], constant int &n [[buffer(5)]], uint gid [[thread_position_in_grid]]) \{
+        if (int(gid) >= n) return;
+        int th = int(gid) / w;
+        int i = th % nh;
+        long row = long(th / nh) * long(nh * w) + long(int(gid) % w);
+        float s = 0.0f;
+        for (int j = 0; j < nh; j++) s += m[i * nh + j] * x[row + j * w];
+        out[gid] = s;
+    }
+
+    kernel void ern_gate(device const float *x [[buffer(0)]], device const float *g [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) out[i] = x[i] / (1.0f + exp(-g[i]));
+    }
+
+    // The logit whose sigmoid is the mean of two routers' of an expert, ne of each in a token's row of lg.
+    kernel void ern_routers(device const float *lg [[buffer(0)]], device float *out [[buffer(1)]], constant int &ne [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        device const float *r = lg + long(int(i) / ne) * long(2 * ne) + long(int(i) % ne);
+        float a = r[0];
+        float b = r[ne];
+        out[i] = log(1.0f / (1.0f + exp(-a)) + 1.0f / (1.0f + exp(-b))) - log(1.0f / (1.0f + exp(a)) + 1.0f / (1.0f + exp(b)));
+    }
+"""
+
+## Two tokens' three heads as their mixes, and the two routers' experts in the order of their sums of sigmoids.
+@needs(fs) @test fn head_mixes_and_joined_routers_are_as_written()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    lib := dev.library(HYB_ERN_MSL) else err
+        return hyb_fail(err)
+    mix := lib.pipeline(dev, "ern_mix") else err
+        return hyb_fail(err)
+    routers := lib.pipeline(dev, "ern_routers") else err
+        return hyb_fail(err)
+    nh := 3
+    w := 4
+    x := q35_noise(2 * nh * w, 3)
+    m := q35_noise(nh * nh, 5)
+    lg := [4.0 * v for v in q35_noise(2 * 2 * 8, 7)]
+    out := hyb_zeros(dev, 2 * nh * w)?
+    joined := hyb_zeros(dev, 2 * 8)?
+    hyb_test_run(dev, [
+        gpu.Job(
+            p: mix,
+            bufs: [fbuf(dev, x)?, fbuf(dev, m)?, out],
+            consts: [nh, w, 2 * nh * w],
+            n: 2 * nh * w,
+        ),
+        gpu.Job(p: routers, bufs: [fbuf(dev, lg)?, joined], consts: [8, 16], n: 16),
+    ])?
+    got := out.read_f32(2 * nh * w)
+    for t in 0..2
+        for i in 0..nh
+            for f in 0..w
+                want := [m[i * nh + j] * x[(t * nh + j) * w + f] for j in 0..nh].sum()
+                assert((got[(t * nh + i) * w + f] - want).abs() < 1e-5)
+    js := joined.read_f32(16)
+    for t in 0..2
+        for e in 0..8
+            want := sigmoid(lg[16 * t + e]) + sigmoid(lg[16 * t + 8 + e])
+            assert((2.0 * sigmoid(js[8 * t + e]) - want).abs() < 1e-5)

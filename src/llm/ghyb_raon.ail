@@ -1,0 +1,185 @@
+use std.gpu
+
+# Raon-1's and Raon-1 nano's parts (g5n.ail, rnano.ail) on the plan of ghyb.ail beside their streams (ghyb_mhc.ail): the write gate of
+# the delta attention, and nano's input of each layer, which every stream takes after the MLP.
+
+struct HybRaon
+    ps Map[str, gpu.Pipeline]
+    nano HybNano?
+
+struct HybNano
+    pl int
+    ## The tokens' rows of the per-layer table, and every layer's inputs of each token.
+    row gpu.Buffer
+    p gpu.Buffer
+    proj KMat
+    norm gpu.Buffer
+    gates List[KMat]
+    projs List[KMat]
+    norms List[gpu.Buffer]
+    g gpu.Buffer
+
+fn hyb_raon_mats(m Model) List[QLin]
+    if g := m.g5
+        if r := g.nano
+            return [r.proj].concat(r.gates).concat(r.projs)
+    []
+
+## The parts for passes of `tm` tokens; none for another model.
+fn hyb_raon(dev gpu.Device, m Model, tm int) HybRaon? ! Fail
+    g := m.g5 else return none
+    if not g.ra
+        return none
+    lib := dev.library("#define RN_H {g.hc}\n{HYB_RAON_MSL}") else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in ["write", "scale", "inputs", "sum", "gate", "plus"]
+        ps[n] = lib.pipeline(dev, "rn_{n}") else err
+            return hyb_fail(err)
+    HybRaon(ps: ps, nano: if r := g.nano then hyb_nano(dev, m, r, tm)? else none)
+
+fn hyb_nano(dev gpu.Device, m Model, r RNano, tm int) HybNano ! Fail
+    wide := m.layers.len() * r.pl
+    HybNano(
+        pl: r.pl,
+        row: hyb_zeros(dev, tm * wide)?,
+        p: hyb_zeros(dev, tm * wide)?,
+        proj: kmat(dev, m, [r.proj], true)?,
+        norm: fbuf(dev, r.norm)?,
+        gates: [kmat(dev, m, [q], true)? for q in r.gates],
+        projs: [kmat(dev, m, [q], true)? for q in r.projs],
+        norms: [fbuf(dev, v)? for v in r.norms],
+        g: hyb_zeros(dev, tm * r.pl)?,
+    )
+
+## The write gate's factors of a pass's `nt` tokens in place of its products (`Kda.rda`), from number `at` of each token's row of
+## `rs`, behind the rates'.
+fn HybDev.raon_write(self, g HybGdn, at int, rs int, nt int, sums bool) List[gpu.Job]
+    d := self.raon else return []
+    [gpu.Job(
+        p: d.ps["write"],
+        bufs: [self.raw],
+        consts: [g.nv, at, rs, if sums then 1 else 0, nt * g.nv],
+        n: nt * g.nv,
+    )]
+
+## The heads' convolved values times those factors.
+fn HybDev.raon_scale(self, g HybGdn, at int, rs int, nt int) List[gpu.Job]
+    d := self.raon else return []
+    wide := g.nv * g.hv
+    [gpu.Job(
+        p: d.ps["scale"],
+        bufs: [self.cv, self.raw],
+        consts: [g.conv, g.conv - wide, wide, g.hv, at, rs, nt * wide],
+        n: nt * wide,
+    )]
+
+## The per-layer table's rows of `toks`.
+fn HybDev.nano_inputs(self, m Model, toks List[int])
+    d := self.raon else return
+    n := d.nano else return
+    g := m.g5 else return
+    r := g.nano else return
+    n.row.write_f32([dequant_row(m.d, r.embd, m.bf, t) for t in toks].flatten())
+
+## Every layer's inputs of `nt` tokens whose embedding rows `ein` holds.
+fn HybDev.nano_start(self, d HybRaon, n HybNano, ein gpu.Buffer, nt int, mut js HybJobs)
+    wide := self.layers.len() * n.pl
+    js.add("layer inputs", self.kp.prod(n.proj, ein, 0, n.p, wide, nt, false, false))
+    js.add("layer inputs", [gpu.Job(
+        p: d.ps["inputs"],
+        bufs: [n.p, n.row, n.norm],
+        consts: [n.pl, fbits(self.eps), nt * self.layers.len()],
+        n: nt * self.layers.len(),
+    )])
+
+## Layer `li`'s input into the streams `x` of `nt` tokens, which have its MLP's output already.
+fn HybDev.nano_add(self, d HybRaon, n HybNano, li int, nt int, mut js HybJobs)
+    js.add("layer inputs", [gpu.Job(
+        p: d.ps["sum"],
+        bufs: [self.x, self.h],
+        consts: [self.dim, nt * self.dim],
+        n: nt * self.dim,
+    )])
+    js.add("layer inputs", self.kp.prod(n.gates[li], self.h, 0, n.g, n.pl, nt, false, false))
+    js.add("layer inputs", [gpu.Job(
+        p: d.ps["gate"],
+        bufs: [n.g, n.p],
+        consts: [n.pl, self.layers.len() * n.pl, li * n.pl, nt * n.pl],
+        n: nt * n.pl,
+    )])
+    js.add("layer inputs", self.kp.prod(n.projs[li], n.g, 0, self.y, self.dim, nt, false, false))
+    js.add("norm", [self.norm(self.y, 0, n.norms[li], self.y, nt)])
+    js.add("layer inputs", [gpu.Job(
+        p: d.ps["plus"],
+        bufs: [self.x, self.y],
+        consts: [self.dim, nt * self.dim],
+        n: nt * self.dim,
+    )])
+
+HYB_RAON_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    static inline float rn_soft(float v) \{ return v > 20.0f ? v : log(1.0f + exp(v)); }
+
+    // A head's factor exp(softplus(-b) - softplus(-w)) of its rate's logit b (nv of them from number at on) and w = b + d, or d where
+    // the products have the sum, in d's place behind them.
+    kernel void rn_write(device float *raw [[buffer(0)]], constant int &nv [[buffer(1)]], constant int &at [[buffer(2)]],
+        constant int &rs [[buffer(3)]], constant int &sums [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        device float *p = raw + long(int(i) / nv) * long(rs) + long(at + int(i) % nv);
+        float b = p[0];
+        float w = sums != 0 ? p[nv] : b + p[nv];
+        p[nv] = exp(rn_soft(-b) - rn_soft(-w));
+    }
+
+    // The values (wide numbers from vo on of each token's C) times their head's factor.
+    kernel void rn_scale(device float *cv [[buffer(0)]], device const float *raw [[buffer(1)]], constant int &C [[buffer(2)]],
+        constant int &vo [[buffer(3)]], constant int &wide [[buffer(4)]], constant int &hv [[buffer(5)]], constant int &at [[buffer(6)]],
+        constant int &rs [[buffer(7)]], constant int &n [[buffer(8)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        long t = long(int(i) / wide);
+        int c = int(i) % wide;
+        cv[t * long(C) + long(vo + c)] *= raw[t * long(rs) + long(at + c / hv)];
+    }
+
+    // A token's input of a layer: the RMS norm by w of its pl numbers of p plus its row's times sqrt(pl), over sqrt(2).
+    kernel void rn_inputs(device float *p [[buffer(0)]], device const float *row [[buffer(1)]], device const float *w [[buffer(2)]],
+        constant int &pl [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        device float *v = p + long(i) * long(pl);
+        device const float *r = row + long(i) * long(pl);
+        float s = 0.0f;
+        for (int j = 0; j < pl; j++) s += v[j] * v[j];
+        float inv = rsqrt(s / float(pl) + as_type<float>(epsb));
+        float k = sqrt(float(pl));
+        for (int j = 0; j < pl; j++) v[j] = (v[j] * inv * w[j] + r[j] * k) * 0.70710678118654752f;
+    }
+
+    kernel void rn_sum(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &dim [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        long o = long(int(i) / dim) * long(RN_H * dim) + long(int(i) % dim);
+        float s = 0.0f;
+        for (int h = 0; h < RN_H; h++) s += x[o + h * dim];
+        out[i] = s;
+    }
+
+    kernel void rn_gate(device float *g [[buffer(0)]], device const float *p [[buffer(1)]], constant int &pl [[buffer(2)]],
+        constant int &wide [[buffer(3)]], constant int &at [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        float v = g[i];
+        float u = clamp(0.79788456080286535588f * (v + 0.044715f * v * v * v), -20.0f, 20.0f);
+        g[i] = 0.5f * v * (1.0f + tanh(u)) * p[long(int(i) / pl) * long(wide) + long(at + int(i) % pl)];
+    }
+
+    kernel void rn_plus(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], constant int &dim [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        long o = long(int(i) / dim) * long(RN_H * dim) + long(int(i) % dim);
+        for (int h = 0; h < RN_H; h++) x[o + h * dim] += y[i];
+    }
+"""
