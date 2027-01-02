@@ -1,0 +1,289 @@
+use std.gpu
+
+# The attention of ghyb.ail's plan for what its faster kernels do not know: a sink a head (gpt-oss), capped scores (Grok), windows
+# in chunks and a temperature by position (Llama 4), ALiBi, layers with head counts of their own, and values narrower than the keys.
+
+## The kernel, for `nq` query heads of a key head at once.
+struct HybAttx
+    p gpu.Pipeline
+    nq int
+
+## Whether layer `l` of `m` needs it.
+fn hyb_attx_needs(m Model, l Layer) bool
+    c := m.cfg
+    hyb_att(l)
+        and not has_mla(l)
+        and (not l.sinks.is_empty() or c.att_softcap != 0.0 or c.alibi != 0.0 or c.v_scale != 1.0 or c.swa_chunked and l.swa or c.attn_temp and not l.rope or c.temp_scale != 0.0 or m.layers.any(|k| has_vheads(k)))
+
+## The query and key heads of layer `l`.
+fn hyb_nh(c Config, l Layer) int
+    if l.nh > 0 then l.nh else c.n_heads
+
+fn hyb_nkv(c Config, l Layer) int
+    if l.nh > 0 then l.nkv else c.n_kv
+
+## The kernel for the layers of `m`; none where no layer needs it.
+fn hyb_attx(dev gpu.Device, m Model) HybAttx? ! Fail
+    c := m.cfg
+    ls := m.layers.filter(|l| hyb_attx_needs(m, l))
+    if ls.is_empty()
+        return none
+    mut n := if c.hd <= 256 then 4 else 2
+    for l in ls
+        nq := hyb_nh(c, l) / hyb_nkv(c, l).max(1)
+        while nq % n != 0
+            n = n / 2
+    vec := if n == 1 then "float" else "float{n}"
+    lib := dev.library("#define GA_V {vec}\n#define GA_AT(v, e) {if n == 1 then "(v)" else "(v)[e]"}\n#define GA_NQ {n}\n#define GA_HP {c.hd / 32}\n#define GA_N {GEM_ATT}\n{HYB_ATTX_MSL}") else err
+        return hyb_fail(err)
+    p := lib.pipeline(dev, "hyb_attx") else err
+        return hyb_fail(err)
+    HybAttx(p: p, nq: n)
+
+## The sinks of `l`'s heads (zeros for none), then their slopes of ALiBi.
+fn hyb_att_heads(dev gpu.Device, c Config, l Layer) gpu.Buffer ! Fail
+    n := hyb_nh(c, l)
+    s := if l.sinks.is_empty() then [0.0 for _i in 0..n] else l.sinks
+    fbuf(dev, s.concat([if c.alibi == 0.0 then 0.0 else alibi_slope(c.alibi, n, h) for h in 0..n]))?
+
+## The attention of `nt` tokens from the queries `qb` over `st` into `out`, whose heads are as wide as the values.
+fn HybAttx.job(
+    self,
+    c Config,
+    l HybLayer,
+    qb gpu.Buffer,
+    st DevState,
+    out gpu.Buffer,
+    heads gpu.Buffer,
+    pos0 int,
+    nt int,
+    scale float,
+) gpu.Job
+    # Llama 4's temperature steps every 8,192 positions, one position early; Mistral 3's at the context it was trained for.
+    l4 := c.attn_temp and l.rot == 0
+    ts := if c.temp_scale != 0.0 then c.temp_scale elif l4 then 0.1 else 0.0
+    gpu.Job(
+        p: self.p,
+        bufs: [qb, st.s0, st.s1, heads, out],
+        consts: [
+            pos0,
+            l.nh,
+            l.nkv,
+            c.hd,
+            l.vd,
+            l.win,
+            if c.swa_chunked then 1 else 0,
+            if l.sinks then 1 else 0,
+            fbits(c.att_softcap),
+            fbits(ts),
+            if l4 then 8192 else c.temp_floor.max(1),
+            if l4 then 1 else 0,
+            fbits(scale),
+            fbits(c.v_scale),
+        ],
+        n: nt * l.nh / self.nq * 32 * GEM_ATT,
+        tg: 32 * GEM_ATT,
+    )
+
+HYB_ATTX_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // `gem_attn` (ggem.ail) of each of a pass's tokens: over the last win positions (0: all; chunked: those since the last multiple
+    // of win), a slope a head times the distance added to the scores, those kept within cap by its tanh, one more score a head without a value, and the queries times
+    // 1 + ts ln(1 + (position + early) / step). The sums keep their first vd numbers,
+    // times vs.
+    kernel void hyb_attx(device const float *q0 [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+        device const float *heads [[buffer(3)]], device float *out [[buffer(4)]], constant int &pos0 [[buffer(5)]],
+        constant int &nh [[buffer(6)]], constant int &nkv [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &vd [[buffer(9)]],
+        constant int &win [[buffer(10)]], constant int &chunked [[buffer(11)]], constant int &sinks [[buffer(12)]],
+        constant int &capb [[buffer(13)]], constant int &tsb [[buffer(14)]], constant int &step [[buffer(15)]],
+        constant int &early [[buffer(16)]], constant int &scaleb [[buffer(17)]],
+        constant int &vsb [[buffer(18)]], uint gid [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup GA_V to[GA_N * 32];
+        threadgroup GA_V tm[GA_N];
+        threadgroup GA_V ts[GA_N];
+        int per = nh / GA_NQ;
+        int t = int(gid) / per;
+        int h0 = int(gid) % per * GA_NQ;
+        int kh = h0 / (nh / nkv);
+        int pos = pos0 + t;
+        device const float *q = q0 + long(t) * long(nh * hd);
+        float cap = as_type<float>(capb);
+        float heat = as_type<float>(tsb);
+        float scale = as_type<float>(scaleb);
+        if (heat != 0.0f) scale *= 1.0f + heat * log(1.0f + float((pos + early) / step));
+        GA_V qv[GA_HP];
+        GA_V o[GA_HP];
+        for (int r = 0; r < GA_HP; r++) \{
+            for (int e = 0; e < GA_NQ; e++) GA_AT(qv[r], e) = q[(h0 + e) * hd + int(lane) + 32 * r] * scale;
+            o[r] = GA_V(0.0f);
+        }
+        GA_V slope = GA_V(0.0f);
+        for (int e = 0; e < GA_NQ; e++) GA_AT(slope, e) = heads[nh + h0 + e];
+        GA_V m = GA_V(-1e30f);
+        GA_V sum = GA_V(0.0f);
+        int from = win == 0 ? 0 : chunked != 0 ? pos / win * win : max(0, pos + 1 - win);
+        long w = long(nkv * hd);
+        // Every SIMD group walks as far as the first, as in `gem_attn`.
+        for (int p0 = from; p0 <= pos; p0 += GA_N) \{
+            bool in = p0 + int(sg) <= pos;
+            int p = in ? p0 + int(sg) : pos;
+            long at = long(p) * w + long(kh * hd + int(lane));
+            device const half *k = kc + at;
+            device const half *v = vc + at;
+            GA_V d = GA_V(0.0f);
+            for (int r = 0; r < GA_HP; r++) d += qv[r] * float(k[32 * r]);
+            d = simd_sum(d) - slope * float(pos - p);
+            if (cap > 0.0f) d = cap * tanh(d / cap);
+            if (!in) d = GA_V(-1e30f);
+            GA_V nm = max(m, d);
+            GA_V f = exp(m - nm);
+            GA_V x = exp(d - nm);
+            m = nm;
+            sum = sum * f + x;
+            for (int r = 0; r < GA_HP; r++) o[r] = o[r] * f + x * float(v[32 * r]);
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GA_V top = tm[0];
+        for (int i = 1; i < GA_N; i++) top = max(top, tm[i]);
+        GA_V all = GA_V(0.0f);
+        if (sinks != 0) \{
+            GA_V s = GA_V(0.0f);
+            for (int e = 0; e < GA_NQ; e++) GA_AT(s, e) = heads[h0 + e];
+            top = max(top, s);
+            all = exp(s - top);
+        }
+        for (int i = 0; i < GA_N; i++) all += ts[i] * exp(tm[i] - top);
+        GA_V fac = GA_V(0.0f);
+        if (lane < GA_N) fac = exp(tm[lane] - top) / all * as_type<float>(vsb);
+        long oo = long(t) * long(nh * vd);
+        for (int r = 0; r < GA_HP; r++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[sg * 32 + lane] = o[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += GA_N) \{
+                GA_V a = GA_V(0.0f);
+                if (lane < GA_N) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0 && j + 32 * r < vd)
+                    for (int e = 0; e < GA_NQ; e++) out[oo + long((h0 + e) * vd + j + 32 * r)] = GA_AT(a, e);
+            }
+        }
+    }
+"""
+
+## `m` with its matrices in single precision, one of the formats the plan reads.
+fn hyb_f32_model(m0 Model) Model
+    mut m := m0
+    mut raw := List[u8]()
+    mut conv := List[QLin]()
+    mut qs := [m.head]
+    for l in m.layers
+        qs.extend([l.q, l.k, l.v, l.o, l.gate, l.up, l.down])
+    for q in qs
+        mut w := q
+        w.woff = raw.len()
+        w.fmt = FMT_F32
+        for r in 0..q.rows
+            for v in dequant_row(m.d, q, m.bf, r)
+                raw.push_f32_le(v)
+        conv.push(w)
+    m.d = bytes.from_list(raw)
+    m.head = conv[0]
+    m.embed = conv[0]
+    for li in 0..m.layers.len()
+        at := 1 + 7 * li
+        m.layers[li].q = conv[at]
+        m.layers[li].k = conv[at + 1]
+        m.layers[li].v = conv[at + 2]
+        m.layers[li].o = conv[at + 3]
+        m.layers[li].gate = conv[at + 4]
+        m.layers[li].up = conv[at + 5]
+        m.layers[li].down = conv[at + 6]
+    m
+
+## Made-up models of one kind each that only these options' kernels run.
+fn hyb_odd_models() List[(str, Model)]
+    mut base := hyb_f32_model(test_model32(128, 2, 4, 2, 128, 96))
+    # Out of reach, so only the plan changes: std.gpu.token does not clamp.
+    base.cfg.clamp_kqv = 1000.0
+    mut out := List[(str, Model)]()
+    mut m := base
+    m.cfg.clamp_kqv = 0.3
+    out.push(("clamped q, k and v", m))
+    m = base
+    m.cfg.att_softcap = 0.5
+    out.push(("capped scores", m))
+    for li in 0..2
+        m.layers[li].sinks = [0.5, -1.0, 2.0, 0.0]
+    out.push(("sinks beside capped scores", m))
+    m = base
+    m.cfg.alibi = 8.0
+    out.push(("ALiBi", m))
+    m = base
+    m.cfg.temp_scale = 0.1
+    m.cfg.temp_floor = 2
+    out.push(("a temperature by position", m))
+    m = base
+    m.cfg.v_scale = 0.7
+    out.push(("scaled values", m))
+    m = base
+    m.cfg.swa = 3
+    m.cfg.swa_chunked = true
+    m.layers[1].swa = true
+    out.push(("windows in chunks", m))
+    m = base
+    m.cfg.qk_norm_after = true
+    for li in 0..2
+        m.layers[li].qn = [1.0 + 0.01 * i.to_float() for i in 0..32]
+        m.layers[li].kn = [1.3 - 0.01 * i.to_float() for i in 0..32]
+    out.push(("norms after the rotation", m))
+    m = base
+    for li in 0..2
+        m.layers[li].qk_each = true
+        m.layers[li].qn = [1.0 + 0.01 * (i % 37).to_float() for i in 0..128]
+        m.layers[li].kn = [1.3 - 0.01 * (i % 29).to_float() for i in 0..64]
+    out.push(("norms of each head's own", m))
+    m = base
+    for li in 0..2
+        m.layers[li].ln1b = [0.01 * (i % 7).to_float() for i in 0..128]
+        m.layers[li].ln2b = [0.02 * (i % 5).to_float() - 0.04 for i in 0..128]
+    out.push(("biased norms", m))
+    out
+
+@needs(fs) @test fn options_give_the_cpus_logits()
+    probe := gpu.open() else return
+    if not probe.msl_simd()
+        return
+    mut ran := 0
+    for name, m in hyb_odd_models()
+        d := hyb_open(m, 64) else err
+            assert(false, "{name}: {err.msg}")
+            return
+        mut c := new_cache(m)
+        mut want := List[List[float]]()
+        toks := [5 + 7 * i for i in 0..12]
+        for t in toks
+            want.push(step(m, mut c, t))
+        mut at := 0
+        for n in [7, 1, 1, 3]
+            xs := [embed_row(m, toks[at + i]) for i in 0..n].flatten()
+            _t := d.run_tokens(xs, at, n, true) else err
+                assert(false, "{name}: {err.msg}")
+                return
+            at += n
+            got := d.logits.read_f32(96)
+            w := want[at - 1]
+            top := w.map(|v| v.abs()).fold(0.0, |a, b| a.max(b))
+            for i in 0..96
+                assert(
+                    (got[i] - w[i]).abs() < 0.004 * top,
+                    "{name}, {at} tokens, logit {i}: {got[i]} for {w[i]}",
+                )
+        ran += 1
+    assert_eq(ran, hyb_odd_models().len())
