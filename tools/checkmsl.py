@@ -31,7 +31,7 @@ VALUES = {
     "hd": [64, 32, 128], "c.hd": [64, 32, 128], "m.cfg.hd": [64, 32, 128], "m.cfg.n_heads": [4, 2, 8], "m.cfg.n_kv": [2],
     "nq": [2, 1, 4], "c.n_heads": [4], "c.n_kv": [2], "g.hk": [64, 32], "g0.hk": [64, 32], "g.hh": [1], "g.nv": [4, 8], "g.nk": [4, 2],
     "tm": [256], "att": [16, 8], "fl": [True, False], "fast": [True], "simd": [True, False], "grows": [4, 1], "win": [0, 512],
-    "ggem.ail:n": [1, 2, 4], "ghyb_attp.ail:n": [1, 2, 4], "ghyb_attx.ail:n": [4, 2], "ghyb_ds4.ail:n": [1, 2, 4], "ghyb_dsa.ail:n": [1, 2, 4],
+    "ggem.ail:n": [1, 2, 4], "ghyb_attp.ail:n": [1, 2, 4], "ghyb_attp.ail:b": [1], "ghyb_attx.ail:n": [4, 2], "ghyb_ds4.ail:n": [1, 2, 4], "ghyb_dsa.ail:n": [1, 2, 4],
     "ghyb_ink.ail:n": [1, 2, 4], "ghyb_mm3.ail:n": [1, 2, 4], "ghyb_q4x.ail:n": [1, 2, 4], "gkprod.ail:n": [2, 4], "gkprod.ail:f": [6, 8],
     "kv32": [False, True], "c.kv32": [False, True], "m.cfg.kv32": [False, True], "single": [False, True], "wide32": [False, True], "loops": [False, True],
     "gates": [False, True], "c.noncausal": [False, True],
@@ -321,7 +321,7 @@ def pieces(code):
 
 # The plans for NVIDIA's cards: their texts only ever go through the translation for CUDA and Vulkan, and so do those elsewhere that are
 # put together from GNV_ constants.
-NVIDIA = ("gnv", "gkprod_nv", "gkrows")
+NVIDIA = ("gnv", "gkprod_nv", "gkrows", "ghyb_attq")
 
 CALL = re.compile(r"\b(?:dev|\w+\.dev)\.(library|pipeline)\(")
 
