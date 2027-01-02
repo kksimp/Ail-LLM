@@ -244,17 +244,18 @@ fn std_mat(dev gpu.Device, m Model, cols int, qs List[QLin], parts bool) gtk.QMa
         return k
     # From the mapped file (std.gpu.54): on Metal every part is the file's own
     # pages, with no copy, when its offset is a multiple of 16 (`ail-llm
-    # align`). A stacked MLX matrix (q, k, v; gate, up) is copied once into one
-    # buffer (one product); `AIL_LLM_GPU_PARTS=1` keeps it in its mapped parts
+    # align`). A stacked MLX matrix (q, k, v; gate, up) is one range too where its
+    # parts lie side by side (`std_joined`; `align` puts them so); else it is
+    # copied once into one buffer (one product); `AIL_LLM_GPU_PARTS=1` keeps it in its mapped parts
     # instead, a product a part (`upload_qmat_parts_at`): on an M2 the 7B
     # owns 0.64 GB rather than 3.05 and loads in 16 s rather than 25 to 30,
     # and decodes 2 to 4% slower. Parts run only in the float modes with
     # groups of a multiple of 32 (`parts`).
     if qs[0].fmt == FMT_MLX
-        spans := [std_span(q) for q in qs]
+        spans := std_joined([std_span(q) for q in qs])
         mut ok64 := true
-        for i in 0..qs.len() - 1
-            ok64 = ok64 and qs[i].rows % 64 == 0
+        for i in 0..spans.len() - 1
+            ok64 = ok64 and spans[i].rows % 64 == 0
         if not std_parts_on() or not ok64 or not parts
             q := gtk.upload_qmat_at(dev, m.d, cols, spans) else err
                 return gerr(err)
@@ -265,6 +266,45 @@ fn std_mat(dev gpu.Device, m Model, cols int, qs List[QLin], parts bool) gtk.QMa
     k := gtk.upload_kmat_at(dev, m.d, cols, [std_kspan(q) for q in qs]) else err
         return gerr(err)
     k
+
+## The parts `ps` of a stacked MLX matrix as one part where the weights, the
+## scales and the biases of each follow those of the one before in the file, as
+## `mlx_align` lays them out; else `ps` as they are.
+fn std_joined(ps List[gtk.QSpan]) List[gtk.QSpan]
+    mut all := ps[0]
+    biased := ps.any(|p| not p.bias.is_empty())
+    all.bias = []
+    for i in 0..ps.len()
+        p := ps[i]
+        if biased
+            all.bias.extend(if p.bias.is_empty() then [0.0 for _r in 0..p.rows] else p.bias)
+        if i == 0
+            continue
+        if all.w.off + all.w.len != p.w.off
+            or all.sc.off + all.sc.len != p.sc.off
+            or all.bi.off + all.bi.len != p.bi.off
+            return ps
+        all.rows += p.rows
+        all.w.len += p.w.len
+        all.sc.len += p.sc.len
+        all.bi.len += p.bi.len
+    [all]
+
+@test fn parts_side_by_side_are_one()
+    part := |rows int, at int, bias List[float]| gtk.QSpan(
+        rows: rows,
+        w: gtk.Span(off: at * 32, len: rows * 32),
+        sc: gtk.Span(off: 10000 + at * 2, len: rows * 2),
+        bi: gtk.Span(off: 20000 + at * 2, len: rows * 2),
+        bias: bias,
+    )
+    one := std_joined([part(2, 0, [1.0, 2.0]), part(1, 2, []), part(1, 3, [4.0])])
+    assert_eq(one.len(), 1)
+    assert_eq(one[0].rows, 4)
+    assert_eq(one[0].w.len, 128)
+    assert_eq(one[0].bi.off + one[0].bi.len, 20008)
+    assert_eq(one[0].bias, [1.0, 2.0, 0.0, 4.0])
+    assert_eq(std_joined([part(2, 0, []), part(1, 3, [])]).len(), 2)
 
 ## `AIL_LLM_GPU_PARTS=1`: a stacked MLX matrix kept as mapped parts (a
 ## product a part, no copy) rather than copied into one buffer: the memory
@@ -1220,16 +1260,16 @@ fn std_check_span(c Chk) str
 ## `AIL_LLM_GPU_CHECK=all` runs every layer, for six.
 STD_CUT_POS := 2
 
-## The first layer of every kind in `m` by the plan `p`: its matrices' formats, its
-## rotation table and window, its norms and its experts.
-fn std_kinds(m Model, p StdPlan) List[int]
+## The first layer of every kind in `m`, `alt` the layers of a plan's other
+## rotation table (`StdPlan.alt`): its matrices' formats, its rotation table and window, its norms and its experts.
+fn std_kinds(m Model, alt List[bool]) List[int]
     mut seen := Set[str]()
     mut out := List[int]()
     for li in 0..m.layers.len()
         l := m.layers[li]
-        fs := std_mats(l).map(|q| "{q.fmt}/{q.rows}/{q.cols}/{q.bias.len()}").join(" ")
+        fs := std_mats(l).map(|q| "{q.fmt}/{q.bits}/{q.group}/{q.rows}/{q.cols}/{q.bias.len()}").join(" ")
         ns := [l.qn.len(), l.kn.len(), l.post1.len(), l.post2.len(), l.ln1b.len(), l.ln2b.len()].join(" ")
-        k := "{fs} {ns} {p.alt[li]} {l.gated} {has_moe(l)} {std_pre1(m.cfg, l)} {std_pre2(m.cfg, l)} {l.rope}"
+        k := "{fs} {ns} {alt[li]} {l.gated} {has_moe(l)} {std_pre1(m.cfg, l)} {std_pre2(m.cfg, l)} {l.rope}"
         if not seen.contains(k)
             seen.add(k)
             out.push(li)
@@ -1261,21 +1301,25 @@ fn sdev_check_n(m Model, sd SDev, v TokVar, budget int) Chk
     if std_kq(m)
         return sdev_check_kq(m, sd, dec, budget)
     mut n := 0
-    bad := sdev_check_run(m, sd, dec, v, budget, mut n)
+    if ls := std_check_cut(m, if sd.planes > 0 then 0 else budget)
+        bad := sdev_check_run(std_cut(m, ls), sd, dec.only(ls), v, budget, STD_CUT_POS, mut n)
+        return Chk(bad: bad, n: n, cut: ls.len())
+    bad := sdev_check_run(m, sd, dec, v, budget, STD_CHECK_IDS.len(), mut n)
     Chk(bad: bad, n: n)
 
-fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n int) str
+fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, most int, mut n int) str
     exact := sd.planes > 0
     mut kv := new_k32(m)
     mut steps := List[int]()
     mut spent := 0
-    for pos in 0..STD_CHECK_IDS.len()
+    for pos in 0..most
         if not exact and budget > 0 and spent > budget
             break
         id := STD_CHECK_IDS[pos] % m.head.rows
         t0 := time.mono_ns()
         want := tok32_cpu(m, v, mut kv, id, true)
         spent += time.mono_ns() - t0
+        load_mark("the load check's CPU token {pos}")
         n = pos + 1
         got := sd_step(sd, dec, std_embed(m, id, pos), pos) else err
             return err.msg
@@ -1303,10 +1347,14 @@ fn sdev_check_run(m Model, sd SDev, dec gtk.Decoder, v TokVar, budget int, mut n
                 return "the logits are far from the three-digit CPU twin's at position {pos} (largest difference {worst:.4} of {top:.4})"
             if got != argmax(lg)
                 return "the token {got} is not the argmax {argmax(lg)} of the device's logits at position {pos}"
+        load_mark("the same on the device")
         steps.push(got)
     # The same ids as one batch of the prompt pass from position 0 (it rewrites
     # the caches): the token after each must be the step's. A float mode's
     # batches run the one-digit integer product (std.gpu.52), other numbers.
+    # A check of a few layers leaves it to the first prompt.
+    if most < STD_CHECK_IDS.len()
+        return ""
     if pf0 := sd.on.pf
         mut pf := pf0
         xs := [std_embed(m, STD_CHECK_IDS[i] % m.head.rows, i) for i in 0..STD_CHECK_IDS.len()]
@@ -1335,8 +1383,11 @@ fn std_check_cut(m Model, budget int) List[int]?
     way := env.get("AIL_LLM_GPU_CHECK") else ""
     if budget <= 0 or way == "all"
         return none
-    p := std_plan_opt(m) else return none
-    ls := std_kinds(m, p)
+    mut alt := [l.swa for l in m.layers]
+    if std_kq(m)
+        p := std_plan_opt(m) else return none
+        alt = p.alt
+    ls := std_kinds(m, alt)
     if ls.len() == m.layers.len() then none else ls
 
 fn sdev_check_kq_run(m Model, sd SDev, dec gtk.Decoder, budget int, most int, mut n int) str

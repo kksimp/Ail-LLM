@@ -63,7 +63,8 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 | decode after 800 tokens | **81.9** | 79.6 |
 | decode after 2,350 tokens | 76.6 | 76.9 |
 | decode after about 4,000 tokens | 68.3 | 68.5 to 68.6 |
-| loading the model | 1.3 to 1.5 s | **0.6 s** |
+| loading the model | **0.27 to 0.32 s** | 0.6 s |
+| whole command, prompt of 307 tokens, 32 generated | **1.04 s** | 3.02 s |
 | first token after that, prompt of 800 tokens | **998 ms** | 1,129 ms |
 | peak memory footprint, prompt of 75 tokens | **1,109 MB** | 1,306 MB |
 | peak memory footprint, prompt of 800 tokens | **1,103 MB** | 1,733 MB |
@@ -71,6 +72,9 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 
 Measured 2027-01-01, medians of five rounds in turn, mlx-lm 0.32.2; mlx-lm's rows are its second, warm pass. ail-llm wrote with
 the repetition penalty of 1.1 that the model's own settings ask for and mlx-lm without one, which costs ail-llm 2 to 3% in the decode rows. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
+The load (but mlx-lm's) and the whole command are from the evening of that day, five runs each in turn; mlx-lm's command includes Python's start. In those runs
+ail-llm owned 1,106 MB with the directory as MLX wrote it and 226 MB with one that `align` laid out, mlx-lm 1,625 MB. The laid-out
+directory was not faster: 0.56 s to load and 1.52 s in all, at 501 tok/s for the prompt, always run after the other two.
 
 ### 1.5B against llama.cpp (Q4_K_M GGUF file)
 
