@@ -811,7 +811,8 @@ so prompts that start alike (an app's instructions) are read from there on only:
 many tokens were not read again. The starts of up to four other kinds of prompt are kept in memory beside it, so
 requests of several kinds can take turns. `--prefix-file FILE` does the same for a program started anew for each prompt: the
 first run writes the states and the attention's keys and values to `FILE`, a run whose prompt leaves it earlier
-cuts it to what the two share, and one that starts with all of it only reads it. Use one file for each kind of
+cuts it to what the two share, and one that starts with all of it only reads it. A Qwen 3.5 or a Dory model
+reads that shared start once more in the run that cuts the file; the gain comes with the next run. Use one file for each kind of
 prompt. A file of other weights, of another precision or cut short is not used, and written anew. A prompt
 read from a copy goes in other passes than one read from the start, so a near tie between two tokens can fall the
 other way. On an M2, a 4B model and prompts of about 3,076 tokens that share 3,057 (2026-12-22): in `serve` the first
