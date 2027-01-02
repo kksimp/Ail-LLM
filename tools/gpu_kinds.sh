@@ -16,15 +16,15 @@ seeds="1 2"
 # A kind and what makes its heads 32 wide and its experts all used.
 kinds=("$@")
 [ $# -gt 0 ] || kinds=(aion bailingmoe3 beam bienenelfe1 deepseek32 deepseek4 deepseek41 dots3note ergo ernie5_5 glm-dsa glm5-next graniteswitch grok
-    hrm_text hy_v4 hy_v4_flash inkling2 inkling2_loop kimi-k3 kimi-k31 kimi-linear llama4 mallard maple maxwell-moe minimax-01 minimax-m3
-    mistral-large4 muse-spark nemochonk quokka qwen4exp raon1 raon1nano ricursive sensenova_loop talkie xing4_0)
+    hrm_text hy_v4 hy_v4_flash inkling2 inkling2_loop kimi-k3 kimi-k31 kimi-linear llama4 mallard maple maxwell-moe metis16 minimax-01 minimax-m3
+    mistral-large4 muse-spark nemochonk olala quokka qwen4exp raon1 raon1nano ricursive sensenova_loop talkie xing4_0)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 long=$(head -c 900 "$here/../README.md")
 bad=0
 for k in "${kinds[@]}"; do
     case $k in
         # Files of their own sizes.
-        ernie5_5 | inkling2 | inkling2_loop | mallard | maxwell-moe | nemochonk | quokka | raon1nano | sensenova_loop) size=() ;;
+        ernie5_5 | inkling2 | inkling2_loop | mallard | maxwell-moe | metis16 | nemochonk | olala | quokka | raon1nano | sensenova_loop) size=() ;;
         aion | beam | hrm_text | talkie | graniteswitch) size=(--size hd=32) ;;
         bienenelfe1 | ergo | grok | llama4 | maple | muse-spark | qwen4exp | ricursive) size=(--size hd=32,used=8) ;;
         *) size=(--size used=8) ;;

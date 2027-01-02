@@ -2652,7 +2652,9 @@ outputs, its bias by distance and the messages between the passes of a loop. The
   Raon-1 nano (`src/llm/ghyb_raon.ail`), NemoChonk (`src/llm/ghyb_nemo.ail`) and Quokka; MiniMax-Text-01's decaying sums (`src/llm/ghyb_mm01.ail`);
 - layers that repeat (`src/llm/ghyb_loop.ail`): HRM-Text and SenseNova Loop;
 - layers whose residual or norms are of their own kind (`src/llm/ghyb_res.ail`): Ergo, Muse Spark, Beam, Ricursive, Talkie, BitNet and
-  PLaMo 3; PLaMo 2's mixers, Jamba, Quark (`src/llm/ghyb_quark.ail`) and Granite Switch's adapters by token (`src/llm/ghyb_gsw.ail`).
+  PLaMo 3; PLaMo 2's mixers, Jamba, Quark (`src/llm/ghyb_quark.ail`) and Granite Switch's adapters by token (`src/llm/ghyb_gsw.ail`);
+- Olala's Mamba-3 layers and its attention over turned states (`src/llm/ghyb_ola.ail`); Metis 1.6, whose passes each have their own caches and
+  which looks its earlier passes up in a memory (`src/llm/ghyb_met.ail`).
 
 What a layer has follows from the file. The recurrent states are in single precision and read and
 written once a pass, the keys and values in half (in single in Inkling 2's looped form, whose passes add half's errors up, and the keys that an indexer scores); the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts

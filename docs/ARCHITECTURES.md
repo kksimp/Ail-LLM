@@ -966,7 +966,9 @@ correctness only), greedy tokens against the CPU's exact mode after a prompt of 
 | BitNet b1.58 Large; BitNet b1.58 2B-4T (ternary weights) | `bitnet` | Q4_K_M; TQ2_0 | yes, both |
 | Quark 150M | `quark` | Q4_K_M | yes, both |
 | made by `tools/gpu_kinds.sh`, random weights, two files and two prompts each | `bailingmoe3`, `beam`, `bienenelfe1`, `aion`, `deepseek4`, `deepseek41`, `dots3note`, `ergo`, `ernie5_5`, `glm5-next`, `graniteswitch`, `hrm_text`, `hy_v4_flash`, `kimi-linear`, `maple`, `maxwell-moe`, `minimax-01`, `mistral-large4`, `muse-spark`, `nemochonk`, `quokka`, `raon1`, `raon1nano`, `ricursive`, `sensenova_loop`, `talkie`, `xing4_0` | F32 | yes, both |
-| the same | `deepseek32`, `kimi-k3`, `glm-dsa`, `hy_v4`, `kimi-k31`, `mallard`, `minimax-m3` | F32 | 1 and 2 of 4 texts, the others 3 of 4; why: below |
+| Metis 1.6 Praxis (128 experts, 2 passes of 12 layers) | `metis16` | Q4_K_M | yes, both |
+| made by `tools/gpu_kinds.sh -s "1 2 3"`, random weights, three files and two prompts each | `metis16`, `olala` | F32 | yes, all |
+| two files and two prompts each, as above | `deepseek32`, `kimi-k3`, `glm-dsa`, `hy_v4`, `kimi-k31`, `mallard`, `minimax-m3` | F32 | 1 and 2 of 4 texts, the others 3 of 4; why: below |
 | made by `tools/tiny_gguf.py`, random weights | `nemotron_h`, `rwkv6`, Falcon Mamba (`mamba`), `granitehybrid` and `lfm2moe` with 8 experts | F32, the experts also Q8_0 and Q4_0 | yes, both |
 
 Where a text of the last kinds parts, two tokens were within about 0.02 of each other, or a pick of the indexer or the router was. The cause

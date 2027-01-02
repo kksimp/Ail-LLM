@@ -373,6 +373,8 @@ def main():
         return qwen35_kin(arch, out, vocab_from, seed)
     if arch == "olala":
         return olala(out, vocab_from, seed)
+    if arch == "metis16":
+        return metis(out, vocab_from, seed)
     if arch == "ernie5_5":
         return ernie5(out, vocab_from, seed)
     if arch == "maxwell-moe":
@@ -1781,6 +1783,73 @@ def rnano(out, vocab_from, seed):
     w.close()
 
 
+def metis(out, vocab_from, seed):
+    """Metis: 3 layers of 64 (a Mamba 2 mixer, attention of 4 heads of 32 in 2 groups, a mixer) run twice over 4 streams, a memory
+    of 32 numbers and routing features of 32; 8 experts of 32, all used, and a shared one in a latent width of 32."""
+    f = Tiny("metis16", out, vocab_from, seed)
+    dim, di, ds, rank, ng, nh, nkv, hd, ns, nm, nr, lat, ne, fe, np_, kinds = 64, 128, 32, 8, 2, 4, 2, 32, 4, 32, 32, 32, 8, 32, 2, "MAM"
+    f.k(context_length=32768, embedding_length=dim, block_count=np_ * len(kinds), attention__layer_norm_rms_epsilon=1e-5,
+        ssm__conv_kernel=4, ssm__inner_size=di, ssm__state_size=ds, ssm__time_step_rank=rank, ssm__group_count=ng,
+        attention__head_count=nh, attention__key_length=hd, attention__value_length=hd, feed_forward_length=0,
+        metis__pass_count=np_, metis__memory_length=nm, metis__route_length=nr, metis__continuation_logit_limit=4.0,
+        hyper_connection__count=ns, moe_latent_size=lat, expert_count=ne, expert_used_count=ne, expert_feed_forward_length=fe,
+        expert_shared_count=1, expert_shared_feed_forward_length=64)
+    f.w.add_key_value("metis16.attention.head_count_kv", [nkv * (c == "A") for c in kinds] * np_, gguf.GGUFValueType.ARRAY,
+                      sub_type=gguf.GGUFValueType.UINT32)
+    f.t("token_embd.weight", f.vocab, dim, size=8.0)
+    f.t("output.weight", f.vocab, dim)
+    f.t("output_norm.weight", dim, one=True)
+    f.t("stream_embd.weight", dim, ns)
+    for n, r, c in (("state_write", nm, dim), ("meta_write", nm, nr + 3), ("query", nm, dim), ("key", nm, nm), ("value", nm, nm),
+                    ("out", dim, nm), ("route_state", nr, dim), ("route_retr", nr, dim), ("route_diff", nr, dim), ("route_hist", nr, nr)):
+        f.t(f"depth_mem_{n}.weight", r, c)
+    for n, r in ("query", nm), ("key", nm), ("value", nm), ("out", dim), ("route", nr), ("stream_gate", ns):
+        f.t(f"depth_mem_{n}.bias", r)
+    f.t("depth_mem_entry_bias.weight", np_ * (kinds.count("A") + 1), nm)
+    f.t("depth_mem_stream_gate.weight", ns, dim)
+    for n, c in ("state", dim), ("retr", dim), ("diff", dim), ("route", nr):
+        f.t(f"cont_hidden_{n}.weight", nr, c)
+    f.t("cont_hidden.bias", nr)
+    f.t("cont_output.weight", 1, nr)
+    f.t("cont_output.bias", 1)
+    for i, c in enumerate(kinds):
+        p = f"blk.{i}"
+        for n in "attn", "ffn":
+            f.t(f"{p}.{n}_norm.weight", dim, one=True)
+            f.t(f"{p}.hc_{n}_mix.weight", np_, ns, ns)
+            f.t(f"{p}.hc_{n}_read.weight", np_, ns)
+            f.t(f"{p}.hc_{n}_write.weight", np_, ns, size=2.0)
+        if c == "A":
+            w = (nh + 2 * nkv) * hd
+            f.t(f"{p}.attn_qkv.weight", w, dim)
+            f.t(f"{p}.attn_output.weight", dim, nh * hd)
+            f.t(f"{p}.attn_pass_lora_down.weight", 8, dim)
+            f.t(f"{p}.attn_pass_lora_up.weight", w, 8)
+            f.t(f"{p}.attn_pass_gate.weight", np_, one=True)
+        else:
+            ch = di + 2 * ng * ds
+            f.t(f"{p}.ssm_in.weight", 2 * di + 2 * ng * ds + rank, dim)
+            f.t(f"{p}.ssm_out.weight", dim, di)
+            f.t(f"{p}.ssm_conv1d.weight", ch, 1, 4)
+            f.t(f"{p}.ssm_conv1d.bias", ch)
+            f.w.add_tensor(f"{p}.ssm_a", -np.exp(f.rng.standard_normal((rank,))).astype(np.float32))
+            f.t(f"{p}.ssm_d", rank, one=True)
+            f.t(f"{p}.ssm_norm.weight", ng, di // ng, one=True)
+            f.t(f"{p}.ssm_dt.bias", rank)
+        f.t(f"{p}.ffn_latent_down.weight", lat, dim)
+        f.t(f"{p}.ffn_latent_up.weight", dim, lat)
+        f.t(f"{p}.ffn_gate_inp.weight", ne, lat + nr)
+        f.t(f"{p}.ffn_gate_inp.bias", ne)
+        f.t(f"{p}.exp_probs_b.bias", ne)
+        f.t(f"{p}.ffn_exp_embd.weight", ne, nr, size=4.0)
+        for n in "gate", "up":
+            f.t(f"{p}.ffn_{n}_exps.weight", ne, fe, lat)
+            f.t(f"{p}.ffn_{n}_shexp.weight", 64, lat)
+        f.t(f"{p}.ffn_down_exps.weight", ne, lat, fe)
+        f.t(f"{p}.ffn_down_shexp.weight", lat, 64)
+    f.end()
+
+
 def olala(out, vocab_from, seed):
     """Olala: 6 layers of 64, Mamba-3 (4 heads of 16, 32 states, 4 inputs and outputs each, 2 for an even seed) and, third and
     fifth, attention (8 query heads on 2 of tensor rank 3, a window of 24); 8 experts of 32 (3 used) in a
@@ -1788,7 +1857,7 @@ def olala(out, vocab_from, seed):
     rng = np.random.default_rng(seed)
     src = gguf.GGUFReader(vocab_from)
     vocab = len(src.fields["tokenizer.ggml.tokens"].data)
-    arch, dim, types, h, p_, n_, r, nh, nkv, hd, rk = "olala", 64, "MMVMVM", 4, 16, 32, 2 + 2 * (seed % 2), 8, 2, 16, 3
+    arch, dim, types, h, p_, n_, r, nh, nkv, hd, rk = "olala", 64, "MMVMVM", 4, 16, 32, 2 + 2 * (seed % 2), 8, 2, 32, 3
     ne, fe, lat, ang = 8, 32, 32, n_ // 4
     w = gguf.GGUFWriter(out, arch)
     for name, x in [("context_length", 4096), ("embedding_length", dim), ("block_count", len(types)),

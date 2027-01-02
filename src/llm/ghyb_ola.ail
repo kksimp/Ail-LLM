@@ -1,0 +1,684 @@
+use std.gpu
+
+# Olala (olala.ail) on the plan of ghyb.ail: Mamba-3 heads of several inputs, attention over keys and values that are tensor
+# products mixed with the token before's, and outputs that turn a residual of one length instead of adding to it. No half of a layer
+# norms its input, so `HybDev.h` always holds what `x` does.
+
+struct HybOlaMamba
+    ## Each head's key biases then query biases, and the norms of the keys and of the queries.
+    kq gpu.Buffer
+    nm gpu.Buffer
+    ## `mamba_mimo_x`, `_z` and `_o`, one after the other.
+    mimo gpu.Buffer
+    dd gpu.Buffer
+    dt gpu.Buffer
+
+struct HybOlaAtt
+    qn gpu.Buffer
+    kn gpu.Buffer
+    ss gpu.Buffer
+    ## The first number in a row of each product (`ola_att_names`).
+    at List[int]
+
+struct HybOlaLayer
+    mat KMat
+    geo List[float]
+    mam HybOlaMamba?
+    att HybOlaAtt?
+
+struct HybOla
+    ps Map[str, gpu.Pipeline]
+    layers List[HybOlaLayer]
+    h int
+    r int
+    p int
+    n int
+    na int
+    rk int
+    win int
+    gb float
+    ## A pass's rates and angles by head, its turned keys and queries, and the mixed keys and values.
+    rt gpu.Buffer
+    kq gpu.Buffer
+    kv gpu.Buffer
+
+## Why the plan cannot run Olala's `m`, or "".
+fn hyb_ola_why(m Model, o Olala) str
+    c := m.cfg
+    if c.hd % 32 != 0 or c.hd > 256
+        return "heads of {c.hd}"
+    if c.att_softcap == 0.0
+        return "attention without a cap"
+    if o.n > 256 or o.r > 16
+        return "{o.n} states and {o.r} inputs a head"
+    for l in m.layers
+        if not has_moe(l)
+            return "a layer without experts"
+        if why := nonempty(hyb_moe_why(m, l))
+            return why
+    if hyb_ola_mats(m, o).any(|q| not q.bias.is_empty())
+        return "a matrix has a bias"
+    ""
+
+## The matrices of every layer's mixer and experts.
+fn hyb_ola_mats(m Model, o Olala) List[QLin]
+    mut out := List[QLin]()
+    for i, l in m.layers.enumerate()
+        out.extend(o.layers[i].mats)
+        out.push(l.o)
+        out.extend(hyb_moe_mats(l))
+    out
+
+## The widest row of a mixer's products.
+fn hyb_ola_row(o Olala) int
+    o.layers.map(|l| l.mats.map(|q| q.rows).sum()).max() else 1
+
+## Layer `li` for the plan, its experts left in `moes`.
+fn hyb_ola_layer(
+    dev gpu.Device,
+    m Model,
+    o Olala,
+    li int,
+    y0 HybLayer,
+    apart bool,
+    mut moes List[HybMoe],
+) HybLayer ! Fail
+    l := m.layers[li]
+    c := m.cfg
+    mut y := y0
+    y.o = kmat(dev, m, [l.o], apart)?
+    if o.layers[li].mam != none
+        y.rec = DevState(
+            gdn: true,
+            s0: hyb_zeros(dev, o.h * ola_nv(o))?,
+            s1: hyb_zeros(dev, o.h * o.p * o.n)?,
+        )
+    else
+        y.rec = DevState(gdn: true, s0: hyb_zeros(dev, 2 * c.n_kv * c.hd)?, s1: hyb_zeros(dev, 1)?)
+        # A query reads its own position and `win` before it.
+        y.win = o.win + 1
+        y.heads = hyb_att_heads(dev, c, l)?
+    if e := hyb_moe(dev, m, l)?
+        moes.push(e)
+        y.moe = e
+    mut ff := List[QLin]()
+    if mo := l.moe
+        ff = hyb_moe_sh(mo)
+    if not ff.is_empty()
+        if ff.len() == 3
+            y.gate = kmat(dev, m, [ff[0]], apart)?
+        y.up = kmat(dev, m, [ff[ff.len() - 2]], apart)?
+        y.down = kmat(dev, m, [ff[ff.len() - 1]], apart)?
+    y.ex = hyb_opts(dev, m, l, ff)?
+    y
+
+## The parts for passes of `tm` tokens; none for another model.
+fn hyb_ola(dev gpu.Device, m Model, tm int, apart bool) HybOla? ! Fail
+    o := m.olala else return none
+    c := m.cfg
+    lib := dev.library(hyb_ola_msl(o)) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in [
+        "norms",
+        "rates",
+        "keys",
+        "scan",
+        "keep",
+        "kv",
+        "last",
+        "put",
+        "query",
+        "diff",
+        "turn",
+    ]
+        ps[n] = lib.pipeline(dev, "ola_{n}") else err
+            return Fail(msg: "ola_{n}: {err}")
+    mut ls := List[HybOlaLayer]()
+    for w in o.layers
+        mut y := HybOlaLayer(mat: kmat(dev, m, w.mats, apart)?, geo: w.geo, mam: none, att: none)
+        if s := w.mam
+            y.mam = HybOlaMamba(
+                kq: fbuf(dev, s.kb.concat(s.qb))?,
+                nm: fbuf(dev, s.kn.concat(s.qn))?,
+                mimo: fbuf(dev, s.mx.concat(s.mz).concat(s.mo))?,
+                dd: fbuf(dev, s.dd)?,
+                dt: fbuf(dev, s.dt)?,
+            )
+        if a := w.att
+            mut at := List[int]()
+            mut n := 0
+            for q in w.mats
+                at.push(n)
+                n += q.rows
+            y.att = HybOlaAtt(
+                qn: fbuf(dev, a.qn)?,
+                kn: fbuf(dev, a.kn)?,
+                ss: fbuf(dev, a.ss)?,
+                at: at,
+            )
+        ls.push(y)
+    HybOla(
+        ps: ps,
+        layers: ls,
+        h: o.h,
+        r: o.r,
+        p: o.p,
+        n: o.n,
+        na: o.na,
+        rk: o.rk,
+        win: o.win,
+        gb: o.gb,
+        rt: hyb_zeros(dev, tm * o.h * (3 + o.na))?,
+        kq: hyb_zeros(dev, tm * o.h * 2 * o.r * o.n)?,
+        kv: hyb_zeros(dev, tm * 2 * c.n_kv * c.hd)?,
+    )
+
+fn hyb_ola_msl(o Olala) str
+    "#define OL_H {o.h}\n#define OL_R {o.r}\n#define OL_P {o.p}\n#define OL_N {o.n}\n#define OL_A {o.na}\n{HYB_OLA_MSL}"
+
+fn HybOla.job(self, name str, bufs List[gpu.Buffer], consts List[int], n int) gpu.Job
+    gpu.Job(p: self.ps[name], bufs: bufs, consts: consts.concat([n]), n: n)
+
+fn HybDev.ola_layer(self, d HybOla, li int, pos0 int, nt int, mut js HybJobs)
+    l := self.layers[li]
+    w := d.layers[li]
+    st := l.rec else return
+    rs := w.mat.rows
+    js.add("mixer in", self.kp.prod(w.mat, self.h, 0, self.raw, rs, nt, false, false))
+    if s := w.mam
+        for j in ola_scan_jobs(d, s, st, self.raw, self.o, rs, nt, self.eps)
+            js.add("scan", [j])
+    if a := w.att
+        self.ola_att(d, l, a, st, li, rs, pos0, nt, mut js)
+    if o := l.o
+        js.add("mixer out", self.kp.prod(o, self.o, 0, self.y, self.dim, nt, false, false))
+    js.add("turn", [self.ola_turn(d, w.geo[0], w.geo[1], li, nt)])
+    if e := l.moe
+        if b := self.ex
+            self.moe_jobs(e, b, nt, mut js, keep: true)
+            if l.up != none
+                self.mlp_out(l, self.o2, nt, mut js)
+                js.add("add", [self.each("add", [self.y, self.o2], [fbits(1.0)], nt * self.dim)])
+    js.add("turn", [self.ola_turn(d, w.geo[2], w.geo[3], li, nt)])
+
+## The residual turned by `y`, in `x` and `h`.
+fn HybDev.ola_turn(self, d HybOla, sc float, bi float, li int, nt int) gpu.Job
+    gpu.Job(
+        p: d.ps["turn"],
+        bufs: [self.x, self.y, self.h],
+        consts: [self.dim, fbits(sc), fbits(bi), li + 1],
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## A Mamba-3 layer's heads over the products `raw` (`rs` a row) of `nt` tokens, their outputs in `out`.
+fn ola_scan_jobs(
+    d HybOla,
+    s HybOlaMamba,
+    st DevState,
+    raw gpu.Buffer,
+    out gpu.Buffer,
+    rs int,
+    nt int,
+    eps float,
+) List[gpu.Job]
+    wide := d.h * d.p
+    [
+        d.job("norms", [raw, s.nm], [rs, d.h * (2 * d.p + 3), 2 * d.r, fbits(eps)], nt * 2 * d.r),
+        d.job("rates", [raw, s.dt, st.s0, d.rt], [rs, nt], d.h),
+        d.job("keys", [raw, s.kq, d.rt, d.kq], [rs], nt * d.h * 2 * d.r * d.n),
+        d.job("scan", [raw, d.rt, d.kq, s.mimo, s.dd, st.s0, st.s1, out], [rs, nt], wide),
+        d.job("keep", [raw, d.kq, st.s0], [rs, nt], d.h * d.r * d.n + wide),
+    ]
+
+fn HybDev.ola_att(
+    self,
+    d HybOla,
+    l HybLayer,
+    a HybOlaAtt,
+    st DevState,
+    li int,
+    rs int,
+    pos0 int,
+    nt int,
+    mut js HybJobs,
+)
+    k := self.kv.at.get(li) else return
+    w := self.attx else return
+    heads := l.heads else return
+    nkv := self.nkv
+    hd := self.hd
+    at := a.at
+    half := nkv * hd
+    js.add("prep", [
+        d.job(
+            "kv",
+            [self.raw, st.s0, d.kv],
+            [rs, nkv, hd, d.rk, at[1], at[2], at[3], at[4], at[5], at[6], pos0],
+            nt * 2 * half,
+        ),
+        d.job(
+            "query",
+            [self.raw, a.qn, a.ss, self.qb],
+            [rs, self.nh, hd, d.win, pos0, fbits(self.eps)],
+            nt * self.nh,
+        ),
+    ])
+    js.add("prep", [d.job(
+        "last",
+        [self.raw, st.s0],
+        [rs, nkv, hd, d.rk, at[1], at[2], at[3], at[4], nt],
+        2 * half,
+    )])
+    js.add("prep", [d.job(
+        "put",
+        [d.kv, a.kn, k.s0, k.s1],
+        [nkv, hd, pos0, fbits(self.eps)],
+        nt * nkv,
+    )])
+    js.add("attn", [w.job(self.cfg, l, self.qb, k, self.o2, heads, pos0, nt, self.att_scale)])
+    js.add("att gate", [d.job(
+        "diff",
+        [self.o2, self.raw, self.o],
+        [rs, self.nh, nkv, hd, at[7], at[8], fbits(d.gb)],
+        nt * (self.nh - nkv) * hd,
+    )])
+
+HYB_OLA_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    static inline float ol_soft(float v) \{ return v > 20.0f ? v : log(1.0f + exp(v)); }
+    static inline float ol_sig(float v) \{ return 1.0f / (1.0f + exp(-v)); }
+
+    // The keys, then the queries of each token's row of rs numbers from number off on, rows of OL_N, RMS-normed by the two norms w.
+    kernel void ola_norms(device float *raw [[buffer(0)]], device const float *w [[buffer(1)]], constant int &rs [[buffer(2)]],
+        constant int &off [[buffer(3)]], constant int &per [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        int g = int(i);
+        if (g >= n) return;
+        int k = g % per;
+        device float *x = raw + long(g / per) * long(rs) + long(off + k * OL_N);
+        device const float *wp = w + (k < OL_R ? 0 : OL_N);
+        float s = 0.0f;
+        for (int j = 0; j < OL_N; j++) s += x[j] * x[j];
+        float inv = rsqrt(s / float(OL_N) + as_type<float>(epsb));
+        for (int j = 0; j < OL_N; j++) x[j] *= inv * wp[j];
+    }
+
+    // Head h's decay, the weights of a token's inputs and of the last token's, and its angles, which st keeps from pass to pass.
+    kernel void ola_rates(device const float *raw [[buffer(0)]], device const float *db [[buffer(1)]], device float *st [[buffer(2)]],
+        device float *rt [[buffer(3)]], constant int &rs [[buffer(4)]], constant int &nt [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        int h = int(i);
+        if (h >= n) return;
+        for (int t = 0; t < nt; t++) \{
+            device const float *row = raw + long(t) * long(rs);
+            device const float *u = row + h * (2 * OL_P + 3) + 2 * OL_P;
+            device const float *an = row + OL_H * (2 * OL_P + 3) + 2 * OL_R * OL_N;
+            device float *o = rt + (long(t) * long(OL_H) + long(h)) * long(3 + OL_A);
+            float dt = ol_soft(u[0] + db[h]);
+            float a = exp(min(-ol_soft(u[1]), -0.0001f) * dt);
+            float wr = ol_sig(u[2]);
+            o[0] = a;
+            o[1] = wr * dt;
+            o[2] = (1.0f - wr) * dt * a;
+            for (int k = 0; k < OL_A; k++) \{
+                // Kept within a turn, where a float is exact enough.
+                float v = st[h * OL_A + k] + tanh(an[k]) * 3.14159265358979f * dt;
+                v -= 2.0f * 3.14159265358979f * floor(v / (2.0f * 3.14159265358979f));
+                st[h * OL_A + k] = v;
+                o[3 + k] = v;
+            }
+        }
+    }
+
+    // Each head's keys and queries: the token's plus the head's own, numbers i and i + OL_N / 2 turned by angle i.
+    kernel void ola_keys(device const float *raw [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *rt [[buffer(2)]],
+        device float *kq [[buffer(3)]], constant int &rs [[buffer(4)]], constant int &n [[buffer(5)]], uint g [[thread_position_in_grid]]) \{
+        int e = int(g);
+        if (e >= n) return;
+        int i = e % OL_N;
+        int row = e / OL_N;
+        int r = row % (2 * OL_R);
+        int th = row / (2 * OL_R);
+        int h = th % OL_H;
+        device const float *x = raw + long(th / OL_H) * long(rs) + long(OL_H * (2 * OL_P + 3) + r * OL_N);
+        device const float *b = bias + ((r < OL_R ? 0 : OL_H * OL_R) + h * OL_R + r % OL_R) * OL_N;
+        float y = x[i] + b[i];
+        int k = i % (OL_N / 2);
+        if (k < OL_A && i < OL_N / 2 * 2) \{
+            float an = rt[long(th) * long(3 + OL_A) + long(3 + k)];
+            int o = i < OL_N / 2 ? i + OL_N / 2 : i - OL_N / 2;
+            float z = x[o] + b[o];
+            y = i < OL_N / 2 ? y * cos(an) - z * sin(an) : z * sin(an) + y * cos(an);
+        }
+        kq[e] = y;
+    }
+
+    // Channel g of the heads: its OL_N states decay and take the token's inputs by their keys and the last token's by theirs; each
+    // output is their sum by its query, gated.
+    kernel void ola_scan(device const float *raw [[buffer(0)]], device const float *rt [[buffer(1)]], device const float *kq [[buffer(2)]],
+        device const float *mimo [[buffer(3)]], device const float *dd [[buffer(4)]], device const float *last [[buffer(5)]],
+        device float *st [[buffer(6)]], device float *out [[buffer(7)]], constant int &rs [[buffer(8)]], constant int &nt [[buffer(9)]],
+        constant int &n [[buffer(10)]], uint gid [[thread_position_in_grid]]) \{
+        int g = int(gid);
+        if (g >= n) return;
+        int h = g / OL_P;
+        int i = g % OL_P;
+        int m = OL_H * OL_R * OL_P;
+        float mx[OL_R];
+        float s[OL_N];
+        for (int r = 0; r < OL_R; r++) mx[r] = mimo[(h * OL_R + r) * OL_P + i];
+        for (int j = 0; j < OL_N; j++) s[j] = st[g * OL_N + j];
+        device const float *l = last + OL_H * OL_A + h * OL_R * OL_N;
+        float x1 = last[OL_H * (OL_A + OL_R * OL_N) + g];
+        for (int t = 0; t < nt; t++) \{
+            device const float *u = raw + long(t) * long(rs) + long(h * (2 * OL_P + 3) + i);
+            device const float *c = rt + (long(t) * long(OL_H) + long(h)) * long(3 + OL_A);
+            device const float *k = kq + (long(t) * long(OL_H) + long(h)) * long(2 * OL_R * OL_N);
+            device const float *q = k + OL_R * OL_N;
+            float x = u[OL_P];
+            float o[OL_R];
+            for (int r = 0; r < OL_R; r++) o[r] = 0.0f;
+            for (int j = 0; j < OL_N; j++) \{
+                float a = 0.0f;
+                float b = 0.0f;
+                for (int r = 0; r < OL_R; r++) \{
+                    a += mx[r] * k[r * OL_N + j];
+                    b += mx[r] * l[r * OL_N + j];
+                }
+                float v = s[j] * c[0] + a * x * c[1] + b * x1 * c[2];
+                s[j] = v;
+                for (int r = 0; r < OL_R; r++) o[r] += v * q[r * OL_N + j];
+            }
+            float y = 0.0f;
+            for (int r = 0; r < OL_R; r++) \{
+                int at = (h * OL_R + r) * OL_P + i;
+                float z = u[0] * mimo[m + at];
+                y += (o[r] + dd[h] * x * mx[r]) * (z * ol_sig(z)) * mimo[2 * m + at];
+            }
+            out[long(t) * long(n) + long(g)] = y;
+            l = k;
+            x1 = x;
+        }
+        for (int j = 0; j < OL_N; j++) st[g * OL_N + j] = s[j];
+    }
+
+    // The last token's keys and inputs for the next pass.
+    kernel void ola_keep(device const float *raw [[buffer(0)]], device const float *kq [[buffer(1)]], device float *st [[buffer(2)]],
+        constant int &rs [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &n [[buffer(5)]], uint g [[thread_position_in_grid]]) \{
+        int e = int(g);
+        if (e >= n) return;
+        int rn = OL_R * OL_N;
+        int c = e - OL_H * rn;
+        st[OL_H * OL_A + e] = c < 0 ? kq[(long(nt - 1) * long(OL_H) + long(e / rn)) * long(2 * rn) + long(e % rn)]
+            : raw[long(nt - 1) * long(rs) + long(c / OL_P * (2 * OL_P + 3) + OL_P + c % OL_P)];
+    }
+
+    // Number j of key head h: the products a (rk a head) and b (rk rows of hd) of a token, summed over the rank.
+    static inline float ol_tensor(device const float *a, device const float *b, int h, int j, int rk, int hd) \{
+        float s = 0.0f;
+        for (int r = 0; r < rk; r++) s += a[h * rk + r] * b[r * hd + j];
+        return s / float(rk);
+    }
+
+    // Each token's keys, then its values, mixed with the token before's.
+    kernel void ola_kv(device const float *raw [[buffer(0)]], device const float *st [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &rs [[buffer(3)]], constant int &nkv [[buffer(4)]], constant int &hd [[buffer(5)]], constant int &rk [[buffer(6)]],
+        constant int &ka [[buffer(7)]], constant int &kb [[buffer(8)]], constant int &va [[buffer(9)]], constant int &vb [[buffer(10)]],
+        constant int &ks [[buffer(11)]], constant int &vs [[buffer(12)]], constant int &pos0 [[buffer(13)]], constant int &n [[buffer(14)]],
+        uint g [[thread_position_in_grid]]) \{
+        int e = int(g);
+        if (e >= n) return;
+        int w = nkv * hd;
+        int t = e / (2 * w);
+        int c = e % (2 * w);
+        bool val = c >= w;
+        int h = c % w / hd;
+        int j = c % hd;
+        device const float *row = raw + long(t) * long(rs);
+        float y = ol_tensor(row + (val ? va : ka), row + (val ? vb : kb), h, j, rk, hd);
+        if (pos0 + t > 0) \{
+            float p = t == 0 ? st[c] : ol_tensor(row - rs + (val ? va : ka), row - rs + (val ? vb : kb), h, j, rk, hd);
+            float s = ol_sig(row[(val ? vs : ks) + h]);
+            y = s * p + (1.0f - s) * y;
+        }
+        out[e] = y;
+    }
+
+    // The last token's keys and values before their mixing.
+    kernel void ola_last(device const float *raw [[buffer(0)]], device float *st [[buffer(1)]], constant int &rs [[buffer(2)]],
+        constant int &nkv [[buffer(3)]], constant int &hd [[buffer(4)]], constant int &rk [[buffer(5)]], constant int &ka [[buffer(6)]],
+        constant int &kb [[buffer(7)]], constant int &va [[buffer(8)]], constant int &vb [[buffer(9)]], constant int &nt [[buffer(10)]],
+        constant int &n [[buffer(11)]], uint g [[thread_position_in_grid]]) \{
+        int c = int(g);
+        if (c >= n) return;
+        int w = nkv * hd;
+        bool val = c >= w;
+        device const float *row = raw + long(nt - 1) * long(rs);
+        st[c] = ol_tensor(row + (val ? va : ka), row + (val ? vb : kb), c % w / hd, c % hd, rk, hd);
+    }
+
+    // A key head's key, RMS-normed by kn, and its value into the cache.
+    kernel void ola_put(device const float *kv [[buffer(0)]], device const float *kn [[buffer(1)]], device half *kc [[buffer(2)]],
+        device half *vc [[buffer(3)]], constant int &nkv [[buffer(4)]], constant int &hd [[buffer(5)]], constant int &pos0 [[buffer(6)]],
+        constant int &epsb [[buffer(7)]], constant int &n [[buffer(8)]], uint g [[thread_position_in_grid]]) \{
+        int e = int(g);
+        if (e >= n) return;
+        long w = long(nkv * hd);
+        int t = e / nkv;
+        int h = e % nkv;
+        device const float *k = kv + long(t) * 2 * w + long(h * hd);
+        long at = long(pos0 + t) * w + long(h * hd);
+        float s = 0.0f;
+        for (int j = 0; j < hd; j++) s += k[j] * k[j];
+        float inv = rsqrt(s / float(hd) + as_type<float>(epsb));
+        for (int j = 0; j < hd; j++) \{
+            kc[at + j] = half(k[j] * inv * kn[j]);
+            vc[at + j] = half(k[w + j]);
+        }
+    }
+
+    // A head's query: RMS-normed by qn, times the head's scale and the log of the positions it reads.
+    kernel void ola_query(device const float *raw [[buffer(0)]], device const float *qn [[buffer(1)]], device const float *ss [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &rs [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &hd [[buffer(6)]],
+        constant int &win [[buffer(7)]], constant int &pos0 [[buffer(8)]], constant int &epsb [[buffer(9)]], constant int &n [[buffer(10)]],
+        uint g [[thread_position_in_grid]]) \{
+        int e = int(g);
+        if (e >= n) return;
+        int t = e / nh;
+        int h = e % nh;
+        device const float *q = raw + long(t) * long(rs) + long(h * hd);
+        float s = 0.0f;
+        for (int j = 0; j < hd; j++) s += q[j] * q[j];
+        float k = rsqrt(s / float(hd) + as_type<float>(epsb)) * ss[h] * log(float(min(pos0 + t + 1, win)));
+        for (int j = 0; j < hd; j++) out[long(e) * long(hd) + long(j)] = q[j] * k * qn[j];
+    }
+
+    // The outputs v of each key head's queries but the last, less the last's times a share, gated.
+    kernel void ola_diff(device const float *v [[buffer(0)]], device const float *raw [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &rs [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &nkv [[buffer(5)]], constant int &hd [[buffer(6)]],
+        constant int &lam [[buffer(7)]], constant int &gate [[buffer(8)]], constant int &gbb [[buffer(9)]], constant int &n [[buffer(10)]],
+        uint g [[thread_position_in_grid]]) \{
+        int e = int(g);
+        if (e >= n) return;
+        int w = (nh - nkv) * hd;
+        int t = e / w;
+        int c = e % w;
+        int per = nh / nkv;
+        int k = c / hd / (per - 1);
+        int q = c / hd % (per - 1);
+        int j = c % hd;
+        device const float *o = v + long(t) * long(nh * hd) + long(k * per * hd);
+        device const float *row = raw + long(t) * long(rs);
+        float z = row[gate + c] + as_type<float>(gbb);
+        out[e] = (o[q * hd + j] - ol_sig(row[lam + k]) * o[(per - 1) * hd + j]) * z * ol_sig(z);
+    }
+
+    // x turned towards the part of y across it, by the angle that part spans, scaled by sc plus bi over the layers so far; into h too.
+    // A threadgroup of 256 a token.
+    kernel void ola_turn(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device float *hp [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &scb [[buffer(4)]], constant int &bib [[buffer(5)]], constant int &layers [[buffer(6)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sa[8];
+        threadgroup float sb[8];
+        threadgroup float sc[8];
+        long o = long(g) * long(n);
+        float xx = 0.0f;
+        float xy = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = x[o + i]; xx += v * v; xy += v * y[o + i]; }
+        sa[sg] = simd_sum(xx);
+        sb[sg] = simd_sum(xy);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        xx = 0.0f;
+        xy = 0.0f;
+        for (int k = 0; k < 8; k++) \{ xx += sa[k]; xy += sb[k]; }
+        float c = xy / max(xx, 1e-12f);
+        float tt = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{ float v = y[o + i] - c * x[o + i]; tt += v * v; }
+        sc[sg] = simd_sum(tt);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tt = 0.0f;
+        for (int k = 0; k < 8; k++) tt += sc[k];
+        float tn = max(sqrt(tt), 1e-8f);
+        float len = max(sqrt(xx), 1e-6f);
+        float most = 0.7853981633974483f;
+        float a = min((min(tn / len, most) * as_type<float>(scb) + as_type<float>(bib)) / float(layers), most);
+        float ca = cos(a);
+        float sn = sin(a) * len / tn;
+        for (int i = int(t); i < n; i += 256) \{
+            float v = x[o + i];
+            v = v * ca + (y[o + i] - c * v) * sn;
+            x[o + i] = v;
+            hp[o + i] = v;
+        }
+    }
+"""
+
+## Two heads of 3 channels, 8 states and 2 inputs over five tokens, in passes of three and two that go on from each other, against
+## `ola_head`.
+@needs(fs) @test fn mamba_heads_of_several_inputs_are_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    o := Olala(layers: [], h: 2, r: 2, p: 3, n: 8, na: 3, rk: 1, win: 8, gb: 0.0)
+    f := |n int, seed int| [v.to_f32().to_float() for v in q35_noise(n, seed)]
+    hn := o.h * o.r * o.n
+    hp := o.h * o.r * o.p
+    w := OlaMamba(
+        kb: f(hn, 1),
+        qb: f(hn, 2),
+        kn: f(o.n, 3),
+        qn: f(o.n, 4),
+        mx: f(hp, 5),
+        mz: f(hp, 6),
+        mo: f(hp, 7),
+        dd: f(o.h, 8),
+        dt: f(o.h, 9),
+    )
+    nt := 5
+    wi := o.h * (2 * o.p + 3)
+    rs := wi + 2 * o.r * o.n + o.na
+    rows := f(nt * rs, 10)
+    eps := 0.000001
+    lib := dev.library(hyb_ola_msl(o)) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in ["norms", "rates", "keys", "scan", "keep"]
+        ps[n] = lib.pipeline(dev, "ola_{n}") else err
+            return hyb_fail(err)
+    d := HybOla(
+        ps: ps,
+        layers: [],
+        h: o.h,
+        r: o.r,
+        p: o.p,
+        n: o.n,
+        na: o.na,
+        rk: 1,
+        win: 8,
+        gb: 0.0,
+        rt: hyb_zeros(dev, nt * o.h * (3 + o.na))?,
+        kq: hyb_zeros(dev, nt * 2 * hn)?,
+        kv: hyb_zeros(dev, 1)?,
+    )
+    s := HybOlaMamba(
+        kq: fbuf(dev, w.kb.concat(w.qb))?,
+        nm: fbuf(dev, w.kn.concat(w.qn))?,
+        mimo: fbuf(dev, w.mx.concat(w.mz).concat(w.mo))?,
+        dd: fbuf(dev, w.dd)?,
+        dt: fbuf(dev, w.dt)?,
+    )
+    st := DevState(
+        gdn: true,
+        s0: hyb_zeros(dev, o.h * ola_nv(o))?,
+        s1: hyb_zeros(dev, o.h * o.p * o.n)?,
+    )
+    out := hyb_zeros(dev, nt * o.h * o.p)?
+    mut got := List[float]()
+    for part in [(0, 3), (3, 2)]
+        raw := fbuf(dev, rows[part.0 * rs..(part.0 + part.1) * rs])?
+        hyb_test_run(dev, ola_scan_jobs(d, s, st, raw, out, rs, part.1, eps))?
+        got.extend(out.read_f32(part.1 * o.h * o.p))
+    mut us := List[List[float]]()
+    mut kq := List[List[float]]()
+    mut an := List[List[float]]()
+    for t in 0..nt
+        row := rows[t * rs..(t + 1) * rs]
+        us.push(row[0..wi])
+        mut ks := List[float]()
+        for r in 0..2 * o.r
+            ks.extend(rms(
+                row[wi + r * o.n..wi + (r + 1) * o.n],
+                if r < o.r then w.kn else w.qn,
+                eps,
+            ))
+        kq.push(ks)
+        an.push([row[wi + 2 * o.r * o.n + i].tanh() * float.PI for i in 0..o.na])
+    for h in 0..o.h
+        mut pt := SsmPart(
+            v: [0.0 for _i in 0..ola_nv(o)],
+            s32: [0.0.to_f32() for _i in 0..o.p * o.n],
+        )
+        want := ola_head(mut pt, o, w, h, us, kq, an)
+        for t in 0..nt
+            for i in 0..o.p
+                a := got[t * o.h * o.p + h * o.p + i]
+                b := want[t * o.p + i]
+                assert(
+                    (a - b).abs() < 1e-4 * b.abs().max(1.0),
+                    "head {h}, token {t}, channel {i}: {a} for {b}",
+                )
+
+## Three tokens' states turned as `ola_turn` turns them.
+@needs(fs) @test fn states_turn_as_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    o := Olala(layers: [], h: 1, r: 1, p: 1, n: 2, na: 0, rk: 1, win: 8, gb: 0.0)
+    lib := dev.library(hyb_ola_msl(o)) else err
+        return hyb_fail(err)
+    p := lib.pipeline(dev, "ola_turn") else err
+        return hyb_fail(err)
+    n := 300
+    xs := [v.to_f32().to_float() for v in q35_noise(3 * n, 3)]
+    ys := [v.to_f32().to_float() for v in q35_noise(3 * n, 4)]
+    x := fbuf(dev, xs)?
+    y := fbuf(dev, ys)?
+    h := hyb_zeros(dev, 3 * n)?
+    hyb_test_run(dev, [gpu.Job(
+        p: p,
+        bufs: [x, y, h],
+        consts: [n, fbits(0.5), fbits(0.25), 2],
+        n: 768,
+        tg: 256,
+    )])?
+    got := h.read_f32(3 * n)
+    for t in 0..3
+        want := ola_turn(xs[t * n..(t + 1) * n], ys[t * n..(t + 1) * n], 0.5, 0.25, 1)
+        for i in 0..n
+            assert((got[t * n + i] - want[i]).abs() < 1e-5, "token {t}, number {i}")

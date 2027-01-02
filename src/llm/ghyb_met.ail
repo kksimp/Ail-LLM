@@ -1,0 +1,700 @@
+use std.gpu
+
+# Metis 1.6 (metis.ail) on the plan of ghyb.ail: its layers run several times over streams that each half of a layer mixes, reads and
+# writes by weights of the pass; a memory made afresh for each token keeps an entry after each attention layer and each pass, and
+# every layer reads it; the router of the latent experts also reads features of the streams, the memory and the experts picked so far.
+
+struct HybMetLayer
+    mix gpu.Buffer
+    read gpu.Buffer
+    write gpu.Buffer
+    mixf gpu.Buffer
+    readf gpu.Buffer
+    writef gpu.Buffer
+    ## The pass term of an attention layer's queries, keys and values, and its share by pass.
+    ld KMat?
+    lu gpu.Buffer?
+    lw int
+    pg List[float]
+    lat_d KMat
+    lat_u KMat
+    moe HybMoe
+    gate KMat
+    up KMat
+    down KMat
+    ## Each expert's routing vector.
+    ee gpu.Buffer
+
+struct HybMet
+    ps Map[str, gpu.Pipeline]
+    ## The file's layers, `n_phys` of them, which each pass runs.
+    layers List[HybMetLayer]
+    ns int
+    nm int
+    nr int
+    lat int
+    ## Entries of a token's memory.
+    ents int
+    lim float
+    cob float
+    se gpu.Buffer
+    sw KMat
+    ## The summary's matrix in single precision: its odd width has no product.
+    mw gpu.Buffer
+    q KMat
+    qb gpu.Buffer?
+    ## The keys' rows, then the values', and their biases.
+    kv KMat
+    kvb gpu.Buffer
+    o KMat
+    ob gpu.Buffer?
+    ## The routing products of the state, the memory, the change and the history, then those of the continuation.
+    route List[KMat]
+    cont List[KMat]
+    rb gpu.Buffer
+    eb gpu.Buffer
+    sg gpu.Buffer
+    sgb gpu.Buffer
+    chb gpu.Buffer
+    co gpu.Buffer
+    ## A token's embedding row, memory, and what its layers leave for the next: the summary with entropy, confidence and
+    ## continuation, and the history.
+    ein gpu.Buffer
+    bk gpu.Buffer
+    bv gpu.Buffer
+    sm gpu.Buffer
+    hist gpu.Buffer
+    prev gpu.Buffer
+    st gpu.Buffer
+    diff gpu.Buffer
+    retr gpu.Buffer
+    parts gpu.Buffer
+    feats gpu.Buffer
+    mq gpu.Buffer
+    mr gpu.Buffer
+    mo gpu.Buffer
+    ma gpu.Buffer
+    me gpu.Buffer
+    lt gpu.Buffer
+    cat gpu.Buffer
+    lo gpu.Buffer
+
+## The entries of a token's memory: one a pass and one an attention layer's run.
+fn met_entries(mt Metis) int
+    mt.n_pass * (mt.layers.filter(|l| l.att).len() + 1)
+
+## Why the plan cannot run Metis's own parts, or "".
+fn hyb_met_why(m Model, mt Metis) str
+    if mt.ns > 8 or met_entries(mt) > 64
+        return "{mt.ns} streams and {met_entries(mt)} entries a token"
+    for l in mt.layers
+        if l.mo.dim > m.cfg.dim
+            or l.mo.sh.len() != 3
+            or l.mo.n > 512
+            or l.mo.sh_scale != 1.0
+            or not l.mo.sh_inp.is_empty()
+            or l.mo.scale != 0.0 and l.mo.scale != 1.0
+            return "such latent experts"
+        # The experts' width is the latent one.
+        mut narrow := m
+        narrow.cfg.dim = l.mo.dim
+        if why := nonempty(hyb_moe_why(narrow, met_moe_layer(m, l)))
+            return why
+    for q in hyb_met_mats(m, mt)
+        if not q.bias.is_empty()
+            return "a matrix has a bias"
+    ""
+
+## A layer with the experts of `l` alone, as `hyb_moe` takes them.
+fn met_moe_layer(m Model, l MtLayer) Layer
+    mut out := m.layers[0]
+    out.moe = l.mo
+    out
+
+## The matrices besides the mixers', but those whose biases the plan adds.
+fn hyb_met_mats(_m Model, mt Metis) List[QLin]
+    mut out := [mt.sw, mt.rs, mt.rr, mt.rd, mt.rh, mt.chs, mt.chr, mt.chd, mt.chroute]
+    for l in mt.layers
+        if l.att
+            out.push(l.ld)
+        out.extend([l.lat_d, l.lat_u])
+        out.extend(l.mo.sh)
+    out
+
+## Every matrix of Metis's own.
+fn hyb_met_all(m Model) List[QLin]
+    mt := m.metis else return []
+    mut out := hyb_met_mats(m, mt).concat([mt.q, mt.k, mt.v, mt.o])
+    for l in mt.layers
+        out.extend(l.mo.router.q)
+    out
+
+## The parts for passes of `tm` tokens, their experts left in `moes`; none for another model.
+fn hyb_met(dev gpu.Device, m Model, tm int, apart bool, mut moes List[HybMoe]) HybMet? ! Fail
+    mt := m.metis else return none
+    dim := m.cfg.dim
+    ns := mt.ns
+    nm := mt.n_mem
+    nr := mt.n_route
+    lib := dev.library("#define MT_S {ns}\n{HYB_MET_MSL}") else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in [
+        "start",
+        "clear",
+        "mean",
+        "ret",
+        "blend",
+        "route",
+        "mix",
+        "write",
+        "term",
+        "cat",
+        "stats",
+        "entry",
+        "store",
+        "diff",
+        "cont",
+    ]
+        ps[n] = lib.pipeline(dev, "met_{n}") else err
+            return Fail(msg: "met_{n}: {err}")
+    one := |q QLin| kmat(dev, m, [q], apart)
+    mut ls := List[HybMetLayer]()
+    mut lo := 1
+    for l in mt.layers
+        mut e := hyb_moe(dev, m, met_moe_layer(m, l))? else return none
+        # The best of the logits plus the bias, weighted by the softmax of the picked ones' logits.
+        e.own = [l.mo.n, l.mo.used, GATE_SOFTMAX_WEIGHT, 1, 0, fbits(1.0), 1, 0, 1]
+        moes.push(e)
+        if l.att
+            lo = lo.max(l.ld.rows)
+        ls.push(HybMetLayer(
+            mix: fbuf(dev, l.mix_a)?,
+            read: fbuf(dev, l.read_a)?,
+            write: fbuf(dev, l.write_a)?,
+            mixf: fbuf(dev, l.mix_f)?,
+            readf: fbuf(dev, l.read_f)?,
+            writef: fbuf(dev, l.write_f)?,
+            ld: if l.att then one(l.ld)? else none,
+            lu: if l.att then fbuf(
+                dev,
+                [dequant_row(m.d, l.lu, m.bf, r) for r in 0..l.lu.rows].flatten(),
+            )? else none,
+            lw: if l.att then l.lu.rows else 0,
+            pg: l.pg,
+            lat_d: one(l.lat_d)?,
+            lat_u: one(l.lat_u)?,
+            moe: e,
+            gate: one(l.mo.sh[0])?,
+            up: one(l.mo.sh[1])?,
+            down: one(l.mo.sh[2])?,
+            ee: fbuf(dev, l.ee)?,
+        ))
+    lat := mt.layers[0].mo.dim
+    ents := met_entries(mt)
+    some := |v List[float]| if v.is_empty() then [0.0 for _i in 0..nm] else v
+    HybMet(
+        ps: ps,
+        layers: ls,
+        ns: ns,
+        nm: nm,
+        nr: nr,
+        lat: lat,
+        ents: ents,
+        lim: mt.lim,
+        cob: mt.cob,
+        se: fbuf(dev, mt.se)?,
+        sw: one(mt.sw)?,
+        mw: fbuf(dev, [dequant_row(m.d, mt.mw, m.bf, r) for r in 0..mt.mw.rows].flatten())?,
+        q: one(mt.q)?,
+        qb: hyb_bias(dev, [mt.q])?,
+        kv: kmat(dev, m, [mt.k, mt.v], apart)?,
+        kvb: fbuf(dev, some(mt.k.bias).concat(some(mt.v.bias)))?,
+        o: one(mt.o)?,
+        ob: hyb_bias(dev, [mt.o])?,
+        route: [one(mt.rs)?, one(mt.rr)?, one(mt.rd)?, one(mt.rh)?],
+        cont: [one(mt.chs)?, one(mt.chr)?, one(mt.chd)?, one(mt.chroute)?],
+        rb: fbuf(dev, mt.rb)?,
+        eb: fbuf(dev, mt.eb)?,
+        sg: fbuf(dev, mt.sg)?,
+        sgb: fbuf(dev, mt.sgb)?,
+        chb: fbuf(dev, mt.chb)?,
+        co: fbuf(dev, mt.co)?,
+        ein: hyb_zeros(dev, tm * dim)?,
+        bk: hyb_zeros(dev, tm * ents * nm)?,
+        bv: hyb_zeros(dev, tm * ents * nm)?,
+        sm: hyb_zeros(dev, tm * (nr + 3))?,
+        hist: hyb_zeros(dev, tm * nr)?,
+        prev: hyb_zeros(dev, tm * dim)?,
+        st: hyb_zeros(dev, tm * dim)?,
+        diff: hyb_zeros(dev, tm * dim)?,
+        retr: hyb_zeros(dev, tm * dim)?,
+        parts: hyb_zeros(dev, tm * 4 * nr)?,
+        feats: hyb_zeros(dev, tm * nr)?,
+        mq: hyb_zeros(dev, tm * ns * nm)?,
+        mr: hyb_zeros(dev, tm * ns * nm)?,
+        mo: hyb_zeros(dev, tm * ns * dim)?,
+        ma: hyb_zeros(dev, tm * nm)?,
+        me: hyb_zeros(dev, tm * 2 * nm)?,
+        lt: hyb_zeros(dev, tm * lat)?,
+        cat: hyb_zeros(dev, tm * (lat + nr))?,
+        lo: hyb_zeros(dev, tm * lo)?,
+    )
+
+fn HybMet.job(self, name str, bufs List[gpu.Buffer], consts List[int], n int) gpu.Job
+    gpu.Job(p: self.ps[name], bufs: bufs, consts: consts.concat([n]), n: n)
+
+## The mean of each token's streams `x` of `dim` numbers.
+fn HybMet.mean(self, x gpu.Buffer, out gpu.Buffer, dim int, nt int) gpu.Job
+    self.job("mean", [x, out], [dim], nt * dim)
+
+## The streams of a pass's tokens from their embedding rows, and an empty memory and history.
+fn HybDev.met_start(self, d HybMet, nt int, mut js HybJobs)
+    js.add("streams", [
+        d.job("start", [d.ein, d.se, self.x], [self.dim], nt * d.ns * self.dim),
+        d.job("clear", [d.hist], [], nt * d.nr),
+        d.job("clear", [d.sm], [], nt * (d.nr + 3)),
+    ])
+    js.add("streams", [d.mean(self.x, d.prev, self.dim, nt)])
+
+## The streams take what each reads of the token's first `held` entries; the mean of that goes to `retr`.
+fn HybDev.met_recall(self, d HybMet, held int, nt int, mut js HybJobs)
+    rows := nt * d.ns
+    js.add("memory", self.kp.prod(d.q, self.x, 0, d.mq, d.nm, rows, false, false))
+    self.biased(d.mq, d.qb, d.nm, rows, mut js)
+    js.add("memory", [d.job(
+        "ret",
+        [d.mq, d.bk, d.bv, d.mr],
+        [d.nm, d.ents, held, fbits(1.0 / d.nm.to_float().sqrt())],
+        rows,
+    )])
+    js.add("memory", self.kp.prod(d.o, d.mr, 0, d.mo, self.dim, rows, false, false))
+    self.biased(d.mo, d.ob, self.dim, rows, mut js)
+    js.add("memory", [
+        gpu.Job(
+            p: d.ps["blend"],
+            bufs: [self.x, d.mo, d.sg, d.sgb],
+            consts: [self.dim],
+            n: 256 * rows,
+            tg: 256,
+        ),
+        d.mean(d.mo, d.retr, self.dim, nt),
+    ])
+
+## The routing features from the state and the inputs that `mask` names: 1 the memory's, 2 the change, 4 the history.
+fn HybDev.met_route(self, d HybMet, mask int, nt int, mut js HybJobs)
+    xs := [d.st, d.retr, d.diff, d.hist]
+    for k in 0..4
+        if k == 0 or ((mask >> (k - 1)) & 1) == 1
+            js.add("route", self.kp.prod_at(
+                d.route[k],
+                xs[k],
+                0,
+                d.parts,
+                k * d.nr,
+                4 * d.nr,
+                nt,
+                false,
+                false,
+            ))
+    js.add("route", [d.job("route", [d.parts, d.rb, d.feats], [d.nr, mask], nt * d.nr)])
+
+## The token's entry number `at`: of the streams' mean, the summary and the numbers after it.
+fn HybDev.met_entry(self, d HybMet, at int, nt int, mut js HybJobs)
+    js.add("entry", [d.mean(self.x, d.st, self.dim, nt)])
+    js.add("entry", self.kp.prod(d.sw, d.st, 0, d.ma, d.nm, nt, false, false))
+    js.add("entry", [d.job("entry", [d.ma, d.sm, d.mw, d.eb], [d.nm, d.nr + 3, at], nt * d.nm)])
+    js.add("entry", self.kp.prod(d.kv, d.ma, 0, d.me, 2 * d.nm, nt, false, false))
+    js.add("entry", [d.job("store", [d.me, d.kvb, d.bk, d.bv], [d.nm, d.ents, at], nt * d.nm)])
+
+## The mixed streams of pass `p`, and their sum by its read weights, normed by `w`, in `h`.
+fn HybDev.met_read(
+    self,
+    d HybMet,
+    mix gpu.Buffer,
+    read gpu.Buffer,
+    w gpu.Buffer,
+    p int,
+    nt int,
+    mut js HybJobs,
+)
+    js.add("streams", [d.job("mix", [self.x, mix, read, self.h], [self.dim, p], nt * self.dim)])
+    js.add("norm", [self.rows_norm(self.h, w, self.dim, nt)])
+
+## The pass term of the attention's queries, keys and values: `raw`'s rows of `rs` numbers take it.
+fn HybDev.met_term(self, d HybMet, li int, rs int, nt int, mut js HybJobs)
+    w := d.layers[li % d.layers.len()]
+    ld := w.ld else return
+    lu := w.lu else return
+    js.add("pass term", self.kp.prod(ld, self.h, 0, d.lo, ld.rows, nt, false, false))
+    js.add("pass term", [d.job(
+        "term",
+        [self.raw, d.lo, lu],
+        [rs, w.lw, ld.rows, fbits(w.pg[li / d.layers.len()])],
+        nt * w.lw,
+    )])
+
+## Layer `li`'s run, of pass `li / n_phys`.
+fn HybDev.met_layer(self, d HybMet, li int, pos0 int, nt int, mut js HybJobs)
+    l := self.layers[li]
+    nl := d.layers.len()
+    w := d.layers[li % nl]
+    p := li / nl
+    ln2 := l.ln2 else return
+    atts := self.layers[0..li].filter(|k| k.qkv != none).len()
+    held := p + atts
+    if held > 0
+        self.met_recall(d, held, nt, mut js)
+    js.add("route", [d.mean(self.x, d.st, self.dim, nt)])
+    self.met_route(d, (if held > 0 then 1 else 0) + (if li > 0 then 4 else 0), nt, mut js)
+    self.met_read(d, w.mix, w.read, l.ln, p, nt, mut js)
+    if s := l.ssm
+        if r := l.rec
+            self.ssm_jobs(s, r, nt, nt, mut js)
+    elif qkv := l.qkv
+        if k := self.kv.at.get(li)
+            self.att_jobs(l, qkv, k, pos0, nt, li, mut js)
+        if o := l.o
+            js.add("att out", self.kp.prod(o, self.o2, 0, self.y, self.dim, nt, false, false))
+    js.add("streams", [d.job(
+        "write",
+        [self.x, self.y, w.write],
+        [self.dim, p],
+        nt * d.ns * self.dim,
+    )])
+    self.met_read(d, w.mixf, w.readf, ln2, p, nt, mut js)
+    self.met_experts(d, w, l.qkv != none or li % nl == nl - 1, nt, mut js)
+    js.add("streams", [d.job(
+        "write",
+        [self.x, self.o2, w.writef],
+        [self.dim, p],
+        nt * d.ns * self.dim,
+    )])
+    if l.qkv != none
+        self.met_entry(d, held, nt, mut js)
+    if li % nl == nl - 1
+        self.met_end(
+            d,
+            held + (if l.qkv != none then 1 else 0),
+            li == self.layers.len() - 1,
+            nt,
+            mut js,
+        )
+
+## The latent experts of `h` and the shared one, in `o2`; `keep`: their router's entropy and best share go on to the next entry.
+fn HybDev.met_experts(self, d HybMet, w HybMetLayer, keep bool, nt int, mut js HybJobs)
+    b := self.ex else return
+    e := w.moe.shape
+    js.add("experts in", self.kp.prod(w.lat_d, self.h, 0, d.lt, d.lat, nt, false, false))
+    js.add("experts in", [d.job("cat", [d.lt, d.feats, d.cat], [d.lat, d.nr], nt * (d.lat + d.nr))])
+    self.moe_jobs(w.moe, b, nt, mut js, keep: true, from: d.lt, reads: d.cat)
+    js.add("stats", [d.job(
+        "stats",
+        [b.lg, b.ids, b.wt, w.ee, d.sm, d.hist],
+        [e.n, e.used, d.nr, if keep then 1 else 0],
+        nt,
+    )])
+    f := w.up.rows
+    js.add("shared", self.kp.prod(w.gate, d.lt, 0, self.ga, f, nt, false, false))
+    js.add("shared", self.kp.prod(w.up, d.lt, 0, self.up, f, nt, false, false))
+    js.add("shared", [self.each("swiglu", [self.ga, self.up, self.ga], [], nt * f)])
+    js.add("shared", self.kp.prod(w.down, self.ga, 0, self.o2, d.lat, nt, false, false))
+    js.add("shared", [self.each("add", [self.y, self.o2], [fbits(1.0)], nt * d.lat)])
+    js.add("experts out", self.kp.prod(w.lat_u, self.y, 0, self.o2, self.dim, nt, false, false))
+
+## The end of a pass over `held` entries: the streams read them once more, and but for the last pass the score of going on and an
+## entry with it.
+fn HybDev.met_end(self, d HybMet, held int, last bool, nt int, mut js HybJobs)
+    self.met_recall(d, held, nt, mut js)
+    js.add("route", [d.mean(self.x, d.st, self.dim, nt)])
+    if last
+        return
+    js.add("route", [d.job("diff", [d.st, d.prev, d.diff], [], nt * self.dim)])
+    self.met_route(d, 7, nt, mut js)
+    for k, x in [d.st, d.retr, d.diff, d.feats].enumerate()
+        js.add("go on", self.kp.prod_at(
+            d.cont[k],
+            x,
+            0,
+            d.parts,
+            k * d.nr,
+            4 * d.nr,
+            nt,
+            false,
+            false,
+        ))
+    js.add("go on", [d.job(
+        "cont",
+        [d.parts, d.chb, d.co, d.st, d.diff, d.prev, d.sm],
+        [d.nr, self.dim, fbits(d.cob), fbits(d.lim)],
+        nt,
+    )])
+    self.met_entry(d, held, nt, mut js)
+
+## The last token's state, normed, in `h`.
+fn HybDev.met_out(self, d HybMet, nt int, mut js HybJobs)
+    js.add("norm", [self.norm(d.st, 4 * (nt - 1) * self.dim, self.lnf, self.h, 1)])
+
+HYB_MET_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    static inline float mt_sig(float v) \{ return 1.0f / (1.0f + exp(-v)); }
+
+    // Each stream of a token: its row plus the stream's own.
+    kernel void met_start(device const float *e [[buffer(0)]], device const float *se [[buffer(1)]], device float *x [[buffer(2)]],
+        constant int &dim [[buffer(3)]], constant int &n [[buffer(4)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        int c = i % dim;
+        int s = i / dim % MT_S;
+        x[i] = e[long(i / dim / MT_S) * long(dim) + long(c)] + se[c * MT_S + s];
+    }
+
+    kernel void met_clear(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint g [[thread_position_in_grid]]) \{
+        if (int(g) < n) x[g] = 0.0f;
+    }
+
+    kernel void met_mean(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &dim [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        long at = long(i / dim) * long(MT_S * dim) + long(i % dim);
+        float s = 0.0f;
+        for (int k = 0; k < MT_S; k++) s += x[at + long(k * dim)];
+        out[i] = s / float(MT_S);
+    }
+
+    // What a stream's query q finds in the first held entries of its token's memory: the values by the softmax of q . key.
+    kernel void met_ret(device const float *q [[buffer(0)]], device const float *bk [[buffer(1)]], device const float *bv [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &nm [[buffer(4)]], constant int &ents [[buffer(5)]], constant int &held [[buffer(6)]],
+        constant int &scb [[buffer(7)]], constant int &n [[buffer(8)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        long m = long(i / MT_S) * long(ents * nm);
+        long o = long(i) * long(nm);
+        float w[64];
+        float top = -1e30f;
+        for (int j = 0; j < held; j++) \{
+            float s = 0.0f;
+            for (int k = 0; k < nm; k++) s += q[o + k] * bk[m + long(j * nm + k)];
+            w[j] = s * as_type<float>(scb);
+            top = max(top, w[j]);
+        }
+        float all = 0.0f;
+        for (int j = 0; j < held; j++) \{ w[j] = exp(w[j] - top); all += w[j]; }
+        for (int k = 0; k < nm; k++) \{
+            float s = 0.0f;
+            for (int j = 0; j < held; j++) s += w[j] * bv[m + long(j * nm + k)];
+            out[o + k] = s / all;
+        }
+    }
+
+    // A stream takes r by the sigmoid of its own score. A threadgroup of 256 a stream.
+    kernel void met_blend(device float *x [[buffer(0)]], device const float *r [[buffer(1)]], device const float *sg [[buffer(2)]],
+        device const float *sb [[buffer(3)]], constant int &dim [[buffer(4)]],
+        uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        long o = long(g) * long(dim);
+        int s = int(g) % MT_S;
+        float z = 0.0f;
+        for (int i = int(t); i < dim; i += 256) z += x[o + i] * sg[s * dim + i];
+        sh[sgi] = simd_sum(z);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        z = sb[s];
+        for (int k = 0; k < 8; k++) z += sh[k];
+        float a = mt_sig(z);
+        for (int i = int(t); i < dim; i += 256) x[o + i] += a * r[o + i];
+    }
+
+    kernel void met_route(device const float *parts [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &nr [[buffer(3)]], constant int &mask [[buffer(4)]], constant int &n [[buffer(5)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        int c = i % nr;
+        device const float *p = parts + long(i / nr) * long(4 * nr) + long(c);
+        float s = p[0] + b[c];
+        for (int k = 1; k < 4; k++) if ((mask >> (k - 1) & 1) != 0) s += p[k * nr];
+        out[i] = tanh(s);
+    }
+
+    // The streams mixed by pass p's weights, and their sum before it by its read weights.
+    kernel void met_mix(device float *x [[buffer(0)]], device const float *mix [[buffer(1)]], device const float *rd [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &dim [[buffer(4)]], constant int &p [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        long at = long(i / dim) * long(MT_S * dim) + long(i % dim);
+        float v[MT_S];
+        float s = 0.0f;
+        for (int k = 0; k < MT_S; k++) \{ v[k] = x[at + long(k * dim)]; s += v[k] * rd[p * MT_S + k]; }
+        out[i] = s;
+        for (int j = 0; j < MT_S; j++) \{
+            float a = 0.0f;
+            for (int k = 0; k < MT_S; k++) a += v[k] * mix[(p * MT_S + j) * MT_S + k];
+            x[at + long(j * dim)] = a;
+        }
+    }
+
+    kernel void met_write(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *w [[buffer(2)]],
+        constant int &dim [[buffer(3)]], constant int &p [[buffer(4)]], constant int &n [[buffer(5)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        int s = i / dim % MT_S;
+        x[i] += w[p * MT_S + s] * y[long(i / dim / MT_S) * long(dim) + long(i % dim)];
+    }
+
+    // raw's rows take the product of m with the k numbers of lo a token, times the pass's share.
+    kernel void met_term(device float *raw [[buffer(0)]], device const float *lo [[buffer(1)]], device const float *m [[buffer(2)]],
+        constant int &rs [[buffer(3)]], constant int &w [[buffer(4)]], constant int &k [[buffer(5)]], constant int &gb [[buffer(6)]],
+        constant int &n [[buffer(7)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        float s = 0.0f;
+        for (int j = 0; j < k; j++) s += m[i % w * k + j] * lo[i / w * k + j];
+        raw[long(i / w) * long(rs) + long(i % w)] += as_type<float>(gb) * s;
+    }
+
+    kernel void met_cat(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &wa [[buffer(3)]], constant int &wb [[buffer(4)]], constant int &n [[buffer(5)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        int t = i / (wa + wb);
+        int c = i % (wa + wb);
+        out[i] = c < wa ? a[t * wa + c] : b[t * wb + c - wa];
+    }
+
+    // The picked experts' routing vectors by their weights, into the summary sm and half into the history; with keep the router's
+    // entropy and best share after the summary. A thread a token.
+    kernel void met_stats(device const float *lg [[buffer(0)]], device const int *ids [[buffer(1)]], device const float *wt [[buffer(2)]],
+        device const float *ee [[buffer(3)]], device float *sm [[buffer(4)]], device float *hist [[buffer(5)]], constant int &ne [[buffer(6)]],
+        constant int &used [[buffer(7)]], constant int &nr [[buffer(8)]], constant int &keep [[buffer(9)]], constant int &n [[buffer(10)]],
+        uint g [[thread_position_in_grid]]) \{
+        int t = int(g);
+        if (t >= n) return;
+        device const float *l = lg + long(t) * long(ne);
+        device float *s = sm + long(t) * long(nr + 3);
+        for (int i = 0; i < nr; i++) \{
+            float a = 0.0f;
+            for (int k = 0; k < used; k++) a += wt[t * used + k] * ee[ids[t * used + k] * nr + i];
+            s[i] = a;
+            hist[t * nr + i] = 0.5f * hist[t * nr + i] + 0.5f * a;
+        }
+        if (keep == 0) return;
+        float top = l[0];
+        for (int e = 1; e < ne; e++) top = max(top, l[e]);
+        float all = 0.0f;
+        for (int e = 0; e < ne; e++) all += exp(l[e] - top);
+        float h = 0.0f;
+        for (int e = 0; e < ne; e++) \{
+            float p = exp(l[e] - top) / all;
+            h -= p * log(clamp(p, 1e-9f, 1.0f));
+        }
+        s[nr] = h;
+        s[nr + 1] = 1.0f / all;
+    }
+
+    // An entry takes the product of w numbers of the summary and its place's own numbers.
+    kernel void met_entry(device float *a [[buffer(0)]], device const float *sm [[buffer(1)]], device const float *m [[buffer(2)]],
+        device const float *eb [[buffer(3)]], constant int &nm [[buffer(4)]], constant int &w [[buffer(5)]], constant int &at [[buffer(6)]],
+        constant int &n [[buffer(7)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        int c = i % nm;
+        device const float *x = sm + long(i / nm) * long(w);
+        float s = 0.0f;
+        for (int k = 0; k < w; k++) s += m[c * w + k] * x[k];
+        a[i] += s + eb[at * nm + c];
+    }
+
+    // An entry's key and value, with their biases, into its place at.
+    kernel void met_store(device const float *e [[buffer(0)]], device const float *b [[buffer(1)]], device float *bk [[buffer(2)]],
+        device float *bv [[buffer(3)]], constant int &nm [[buffer(4)]], constant int &ents [[buffer(5)]], constant int &at [[buffer(6)]],
+        constant int &n [[buffer(7)]], uint g [[thread_position_in_grid]]) \{
+        int i = int(g);
+        if (i >= n) return;
+        int t = i / nm;
+        int c = i % nm;
+        long to = long(t * ents + at) * long(nm) + long(c);
+        bk[to] = e[2 * t * nm + c] + b[c];
+        bv[to] = e[(2 * t + 1) * nm + c] + b[nm + c];
+    }
+
+    kernel void met_diff(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint g [[thread_position_in_grid]]) \{
+        if (int(g) < n) out[g] = a[g] - b[g];
+    }
+
+    // The score of going on, after the summary's two numbers; the state becomes the one before. A thread a token.
+    kernel void met_cont(device const float *parts [[buffer(0)]], device const float *b [[buffer(1)]], device const float *co [[buffer(2)]],
+        device const float *st [[buffer(3)]], device const float *df [[buffer(4)]], device float *pv [[buffer(5)]], device float *sm [[buffer(6)]],
+        constant int &nr [[buffer(7)]], constant int &dim [[buffer(8)]], constant int &cobb [[buffer(9)]], constant int &limb [[buffer(10)]],
+        constant int &n [[buffer(11)]], uint g [[thread_position_in_grid]]) \{
+        int t = int(g);
+        if (t >= n) return;
+        device const float *p = parts + long(t) * long(4 * nr);
+        float z = as_type<float>(cobb);
+        for (int i = 0; i < nr; i++) \{
+            float v = p[i] + p[nr + i] + p[2 * nr + i] + p[3 * nr + i] + b[i];
+            z += v * mt_sig(v) * co[i];
+        }
+        float ss = 0.0f;
+        float dd = 0.0f;
+        long o = long(t) * long(dim);
+        for (int i = 0; i < dim; i++) \{
+            ss += st[o + i] * st[o + i];
+            dd += df[o + i] * df[o + i];
+            pv[o + i] = st[o + i];
+        }
+        float sc = max(sqrt(ss / float(dim)), 1e-6f);
+        z += tanh(sqrt(dd / float(dim)) / sc) - 0.5f;
+        float lim = as_type<float>(limb);
+        sm[long(t) * long(nr + 3) + long(nr + 2)] = mt_sig(clamp(z, -lim, lim));
+    }
+"""
+
+## The two sums of odd width, an entry's from the summary and the pass's from its low rank, against the sums written out.
+@needs(fs) @test fn sums_of_any_width_are_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    lib := dev.library("#define MT_S 4\n{HYB_MET_MSL}") else err
+        return hyb_fail(err)
+    entry := lib.pipeline(dev, "met_entry") else err
+        return hyb_fail(err)
+    term := lib.pipeline(dev, "met_term") else err
+        return hyb_fail(err)
+    f := |n int, seed int| [v.to_f32().to_float() for v in q35_noise(n, seed)]
+    nt := 3
+    c := 19
+    n := 32
+    rs := 50
+    x := f(nt * c, 1)
+    w := f(n * c, 2)
+    own := f(2 * n, 3)
+    a := f(nt * n, 4)
+    r := f(nt * rs, 5)
+    ab := fbuf(dev, a)?
+    rb := fbuf(dev, r)?
+    xb := fbuf(dev, x)?
+    wb := fbuf(dev, w)?
+    hyb_test_run(dev, [
+        gpu.Job(p: entry, bufs: [ab, xb, wb, fbuf(dev, own)?], consts: [n, c, 1, nt * n], n: nt * n),
+        gpu.Job(p: term, bufs: [rb, xb, wb], consts: [rs, n, c, fbits(0.5), nt * n], n: nt * n),
+    ])?
+    ga := ab.read_f32(nt * n)
+    gr := rb.read_f32(nt * rs)
+    for t in 0..nt
+        for i in 0..rs
+            mut s := 0.0
+            if i < n
+                for k in 0..c
+                    s += w[i * c + k] * x[t * c + k]
+                want := a[t * n + i] + s + own[n + i]
+                assert((ga[t * n + i] - want).abs() < 1e-4, "entry of token {t}, number {i}")
+            assert(
+                (gr[t * rs + i] - r[t * rs + i] - 0.5 * s).abs() < 1e-4,
+                "term of token {t}, number {i}",
+            )
