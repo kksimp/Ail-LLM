@@ -24,7 +24,7 @@ GPU, generating text (decode):
 
 | model | file | ail-llm | other engine |
 |---|---|---|---|
-| 1.5B | MLX 4-bit | 76.6 to 94.1 | mlx-lm 76.9 to 87.4 |
+| 1.5B | MLX 4-bit | 76.6 to 96.1 | mlx-lm 76.9 to 87.4 |
 | 0.5B | Q8_0 GGUF | **125 to 154** | llama.cpp 93 to 123 |
 | 1.5B | Q4_K_M GGUF | 66.4 to 79.2 | llama.cpp 68.8 to 74.5 |
 | 7B | MLX 4-bit | **21.7 to 22.4** | mlx-lm 18.5 to 21.5 |
@@ -58,9 +58,9 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 | prompt, 800 tokens | **807** | 710 |
 | prompt, 2,350 tokens | **795** | 687 |
 | prompt, about 4,000 tokens | **691 to 693** | 660 to 664 |
-| decode after 75 tokens | **91.7** | 83.1 |
+| decode after 75 tokens | **96.1** | 85.6 |
 | decode after 200 tokens | **94.1** | 87.4 |
-| decode after 800 tokens | **81.9** | 79.6 |
+| decode after 800 tokens | **89.8** | 81.7 |
 | decode after 2,350 tokens | 76.6 | 76.9 |
 | decode after about 4,000 tokens | 68.3 | 68.5 to 68.6 |
 | loading the model | **0.27 to 0.32 s** | 0.6 s |
@@ -70,8 +70,9 @@ Qwen2.5-Coder-1.5B-Instruct. ail-llm's GPU rows use `--gpu-token stdh`.
 | peak memory footprint, prompt of 800 tokens | **1,103 MB** | 1,733 MB |
 | peak resident memory | 1.92 to 1.94 GB | **1.20 to 1.21 GB** |
 
-Measured 2027-01-01, medians of five rounds in turn, mlx-lm 0.32.2; mlx-lm's rows are its second, warm pass. ail-llm wrote with
-the repetition penalty of 1.1 that the model's own settings ask for and mlx-lm without one, which costs ail-llm 2 to 3% in the decode rows. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
+Measured 2027-01-01, medians of five rounds in turn, mlx-lm 0.32.2; mlx-lm's rows are its second, warm pass. The decode
+rows after 75 and 800 tokens are from the night after, both engines without a repetition penalty; in those after 200 and 2,350 ail-llm alone
+had the penalty of 1.1 that the model's own settings ask for, which costs it 2 to 3%. The 4,000-token rows are from 2026-12-10, two runs each. Footprint is the memory a process owns.
 The load (but mlx-lm's) and the whole command are from the evening of that day, five runs each in turn; mlx-lm's command includes Python's start. In those runs
 ail-llm owned 1,106 MB with the directory as MLX wrote it and 226 MB with one that `align` laid out, mlx-lm 1,625 MB. The laid-out
 directory was not faster: 0.56 s to load and 1.52 s in all, at 501 tok/s for the prompt, always run after the other two.

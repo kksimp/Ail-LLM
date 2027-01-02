@@ -50,7 +50,7 @@ Against [mlx-lm](https://github.com/ml-explore/mlx-lm), MLX 4-bit files:
 
 | model | measure | ail-llm | mlx-lm |
 |---|---|---|---|
-| Qwen2.5-Coder-1.5B | decode | 76.6 to 94.1 | 76.9 to 87.4 |
+| Qwen2.5-Coder-1.5B | decode | 76.6 to 96.1 | 76.9 to 87.4 |
 | Qwen2.5-Coder-1.5B | prompt | **595 to 807** | 457 to 710 |
 | Qwen2.5-Coder-7B | decode | **21.7 to 22.4** | 18.5 to 21.5 |
 | Qwen2.5-Coder-7B | prompt | 77 to 82 | **88 to 90** |
