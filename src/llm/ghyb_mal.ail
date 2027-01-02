@@ -1,0 +1,230 @@
+use std.gpu
+
+# Obit Mallard's compressed attention (mallard.ail) on the plan of ghyb.ail: a token's keys and values from a latent and from rotated
+# numbers rounded as its cache rounds them, and an indexer (ghyb_dsa.ail) whose keys are kept in 8 bits.
+
+struct HybMal
+    ps Map[str, gpu.Pipeline]
+    layers List[HybMalLayer?]
+    ## A pass's products of `ks` and of `kva`, the latents, the values, each key head's scale, and the keys' rotated numbers.
+    sk gpu.Buffer
+    kx gpu.Buffer
+    c gpu.Buffer
+    v gpu.Buffer
+    ss gpu.Buffer
+    tu gpu.Buffer
+
+struct HybMalLayer
+    ks KMat
+    kva KMat
+    vb KMat
+    ## `attn_k_b`, a key head's `rank` rows of the numbers that do not rotate, and the key norm's weights.
+    kb gpu.Buffer
+    kn gpu.Buffer
+    rank int
+
+fn hyb_mal_mats(m Model) List[QLin]
+    mut out := List[QLin]()
+    if d := m.mal
+        for l in d.layers
+            if e := l
+                out.extend([e.ks, e.kva, e.vb, e.ik, e.iq])
+    out
+
+## Why the plan cannot run `d`, or "".
+fn hyb_mal_why(m Model, d Mal) str
+    c := m.cfg
+    for i, l in d.layers.enumerate()
+        if e := l
+            if [e.ks, e.kva, e.vb, e.ik, e.iq].any(|q| not q.bias.is_empty())
+                return "a matrix has a bias"
+            if e.rank % 32 != 0 or c.n_kv * c.n_rot % 32 != 0
+                return "a latent of {e.rank} beside {c.n_rot} rotated numbers"
+            if not m.layers[i].rope
+                or c.rope_perm
+                or m.layers[i].kn.len() != c.hd
+                or m.layers[i].swa
+                or not m.layers[i].qgate
+                return "its keys are not the plan's"
+        elif hyb_att(m.layers[i])
+            return "a layer without compressed attention"
+    ""
+
+## The indexers of `d` as the others' are.
+fn mal_dsa(m Model, d Mal) Dsa
+    mut ls := List[DsaLayer?]()
+    for l in d.layers
+        if e := l
+            ls.push(DsaLayer(qb: e.iq, k: e.ik, kn: [1.0], knb: [0.0], proj: e.ik))
+        else
+            ls.push(none)
+    Dsa(
+        top_k: d.top_k,
+        nih: d.nih,
+        idim: d.idim,
+        eps: m.cfg.eps,
+        rot: d.irot,
+        neox: true,
+        layers: ls,
+    )
+
+fn hyb_mal(dev gpu.Device, m Model, tm int, how KHow) HybMal? ! Fail
+    d := m.mal else return none
+    c := m.cfg
+    mut ls := List[HybMalLayer?]()
+    mut rk := 1
+    for i, l in d.layers.enumerate()
+        e := l else
+            ls.push(none)
+            continue
+        rk = rk.max(e.rank)
+        ls.push(HybMalLayer(
+            ks: kmat(dev, m, [e.ks], how)?,
+            kva: kmat(dev, m, [e.kva], how)?,
+            vb: kmat(dev, m, [e.vb], how)?,
+            kb: fbuf(dev, e.kb)?,
+            kn: fbuf(dev, m.layers[i].kn)?,
+            rank: e.rank,
+        ))
+    lib := dev.library(HYB_MAL_MSL) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for e in ["scale", "turn", "q41", "keys", "fp8"]
+        ps[e] = lib.pipeline(dev, "mal_{e}") else err
+            return Fail(msg: "mal_{e}: {err}")
+    w := c.n_kv * c.hd
+    HybMal(
+        ps: ps,
+        layers: ls,
+        sk: hyb_zeros(dev, tm * w)?,
+        kx: hyb_zeros(dev, tm * (rk + w))?,
+        c: hyb_zeros(dev, tm * rk)?,
+        v: hyb_zeros(dev, tm * w)?,
+        ss: hyb_zeros(dev, tm * c.n_kv)?,
+        tu: hyb_zeros(dev, tm * w)?,
+    )
+
+## The keys and values of `nt` tokens whose normed inputs `h` holds, into `st`.
+fn HybDev.mal_keys(self, d HybMal, e HybMalLayer, st DevState, pos0 int, nt int, mut js HybJobs)
+    nkv := self.nkv
+    hd := self.hd
+    nr := (e.kva.rows - e.rank) / nkv
+    w := nkv * hd
+    q41 := |x gpu.Buffer, out gpu.Buffer, stride int, n int| gpu.Job(
+        p: d.ps["q41"],
+        bufs: [x, out],
+        consts: [stride, n],
+        n: nt * n,
+        tg: 32,
+    )
+    js.add("keys", self.kp.prod(e.ks, self.h, 0, d.sk, w, nt, false, false))
+    js.add("keys", self.kp.prod(e.kva, self.h, 0, d.kx, e.kva.rows, nt, false, false))
+    js.add("keys", [q41(d.kx, d.c, e.kva.rows, e.rank), gpu.Job(
+        p: d.ps["scale"],
+        bufs: [d.sk, d.ss],
+        consts: [hd, fbits(self.eps), nt * nkv],
+        n: nt * nkv,
+    )])
+    js.add("values", self.kp.prod(e.vb, d.c, 0, d.v, w, nt, false, false))
+    js.add("keys", [gpu.Job(
+        p: d.ps["turn"],
+        bufs: [d.kx, d.ss, e.kn, self.inv, d.tu],
+        consts: [e.kva.rows, e.rank, nkv, nr, pos0, nt * nkv * nr],
+        n: nt * nkv * nr,
+    )])
+    js.add("keys", [q41(d.tu, d.tu, nkv * nr, nkv * nr)])
+    js.add("keys", [gpu.Job(
+        p: d.ps["keys"],
+        bufs: [d.tu, d.c, e.kb, d.ss, e.kn, d.v, st.s0, st.s1],
+        consts: [e.rank, nkv, hd, nr, pos0, nt * w],
+        n: nt * w,
+    )])
+
+HYB_MAL_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // ss = one over the RMS of each row of hd numbers.
+    kernel void mal_scale(device const float *sk [[buffer(0)]], device float *ss [[buffer(1)]], constant int &hd [[buffer(2)]],
+        constant int &epsb [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        device const float *v = sk + long(i) * long(hd);
+        float s = 0.0f;
+        for (int k = 0; k < hd; k++) s += v[k] * v[k];
+        ss[i] = rsqrt(s / float(hd) + as_type<float>(epsb));
+    }
+
+    // The nr rotated numbers of each key head, from number rank of a token's row x on: scaled, by the norm's weights and turned at
+    // the token's position, halves apart.
+    kernel void mal_turn(device const float *x [[buffer(0)]], device const float *ss [[buffer(1)]], device const float *kn [[buffer(2)]],
+        device const float *inv [[buffer(3)]], device float *out [[buffer(4)]], constant int &rs [[buffer(5)]], constant int &rank [[buffer(6)]],
+        constant int &nkv [[buffer(7)]], constant int &nr [[buffer(8)]], constant int &pos0 [[buffer(9)]], constant int &n [[buffer(10)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int th = int(i) / nr;
+        int f = int(i) % nr;
+        int t = th / nkv;
+        int h2 = nr / 2;
+        int k = f % h2;
+        device const float *v = x + long(t) * long(rs) + long(rank + th % nkv * nr);
+        float a = v[k] * ss[th] * kn[k];
+        float b = v[k + h2] * ss[th] * kn[k + h2];
+        float an = float(pos0 + t) * inv[k];
+        out[i] = f < h2 ? a * cos(an) - b * sin(an) : b * cos(an) + a * sin(an);
+    }
+
+    // Blocks of 32 of the first n of each row of rs numbers on 16 even steps from their least to their largest, the step and the
+    // least in half precision (Q4_1), side by side in out. A SIMD group a block.
+    kernel void mal_q41(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &rs [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        int t = int(i) / n;
+        float v = x[long(t) * long(rs) + long(int(i) % n)];
+        float lo = simd_min(v);
+        float hi = simd_max(v);
+        float d = hi > lo ? (hi - lo) / 15.0f : 1.0f;
+        out[i] = clamp(rint((v - lo) / d), 0.0f, 15.0f) * float(half(d)) + float(half(lo));
+    }
+
+    // A token's keys, the rotated numbers of each head and those its latent c gives, and its values to the caches.
+    kernel void mal_keys(device const float *tu [[buffer(0)]], device const float *c [[buffer(1)]], device const float *kb [[buffer(2)]],
+        device const float *ss [[buffer(3)]], device const float *kn [[buffer(4)]], device const float *v [[buffer(5)]],
+        device half *kc [[buffer(6)]], device half *vc [[buffer(7)]], constant int &rank [[buffer(8)]], constant int &nkv [[buffer(9)]],
+        constant int &hd [[buffer(10)]], constant int &nr [[buffer(11)]], constant int &pos0 [[buffer(12)]], constant int &n [[buffer(13)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int th = int(i) / hd;
+        int f = int(i) % hd;
+        int h = th % nkv;
+        float k;
+        if (f < nr) k = tu[th * nr + f];
+        else \{
+            device const float *z = c + long(th / nkv) * long(rank);
+            int nope = hd - nr;
+            float s = 0.0f;
+            for (int j = 0; j < rank; j++) s += kb[(h * rank + j) * nope + f - nr] * z[j];
+            k = s * ss[th] * kn[f];
+        }
+        long at = long(pos0) * long(nkv * hd) + long(i);
+        kc[at] = half(k);
+        vc[at] = half(v[i]);
+    }
+
+    // Rows of w numbers as FP8 E4M3 over a half-precision scale that takes the largest to 448, into the indexer's keys.
+    kernel void mal_fp8(device const float *x [[buffer(0)]], device half *out [[buffer(1)]], constant int &w [[buffer(2)]],
+        constant int &pos0 [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        device const float *r = x + long(int(i) / w) * long(w);
+        float m = 0.0f;
+        for (int k = 0; k < w; k++) m = max(m, fabs(r[k]));
+        float s = float(half(m / 448.0f));
+        if (s == 0.0f) s = 1.0f;
+        float v = x[i] / s;
+        float a = min(fabs(v), 448.0f);
+        float step = 1.0f / 512.0f;
+        while (a >= 16.0f * step) step *= 2.0f;
+        float q = min(rint(a / step) * step, 448.0f);
+        out[long(pos0) * long(w) + long(i)] = half((v < 0.0f ? -q : q) * s);
+    }
+"""

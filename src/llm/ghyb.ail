@@ -1,5 +1,6 @@
 use std.env
 use std.gpu
+use std.gpu.kquant
 use std.time
 
 # `--gpu-token hyb`, and `stdf` and `stdh` for these models: a whole decode token, or a pass of a prompt, of the recurrent and
@@ -15,6 +16,10 @@ use std.time
 ## A state-space mixer on the device (`Ssm`).
 struct HybSsm
     v2 bool
+    ## PLaMo 2's mixer: Mamba's projections, a time step a head and Mamba-2's scan.
+    heads bool
+    ## The numbers the time steps are made of.
+    dr int
     di int
     ds int
     ## Mamba-2's heads, or the rank of Mamba's time step.
@@ -67,6 +72,7 @@ struct HybLayer
     post2 gpu.Buffer? = none
     agate KMat? = none
     win int = 0
+    lora List[HybLora] = []
     ## The numbers of a head that turn, its first.
     nr int = 0
     loop bool = false
@@ -80,6 +86,9 @@ struct HybLayer
     sinks bool = false
     ## The size of the rotation.
     mag float = 1.0
+    ## The parts of a few families (ghyb_res.ail), and the norm of their shared expert's output.
+    res HybRes? = none
+    shn gpu.Buffer? = none
     ex HybOpts
 
 pub struct HybDev
@@ -101,8 +110,33 @@ pub struct HybDev
     zaya HybZayaDev?
     q4 HybQ4x?
     ink HybInk?
+    nemo HybNemo?
+    mh HybMhc?
+    loops HybLoop?
+    mal HybMal?
+    mm3 HybMm3?
+    ## Kimi K3's depth mix (ghyb_k3.ail).
+    k3 HybK3?
+    ## Granite Switch's adapters (ghyb_gsw.ail).
+    gsw HybGsw?
+    ## Raon-1's (ghyb_raon.ail).
+    raon HybRaon?
+    ## ERNIE 5.5's (ghyb_ern.ail).
+    ern HybErn?
+    ## MiniMax-Text-01's (ghyb_mm01.ail).
+    m01 HybMm01?
+    ## Olala's (ghyb_ola.ail).
+    ola HybOla?
+    ## Metis's (ghyb_met.ail).
+    met HybMet?
+    qk HybQuark?
+    relay HybRelay?
+    hrm HybHrm?
+    eng HybEngram?
+    ## DeepSeek 4's attention.
+    ds4 HybDs4?
+    dsa HybDsa?
     ## The latent attention's kernels, and the size of the rotation (YaRN's).
-    mla GemAtt?
     rope_mag float
     ## The window layers' attention and frequencies, the output gates' values and their function (`hyb_agate`).
     wins GemAtt?
@@ -131,6 +165,8 @@ pub struct HybDev
     up gpu.Buffer
     ## The input of Arctic's experts.
     mid gpu.Buffer
+    ## The rows before the first layer, which Ricursive's values read.
+    x0 gpu.Buffer
     logits gpu.Buffer
     tok gpu.Buffer
     dim int
@@ -178,11 +214,21 @@ fn hyb_fail(err gpu.GpuError) Fail
 
 ## Whether `m` has layers that only this plan takes to the GPU whole.
 fn is_hyb(m Model) bool
-    if has_rwkv(m) or is_zaya(m) or is_q4x(m) or is_ink(m)
+    if has_res(m)
+        or has_rwkv(m)
+        or is_zaya(m)
+        or is_q4x(m)
+        or is_ink(m)
+        or is_nemo(m)
+        or has_ds4(m)
+        or is_mm3(m)
+        or is_hrm(m)
+        or is_gsw(m)
+        or is_mm01(m)
+        or is_olala(m)
+        or is_metis(m)
         return true
     m.rwkv == none
-        and m.metis == none
-        and m.olala == none
         and m.dory == none
         and m.layers.any(|l| has_ssm(l) or has_conv(l) or has_gdn(l) or has_mla(l) or not l.att_gate.is_empty() or l.loop_norm)
         or m.rwkv == none and m.cfg.norm_groups > 1
@@ -192,25 +238,83 @@ fn hyb_takes(m Model) bool
     std_plan_opt(m) == none and hyb_why(m) == ""
 
 ## Why the plan cannot run `m`, or "".
-fn hyb_why(m Model) str
+fn hyb_why(m0 Model) str
+    m := hyb_model(m0)
     c := m.cfg
     mla := m.layers.any(|l| has_mla(l))
-    if not is_hyb(m) and std_plan_opt(m) != none
+    if not is_hyb(m0) and std_plan_opt(m) != none
         return "it runs RWKV, state-space, short-convolution, latent-attention, looped and gated-attention models only, not {c.arch}"
+    if why := nonempty(hyb_loop_why(m0))
+        return why
     if z := m.zaya
         return hyb_zaya_why(m, z)
     if ik := m.ink
         return hyb_ink_why(m, ik)
+    if nk := m.nemo
+        return hyb_nemo_why(m, nk)
+    if o := m.olala
+        return hyb_ola_why(m, o)
     if d := m.q4x
         if why := nonempty(hyb_q4x_why(m, d))
             return why
-    elif (std_own_graph(m) or step_only(m)) and m.glim == none
+        if m.dsa != none
+            return "the {c.arch} graph has parts of its own"
+    elif g := mhc_of(m)
+        if why := nonempty(hyb_mhc_why(m, g))
+            return why
+        if d := dsa_of(m)
+            if why := nonempty(hyb_dsa_why(m, d))
+                return why
+        if d := ds4_of(m)
+            if why := nonempty(hyb_ds4_why(m, d))
+                return why
+        if d := m.ern
+            if why := nonempty(hyb_ern_why(m, d))
+                return why
+    elif is_dsa(m) and hyb_dsa_plain(m)
+        if d := dsa_of(m)
+            if why := nonempty(hyb_dsa_why(m, d))
+                return why
+    elif d := m.mal
+        if why := nonempty(hyb_mal_why(m, d))
+            return why
+        if why := nonempty(hyb_dsa_why(m, mal_dsa(m, d)))
+            return why
+    elif (std_own_graph(m) or step_only(m))
+        and m.glim == none
+        and m.mm3 == none
+        and m.quark == none
+        and m.k3 == none
+        and m.gsw == none
+        and m.mm01 == none
+        and m.metis == none
         return "the {c.arch} graph has parts of its own"
+    if d := m.quark
+        if why := nonempty(hyb_quark_why(d))
+            return why
+    if g := m.gsw
+        if why := nonempty(hyb_gsw_why(g))
+            return why
+    if d := m.mm01
+        if why := nonempty(hyb_mm01_why(m, d))
+            return why
+    if d := m.metis
+        if why := nonempty(hyb_met_why(m, d))
+            return why
+    if k := m.k3
+        if why := nonempty(hyb_k3_why(k, m.layers.len()))
+            return why
+        if d := m.dsa
+            if why := nonempty(hyb_dsa_why(m, d))
+                return why
+    if d := m.mm3
+        if why := nonempty(hyb_mm3_why(m, d))
+            return why
     if m.fold != none
         return "the weights are folded"
     if r := m.rwkv
         return hyb_rwkv_why(m, r)
-    if not m.embd_norm.is_empty()
+    if not m.embd_norm.is_empty() and m.quark == none
         or c.parallel and m.layers.any(|l| not l.ln2.is_empty() or has_ssm(l) or l.lone != 0)
         or c.norm_groups > 1 and (c.dim % c.norm_groups != 0 or c.norm_ln)
         or c.no_out_norm and m.q4x == none
@@ -239,13 +343,12 @@ fn hyb_why(m Model) str
             or not l.att_gate.is_empty() and l.vd > 0
             or l.qgate != m.layers.any(|k| k.qgate) and hyb_att(l) and not has_mla(l)
             or l.kq_unit and not l.qn.is_empty()
-            or has_sub(l)
             return "a layer's attention is not the plan's"
-        if l.swa and (has_mla(l) or not m.inv_swa.is_empty() and m.inv_swa.len() > c.hd / 2)
+        if l.swa and (not has_mla(l) and not m.inv_swa.is_empty() and m.inv_swa.len() > c.hd / 2)
             return "these windows are not in the plan"
         if not [0, c.dim].contains(l.post1.len())
             or not [0, c.dim].contains(l.post2.len())
-            or not l.post1.is_empty() and has_ssm(l)
+            or not l.post1.is_empty() and hyb_att(l) and has_ssm(l)
             or hyb_ln(c, l.ln1).is_empty() and m.q4x == none
             return "its norms are not the plan's"
         if why := nonempty(hyb_qk_why(c, l))
@@ -255,17 +358,19 @@ fn hyb_why(m Model) str
                 if not q.bias.is_empty()
                     return "a matrix has a bias"
         if s := l.ssm
-            if s.heads
-                return "PLaMo 2's mixer is not in the plan"
             if dc != 0 and dc != s.d_conv
                 return "layers of several convolution widths"
             dc = s.d_conv
-            if s.v2
+            if s.heads and (kp_fmt(s.inp.fmt) != s.inp.fmt or kp_fmt(s.xproj.fmt) != s.xproj.fmt)
+                return "ternary matrices of a mixer with heads"
+            if (s.v2 or s.heads)
                 and (s.d_state % 32 != 0 or s.d_state > 256 or s.d_inner / s.rank % 4 != 0 or ds2 != 0 and ds2 != s.d_state)
                 return "{s.d_state} state numbers a channel"
-            if not s.v2 and (s.d_state % 4 != 0 or s.d_state > 32 or ds1 != 0 and ds1 != s.d_state)
+            if not s.v2
+                and not s.heads
+                and (s.d_state % 4 != 0 or s.d_state > 32 or ds1 != 0 and ds1 != s.d_state)
                 return "{s.d_state} state numbers a channel"
-            if s.v2
+            if s.v2 or s.heads
                 ds2 = s.d_state
             else
                 ds1 = s.d_state
@@ -277,7 +382,7 @@ fn hyb_why(m Model) str
         if has_mla(l)
             if why := nonempty(hyb_mla_why(m, l))
                 return why
-        elif hyb_att(l)
+        elif hyb_heads(m, l)
             nh := hyb_nh(c, l)
             nkv := hyb_nkv(c, l).max(1)
             if c.hd % 32 != 0 or c.hd > 256 or nh / nkv * nkv != nh
@@ -340,9 +445,10 @@ fn hyb_mats(l Layer) List[QLin]
     qs
 
 ## The plan for `m` with room for `maxn` positions, or why it cannot run.
-pub fn hyb_open(m Model, maxn int) HybDev ! Fail
-    if why := nonempty(hyb_why(m))
+pub fn hyb_open(m0 Model, maxn int) HybDev ! Fail
+    if why := nonempty(hyb_why(m0))
         return Fail(msg: why)
+    m := hyb_model(m0)
     c := m.cfg
     t0 := time.now_ms()
     dev := gpu.open() else err
@@ -352,7 +458,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     tm := hyb_int("AIL_LLM_HYB_PASS", if nv_on(dev) then KNV_PASS else HYB_PASS).max(1).min(2048)
     metal := not dev.spirv()
     rwkv := has_rwkv(m)
-    atts := not rwkv and m.layers.any(|l| hyb_att(l))
+    atts := not rwkv and m.layers.any(|l| hyb_heads(m, l))
     # Latent attention: one key head, as wide as the latent and the rotated part.
     mut mla := 0
     for l in m.layers
@@ -369,23 +475,41 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     mut mats := [m.head]
     if r := m.rwkv
         mats.extend(hyb_rwkv_mats(r))
+    elif nk := m.nemo
+        mats.extend(hyb_nemo_mats(m, nk))
+    elif o := m.olala
+        mats.extend(hyb_ola_mats(m, o))
     else
+        mats.extend(hyb_ds4_all(m))
         for l in m.layers
-            mats.extend(hyb_mats(l))
+            mats.extend(if has_ds4(m) and not has_mla(l) then hyb_moe_mats(l).concat(l.att_gate) else hyb_mats(l))
+    if d := m.mm01
+        mats.extend(hyb_mm01_mats(m, d))
     if ik := m.ink
         for i, l in m.layers.enumerate()
             mats.extend(hyb_ink_mats(l, ik.layers[i]))
     if d := m.q4x
         mats.extend(hyb_q4x_mats(d))
+    if g := mhc_of(m)
+        mats.extend(hyb_mhc_mats(g))
+        mats.extend(hyb_engram_mats(m))
     if z := m.zaya
         mats.extend(z.layers.map(|l| l.r_in))
+    mats.extend(hyb_loop_mats(m0))
+    mats.extend(hyb_mal_mats(m))
+    mats.extend(hyb_mm3_mats(m))
+    mats.extend(hyb_raon_mats(m))
+    mats.extend(hyb_quark_mats(m))
+    mats.extend(hyb_met_all(m))
     kp := kprod_open(dev, mats, "HYB", more: hyb_router_fmts(m), nv: tm, d: m.d)?
     gates := m.layers.any(|l| l.qgate)
     mut ps := hyb_kernels(dev, m, if gates then tm * nh_hd(c) else 0)?
     hyb_opt_kernels(dev, mut ps)?
-    if l := m.layers.find(|l| has_gdn(l))
+    if has_res(m0) or m0.relay != none or m0.hrm != none
+        hyb_res_kernels(dev, mut ps)?
+    if l := m.layers.find(|l| has_gdn(l) and m.nemo == none)
         if g := l.gdn
-            hyb_gdn_kernels(dev, g, tm, mut ps)?
+            hyb_gdn_kernels(dev, g, c.eps, tm, mut ps)?
     attp := if atts and mla == 0 then hyb_attp(
         dev,
         c.n_heads,
@@ -415,17 +539,24 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
     mut layers := List[HybLayer]()
     mut moes := List[HybMoe]()
     mut gr := 1
-    kv := ref HybKv(at: Map[int, DevState](), maxn: maxn)
+    mut kv := ref HybKv(at: Map[int, DevState](), maxn: maxn)
+    mut latt := Map[int, GemAtt]()
+    mut mnh := 1
     mut ch := 1
     mut di := 1
     mut rk := 1
     mut xw := 1
-    mut rs := ((if gates then 2 else 1) * c.n_heads + 2 * nkv) * hd
+    mut rs := (((if gates then 2 else 1) * c.n_heads + 2 * nkv) * hd).max(if m.quark == none then 0 else 3 * c.dim)
     mut ffn := 1
     mix := if r := m.rwkv then hyb_mix(dev, m, r, tm)? else none
     if rwkv
         di = c.dim
         rs = rs.max(3 * c.dim)
+    if m.mm01 != none
+        rs = rs.max(3 * c.n_heads * c.hd)
+    if o := m.olala
+        rs = rs.max(hyb_ola_row(o))
+        di = (o.h * o.p).max((c.n_heads - nkv) * hd)
     for li, l in m.layers.enumerate()
         mut y := HybLayer(
             ln: fbuf(dev, hyb_ln(c, l.ln1))?,
@@ -450,6 +581,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             sinks: not l.sinks.is_empty(),
             mag: if l.swa and m.swa_plain then 1.0 else c.rope_mscale,
             ex: HybOpts(),
+            res: hyb_res(dev, m0, how, li)?,
         )
         if m.ink != none
             # The layer's own parts are `hyb_ink`'s.
@@ -459,13 +591,62 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 y.moe = e
             layers.push(y)
             continue
+        if o := m.olala
+            y = hyb_ola_layer(dev, m, o, li, y, how, mut moes)?
+            if u := y.up
+                ffn = ffn.max(u.rows)
+            if o.layers[li].att != none
+                n := (2 * maxn * nkv * hd + 3) / 4
+                kv.at[li] = DevState(gdn: false, s0: hyb_zeros(dev, n)?, s1: hyb_zeros(dev, n)?)
+            layers.push(y)
+            continue
+        if nk := m.nemo
+            # Its recurrent layers' own parts are `hyb_nemo`'s.
+            y.o = kmat(dev, m, [l.o], how)?
+            wide := hyb_nemo_wide(m, l)
+            rs = rs.max(wide[0])
+            ch = ch.max(wide[1])
+            di = di.max(wide[2])
+            if g := l.gdn
+                y.rec = hyb_nemo_state(dev, g)?
+            else
+                y.qkv = kmat(dev, m, [l.q, l.k, l.v], how)?
+                n := (2 * maxn * nkv * hd + 3) / 4
+                kv.at[li] = DevState(gdn: false, s0: hyb_zeros(dev, n)?, s1: hyb_zeros(dev, n)?)
+                if d := dsa_of(m)
+                    kv.at[m.layers.len() + li] = hyb_dsa_keys(
+                        dev,
+                        d,
+                        dsa_pools(m),
+                        dsa_single(m),
+                        maxn,
+                    )?
+            if not l.ln2.is_empty()
+                y.ln2 = fbuf(dev, l.ln2)?
+                mut ff := [l.up, l.down]
+                if e0 := hyb_moe(dev, m, l)?
+                    mut e := e0
+                    e.sn = fbuf(dev, nk.layers[li].routed_norm)?
+                    moes.push(e)
+                    y.moe = e
+                    if mo := l.moe
+                        ff = hyb_moe_sh(mo)
+                if not ff.is_empty()
+                    y.up = kmat(dev, m, [ff[0]], how)?
+                    y.down = kmat(dev, m, [ff[1]], how)?
+                    ffn = ffn.max(ff[0].rows)
+                y.ex = hyb_opts(dev, m, l, ff)?
+                y.ex.act = HYB_SAT
+            layers.push(y)
+            continue
         if not l.post1.is_empty()
             y.post1 = fbuf(dev, l.post1)?
         if not l.post2.is_empty()
             y.post2 = fbuf(dev, l.post2)?
-        if g := l.att_gate.first()
-            y.agate = kmat(dev, m, [g], how)?
-            gr = gr.max(g.rows)
+        if m.ern == none
+            if g := l.att_gate.first()
+                y.agate = kmat(dev, m, [g], how)?
+                gr = gr.max(g.rows)
         if r := m.rwkv
             w := r.layers[li]
             y.rw = if r.v7 then hyb_rwkv(
@@ -499,7 +680,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             ch = ch.max(h.ch)
             di = di.max(h.di)
             rk = rk.max(h.rank)
-            xw = xw.max(h.rank + 2 * h.ds)
+            xw = xw.max(h.dr + 2 * h.ds)
             rs = rs.max(s.inp.rows)
             y.ssm = h
         if v := l.conv
@@ -521,30 +702,70 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
             )
             ch = ch.max(w.conv)
             di = di.max(w.nv * w.hv)
-            rs = rs.max(w.inp.rows)
+            rs = rs.max(w.row())
             y.gd = w
         if a := l.mla
             if a.nh > 0
-                w := hyb_mla(dev, m, a, how)?
+                key := 2 * a.nh + (if l.swa then 1 else 0)
+                if not latt.contains(key)
+                    latt[key] = gem_att(
+                        dev,
+                        mla,
+                        a.nh,
+                        a.nh,
+                        if l.swa then c.swa else 0,
+                        tm,
+                        nv: knv_wide(kp.nv, a.nh * mla),
+                    )?
+                w := hyb_mla(dev, m, a, how, l.sinks, mla, latt[key])?
+                if d := dsa_of(m)
+                    if d.layers[li] != none
+                        kv.at[m.layers.len() + li] = hyb_dsa_keys(
+                            dev,
+                            d,
+                            dsa_pools(m),
+                            dsa_single(m),
+                            maxn,
+                        )?
+                        if hy4f_of(m) != none
+                            kv.at[2 * m.layers.len() + li] = hyb_ds4_state(dev, 4 * d.idim, maxn)?
                 y.mla = w
+                mnh = mnh.max(a.nh)
                 ch = ch.max(a.rank + a.rope)
                 rs = rs.max(a.nh * (a.nope + a.rope))
                 di = di.max(w.q.rows)
-        elif hyb_att(l)
-            y.qkv = kmat(dev, m, [l.q, l.k, l.v], how)?
+        elif hyb_heads(m, l)
+            y.qkv = kmat(
+                dev,
+                m,
+                if (if r := y.res then r.val != none else false) then [l.q, l.k] elif m.mal
+                    != none then [l.q] else [l.q, l.k, l.v],
+                how,
+            )?
             if hyb_qk_bits(c, l) != 0
                 y.qk = fbuf(dev, hyb_qk_w(c, l))?
             if hyb_attx_needs(m, l)
                 y.heads = hyb_att_heads(dev, c, l)?
-        if hyb_att(l)
+        if hyb_heads(m, l) and (if a := l.mla then a.src < 0 else true)
             n := (2 * maxn * nkv * hd + 3) / 4
             kv.at[li] = DevState(gdn: false, s0: hyb_own(dev, n)?, s1: hyb_own(dev, n)?)
+            if d := m.mal
+                kv.at[m.layers.len() + li] = hyb_dsa_keys(
+                    dev,
+                    mal_dsa(m, d),
+                    1,
+                    dsa_single(m),
+                    maxn,
+                )?
             if d := m.q4x
                 if d.layers[li].ratio > 0
                     kv.at[m.layers.len() + li] = hyb_q4x_keys(dev, d, maxn)?
-        if hyb_att(l) or has_conv(l) or has_gdn(l)
+        if hyb_heads(m, l) or has_conv(l) or has_gdn(l)
             y.o = kmat(dev, m, [l.o], how)?
-        if is_zaya(m)
+        if is_metis(m)
+            # Its experts are `hyb_met`'s.
+            y.ln2 = fbuf(dev, l.ln2)?
+        elif is_zaya(m)
             # The raw rows of the last two positions.
             y.rec = DevState(
                 gdn: true,
@@ -555,7 +776,15 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         elif hyb_mlp(l)
             if l.lone == 0 and (not l.ln2.is_empty() or c.norm_ln and not c.parallel)
                 y.ln2 = fbuf(dev, hyb_ln(c, l.ln2))?
-            if e := hyb_moe(dev, m, l)?
+            if e0 := hyb_moe(dev, m, l)?
+                mut e := e0
+                if d := m.ds4
+                    e.tid = hyb_ints(dev, d.layers[li].tid)?
+                if k := m.k3
+                    e.sn = hyb_floats(dev, k.layers[li].rnorm)?
+                if k := m.ern
+                    e.sn = hyb_floats(dev, k.k3.layers[li].rnorm)?
+                e = hyb_res_moe(dev, m0, li, e)?
                 moes.push(e)
                 y.moe = e
                 if mo := l.moe
@@ -567,10 +796,23 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 if has_moe(l)
                     ff = hyb_moe_sh(mo)
             if not ff.is_empty()
-                hyb_gated(dev, m, ff, how, if has_moe(l) then c.act else hyb_act(c, l), mut y)?
-                y.down = kmat(dev, m, [ff[ff.len() - 1]], how)?
                 ffn = ffn.max(ff[ff.len() - 2].rows)
-            y.ex = hyb_opts(dev, m, l, ff)?
+            y.ex = hyb_opts(dev, m, l, ff, lim: hyb_lim(m0, li))?
+            y.lora = hyb_loras(dev, m, li)?
+            if k := hyb_situ(m)
+                y.ex.act = HYB_SITU
+                y.ex.lim = k.0
+                y.ex.lim2 = k.1
+            if d := m.mm3
+                if d.hc == none and not has_moe(l)
+                    y.ex.act = HYB_OAI
+            if r := m0.ergo
+                y.shn = hyb_floats(dev, r.layers[li].sh_norm)?
+            if not ff.is_empty()
+                # One product of gate and up has no place for what some kinds add between them and the down one.
+                plain := y.lora.is_empty() and (if r := y.res then r.sub2 == none else true)
+                hyb_gated(dev, m, ff, how, if plain then y.ex.act else -1, mut y)?
+                y.down = kmat(dev, m, [ff[ff.len() - 1]], how)?
         else
             y.ex = hyb_opts(dev, m, l, [])?
         layers.push(y)
@@ -585,7 +827,13 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 s1: hyb_zeros(dev, n)?,
                 per: per,
             )
-    qs := if atts then c.n_heads * hd else 1
+    mut qs := if atts then c.n_heads.max(mnh) * hd else 1
+    if d := ds4_of(m)
+        qs = qs.max(c.n_heads * d.hd)
+    met := hyb_met(dev, m, tm, how, mut moes)?
+    if d := met
+        for w in d.layers
+            ffn = ffn.max(w.up.rows)
     mut out := HybDev(
         dev: dev,
         ps: ps,
@@ -594,27 +842,33 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         kv: kv,
         head: kmat(dev, m, [m.head], how)?,
         lnf: fbuf(dev, hyb_ln(c, m.norm))?,
-        lnfb: hyb_floats(
-            dev,
-            if m.norm_b.is_empty() and c.norm_ln then [0.0 for _i in 0..c.dim] else m.norm_b,
-        )?,
+        lnfb: hyb_floats(dev, if m.norm_b.is_empty() and c.norm_ln then [0.0 for _i in 0..c.dim] else m.norm_b)?,
         # Inkling 2's layers norm the rows themselves (`ink_layers`).
-        emb: hyb_floats(dev, if m.ink != none then [] elif m.glim == none then m.embd_norm else [1.0 for _i in 0..c.dim])?,
+        emb: hyb_floats(dev, if m.ink != none then [] elif m.glim == none and m0.spark == none and m0.talkie == none then m.embd_norm else [1.0 for _i in 0..c.dim])?,
         embb: if m.embd_norm_b.is_empty() then none else fbuf(dev, m.embd_norm_b)?,
         mix: mix,
         ex: hyb_experts(dev, moes, c.dim, tm)?,
         zaya: hyb_zaya(dev, m, how, tm)?,
         q4: hyb_q4x(dev, m, how, tm, maxn)?,
         ink: hyb_ink(dev, m, tm, how)?,
-        mla: if mla > 0 then gem_att(
-            dev,
-            mla,
-            c.n_heads,
-            c.n_heads,
-            0,
-            tm,
-            nv: knv_wide(kp.nv, c.n_heads * mla),
-        )? else none,
+        nemo: hyb_nemo(dev, m, tm, how)?,
+        mh: hyb_mhc(dev, m, tm, how)?,
+        loops: hyb_loop(dev, m0, tm, how)?,
+        mal: hyb_mal(dev, m, tm, how)?,
+        mm3: hyb_mm3(dev, m, how, kv, tm, maxn)?,
+        k3: hyb_k3(dev, m, how, tm)?,
+        gsw: hyb_gsw(dev, m, kv, tm, maxn)?,
+        raon: hyb_raon(dev, m, how, tm)?,
+        ern: hyb_ern(dev, m, how, tm)?,
+        m01: hyb_mm01(dev, m, tm, how)?,
+        ola: hyb_ola(dev, m, tm, how)?,
+        met: met,
+        qk: hyb_quark(dev, m, how, tm)?,
+        relay: hyb_relay(dev, m0, how)?,
+        hrm: hyb_hrm(dev, m0, tm)?,
+        eng: hyb_engram(dev, m, how, tm)?,
+        ds4: hyb_ds4(dev, m, how, kv, tm, maxn)?,
+        dsa: hyb_dsa(dev, m, how, dsa_of(m), hd, if mla > 0 then mla_heads_all(m) else c.n_heads / nkv.max(1), tm, maxn)?,
         wins: if atts and m.layers.any(|l| l.swa) then gem_att(
             dev,
             c.hd,
@@ -641,8 +895,9 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         rope_mag: if c.rope_mscale > 0.0 then c.rope_mscale else 1.0,
         inv: fbuf(dev, if m.inv_freq.is_empty() then [0.0] else m.inv_freq)?,
         ones: hyb_zeros(dev, 1)?,
-        x: hyb_zeros(dev, tm * c.dim * (if d := m.q4x then d.hc else 1))?,
-        h: hyb_own(dev, tm * c.dim)?,
+        x: hyb_zeros(dev, tm * c.dim * (if d := m.q4x then d.hc elif g := mhc_of(m) then g.hc elif d := m.metis then d.ns elif m.nemo == none then 1 else 3))?,
+        # The host writes an Olala token here.
+        h: if m.olala == none then hyb_own(dev, tm * c.dim)? else hyb_zeros(dev, tm * c.dim)?,
         y: hyb_own(dev, tm * c.dim)?,
         raw: hyb_own(dev, tm * rs)?,
         cv: hyb_own(dev, tm * ch)?,
@@ -655,7 +910,8 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         sc: hyb_own(dev, if att > 0 then 1 else tm * qs)?,
         ga: hyb_own(dev, tm * ffn)?,
         up: hyb_own(dev, tm * ffn)?,
-        mid: hyb_own(dev, if moes.any(|e| e.rn != none) then tm * c.dim else 1)?,
+        x0: hyb_own(dev, if m0.ric != none or m0.talkie != none then tm * c.dim else 1)?,
+        mid: hyb_own(dev, if m0.ric != none or m.quark != none or moes.any(|e| e.rn != none or e.sn != none) then tm * c.dim else 1)?,
         logits: hyb_zeros(dev, m.head.rows + 3)?,
         tok: hyb_zeros(dev, 2)?,
         dim: c.dim,
@@ -669,7 +925,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
         res_scale: c.residual_scale,
         gates: gates,
         eps: c.eps,
-        post_eps: if g := m.glim then g.post_eps else c.eps,
+        post_eps: hyb_post_eps(m0),
         lay: c.norm_ln or rwkv,
         beside: c.parallel,
         clamp: c.clamp_kqv,
@@ -688,6 +944,7 @@ pub fn hyb_open(m Model, maxn int) HybDev ! Fail
                 if o := l.o
                     if q := o.nv
                         v.need_fold(q, if l.ssm != none then 1 else 0, w)?
+    out.kp = out.kp.with_rest(dev)?
     out.upload_ms = time.now_ms() - t0
     out
 
@@ -714,19 +971,21 @@ fn hyb_kernels(dev gpu.Device, m Model, qg int) Map[str, gpu.Pipeline] ! Fail
     for l in m.layers
         if s := l.ssm
             k = s.d_conv
-            if s.v2
+            if s.v2 or s.heads
                 p = s.d_state / 32
             else
                 q = s.d_state / 4
         if v := l.conv
             taps = v.l.max(2)
+    if d := m.quark
+        taps = hyb_quark_taps(d)
     mut ps := Map[str, gpu.Pipeline]()
     lib := dev.library("#define HY_QG {qg}\n#define HY_QK {if hyb_qk_odd(m) then 1 else 0}\n{hyb_msl(k, p, q, taps)}") else err
         return hyb_fail(err)
     for e in HYB_KERNELS
         ps[e] = lib.pipeline(dev, "hyb_{e}") else err
             return Fail(msg: "hyb_{e}: {err}")
-    if m.layers.any(|l| has_moe(l))
+    if m.metis != none or m.layers.any(|l| has_moe(l))
         plib := dev.library(HYB_PICK_MSL) else err
             return hyb_fail(err)
         ps["pick"] = plib.pipeline(dev, "hyb_pick") else err
@@ -761,6 +1020,7 @@ HYB_KERNELS := [
     "conv",
     "scan2",
     "scan1",
+    "rates",
     "bcrms",
     "dense",
     "gate",
@@ -806,16 +1066,31 @@ fn hyb_halves(dev gpu.Device, m Model, qs List[QLin]) gpu.Buffer ! Fail
 ## Mixer `s` on the device.
 fn hyb_ssm(dev gpu.Device, m Model, s Ssm, how KHow) HybSsm ! Fail
     ones := |n int| [1.0 for _i in 0..n]
+    hd := s.d_inner / s.rank.max(1)
+    # PLaMo 2's rows in the order of Mamba's: every head's inputs, then the gates; the time step's numbers, then B and C.
+    inp := if s.heads then [
+        q_rows(s.inp, (2 * h + 1) * hd, hd)
+        for h in 0..s.rank
+    ].concat([q_rows(s.inp, 2 * h * hd, hd) for h in 0..s.rank]) else [s.inp]
+    xp := if s.heads then [
+        q_rows(s.xproj, 2 * s.d_state, s.dt.cols),
+        q_rows(s.xproj, 0, 2 * s.d_state),
+    ] else [s.xproj]
     HybSsm(
         v2: s.v2,
+        heads: s.heads,
+        dr: if s.heads then s.dt.cols else s.rank,
         di: s.d_inner,
         ds: s.d_state,
         rank: s.rank,
         ng: s.n_group,
         ch: ssm_channels(s),
-        inp: kmat(dev, m, [s.inp], how)?,
+        inp: kmat(dev, m, inp, KHow(apart: how.apart and not s.heads, nv: how.nv))?,
         out: kmat(dev, m, [s.out], how)?,
-        xproj: if s.v2 then none else kmat(dev, m, [s.xproj], how)?,
+        xproj: if s.v2 then none else kmat(dev, m, xp, KHow(
+            apart: how.apart and not s.heads,
+            nv: how.nv,
+        ))?,
         dt: if s.v2 then none else hyb_halves(dev, m, [s.dt])?,
         cw: fbuf(dev, s.conv)?,
         cb: fbuf(dev, s.conv_b)?,
@@ -823,20 +1098,27 @@ fn hyb_ssm(dev gpu.Device, m Model, s Ssm, how KHow) HybSsm ! Fail
             dev,
             if s.v2 then s.dt_b elif s.dt.bias.is_empty() then [
                 0.0
-                for _i in 0..s.d_inner
+                for _i in 0..s.dt.rows
             ] else s.dt.bias,
         )?,
         a: fbuf(dev, s.a)?,
         d: fbuf(dev, s.d)?,
         bc: if s.bc_rms then fbuf(
             dev,
-            (if s.dt_norm.is_empty() then ones(s.rank) else s.dt_norm)
+            (if s.dt_norm.is_empty() then ones(if s.heads then s.dt.cols else s.rank) else s.dt_norm)
                 .concat(if s.b_norm.is_empty() then ones(s.d_state) else s.b_norm)
                 .concat(if s.c_norm.is_empty() then ones(s.d_state) else s.c_norm),
         )? else none,
         norm: if s.norm.is_empty() then none else fbuf(dev, s.norm)?,
         eps: if s.norm_eps > 0.0 then s.norm_eps else m.cfg.eps,
     )
+
+## Rows `r0` to `r0 + n - 1` of `q`, for `kmat`.
+fn q_rows(q QLin, r0 int, n int) QLin
+    mut out := q
+    out.woff = q.woff + r0 * kquant.row_bytes(kp_fmt(q.fmt), q.cols)
+    out.rows = n
+    out
 
 # ---- States ----
 
@@ -855,9 +1137,15 @@ fn HybDev.states(self) List[DevState]
     for li, l in self.layers.enumerate()
         if r := l.rec
             out.push(r)
+        if d := self.m01
+            if w := d.layers[li]
+                out.push(w.st)
         if d := self.q4
             if e := d.layers[li].ple
                 out.push(e.st)
+        if d := self.qk
+            if s := d.layers[li].st
+                out.push(s)
         if k := self.kv.at.get(li)
             out.push(k)
         if k := self.kv.at.get(self.layers.len() + li)
@@ -886,6 +1174,12 @@ fn HybDev.grow(self, n int, held int) str
             return err.msg
         self.kv.at[li] = DevState(gdn: false, s0: k, s1: v, per: s.per)
     if why := nonempty(self.q4_grow(n))
+        return why
+    if why := nonempty(self.dsa_grow(n))
+        return why
+    if why := nonempty(self.ds4_grow(n))
+        return why
+    if why := nonempty(self.mm3_grow(n))
         return why
     self.kv.maxn = n
     ""
@@ -928,6 +1222,16 @@ fn HybJobs.normed(mut self, j gpu.Job, both gpu.Job)
         return
     self.held = none
     self.add("add norm", [both])
+
+## The RMS norm by `w` of `nt` rows of `n` numbers in place.
+fn HybDev.rows_norm(self, x gpu.Buffer, w gpu.Buffer, n int, nt int) gpu.Job
+    gpu.Job(
+        p: self.ps["norm"],
+        bufs: [x, w, x],
+        consts: [n, fbits(self.eps), 1],
+        n: 256 * nt,
+        tg: 256,
+    )
 
 fn HybDev.each(self, name str, bufs List[gpu.Buffer], consts List[int], n int) gpu.Job
     gpu.Job(p: self.ps[name], bufs: bufs, consts: consts.concat([n]), n: n)
@@ -989,6 +1293,28 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
     if d := self.q4
         self.q4_layer(d, li, pos0, nt, mut js)
         return
+    if d := self.nemo
+        self.nemo_layer(d, li, pos0, nt, mut js)
+        return
+    if d := self.mh
+        self.mhc_layer(d, li, pos0, nt, mut js)
+        return
+    if d := self.m01
+        self.mm01_layer(d, li, pos0, nt, mut js)
+        return
+    if d := self.ola
+        self.ola_layer(d, li, pos0, nt, mut js)
+        return
+    if d := self.met
+        self.met_layer(d, li, pos0, nt, mut js)
+        return
+    if r := self.relay
+        self.relay_jobs(r, li, nt, mut js)
+    if h := self.hrm
+        self.hrm_jobs(h, li, nt, mut js)
+    if d := self.loops
+        if self.loop_layer(d, li, pos0, nt, mut js)
+            return
     l := self.layers[li]
     if w := l.rw
         self.norm_x(l.ln, w.lnb, nt, mut js)
@@ -1010,7 +1336,10 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
     # An MLP of its own has no states: its norm too sees the last ones only.
     mixes := l.ssm != none or l.conv != none or l.qkv != none or l.mla != none or l.gd != none
     if mixes
-        self.norm_in(l.ln, l.ex.ln1, nt, mut js)
+        if d := self.k3
+            self.k3_read(d, (li + d.block - 1) / d.block, d.ars[li], l.ln, 0, nt, mut js)
+        else
+            self.norm_in(l.ln, l.ex.ln1, nt, mut js)
     if e := l.moe
         if w := e.rn
             # Arctic's experts read the layer's input by a norm of their own.
@@ -1036,6 +1365,8 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
         if r := l.rec
             self.ssm_jobs(s, r, nt, m, mut js)
             if not both and m > 0
+                if p := l.post1
+                    js.add("norm", [self.post(self.y, p, m)])
                 js.hold(self.join(m))
     if cw := l.conv
         if r := l.rec
@@ -1058,23 +1389,31 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
                 )])
     elif qkv := l.qkv
         # Beside a scan the attention reads the same normed input, which `h` still holds.
+        if d := self.qk
+            self.quark_conv(d, li, nt, m, mut js)
         if k := self.kv.at.get(li)
             self.att_jobs(l, qkv, k, pos0, nt, li, mut js)
+            if r := l.res
+                if w := r.heads
+                    js.add("norm", [gpu.Job(
+                        p: self.ps["norm"],
+                        bufs: [self.o2, w, self.o2],
+                        consts: [self.hd, fbits(self.eps), l.nh],
+                        n: 256 * nt * l.nh,
+                        tg: 256,
+                    )])
+                if w := r.sub1
+                    js.add("norm", [self.rows_norm(self.o2, w, l.nh * self.hd, nt)])
             if g := l.agate
-                js.add("att gate", self.kp.prod(g, self.h, 0, self.gts, g.rows, nt, false, false))
-                self.biased(self.gts, l.ex.agate, g.rows, nt, mut js)
-                js.add("att gate", [self.each(
-                    "agate",
-                    [self.o2, self.gts],
-                    [self.gkind, l.nh * self.hd / g.rows],
-                    nt * l.nh * self.hd,
-                )])
+                self.agate_jobs(g, l, self.o2, l.nh * self.hd, nt, mut js)
     if g := l.gd
         if r := l.rec
             self.gdn_jobs(g, r, nt, mut js)
     if a := l.mla
-        if k := self.kv.at.get(li)
-            self.mla_jobs(a, l.rot, k, pos0, nt, mut js)
+        if k := self.kv.at.get(if a.src < 0 then li else a.src)
+            self.mla_jobs(a, l, li, pos0, nt, mut js)
+            if g := l.agate
+                self.agate_jobs(g, l, self.qb, a.nh * a.vd, nt, mut js)
     if m == 0
         return
     if o := l.o
@@ -1097,12 +1436,19 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
                 both,
                 false,
             ))
+            self.loras(l, LORA_O, 1, self.o2, self.y, self.dim, m, mut js)
         self.biased(self.y, l.ex.o, self.dim, m, mut js)
+        if d := self.qk
+            self.quark_blend(d, li, m, mut js)
         if p := l.post1
             js.add("norm", [self.post(self.y, p, m)])
-        js.hold(self.join(m))
+        if not (if d := self.k3 then self.k3_take(d, li, m, mut js) else false)
+            self.take(l, false, 1.0, m, mut js)
     if w := l.ln2
-        self.norm_in(w, l.ex.ln2, m, mut js)
+        if d := self.k3
+            self.k3_read(d, li / d.block + 1, d.frs[li], w, 0, m, mut js)
+        else
+            self.norm_in(w, l.ex.ln2, m, mut js)
     if e := l.moe
         if b := self.ex
             if e.rn != none
@@ -1114,16 +1460,24 @@ fn HybDev.layer_jobs(self, li int, pos0 int, nt int, m int, mut js HybJobs)
                 return
             # A norm of the sum of the experts and the shared one: the shared one's goes into `o2`, then to the experts'.
             self.moe_jobs(e, b, m, mut js, scale: l.ex.scale, keep: l.post2 != none)
-            if p := l.post2
-                if l.up != none
+            if l.post2 != none
+                if l.down != none
                     self.mlp_out(l, self.o2, m, mut js)
+                    if n := l.shn
+                        js.add("norm", [self.post(self.o2, n, m)])
                     js.add("add", [self.each("add", [self.y, self.o2], [fbits(1.0)], m * self.dim)])
-                js.add("norm", [self.post(self.y, p, m)])
-                js.hold(self.join(m))
+                self.post_mlp(l, m, mut js)
+                self.take(l, true, 1.0, m, mut js)
                 return
     self.mlp_jobs(l, m, mut js)
     if l.loop
         js.add("norm", [self.norm(self.x, 0, self.lnf, self.x, m)])
+
+## The `wide` numbers a token of the attention's output `x` times the gates `g` makes of the layer's input.
+fn HybDev.agate_jobs(self, g KMat, l HybLayer, x gpu.Buffer, wide int, nt int, mut js HybJobs)
+    js.add("att gate", self.kp.prod(g, self.h, 0, self.gts, g.rows, nt, false, false))
+    self.biased(self.gts, l.ex.agate, g.rows, nt, mut js)
+    js.add("att gate", [self.each("agate", [x, self.gts], [self.gkind, wide / g.rows], nt * wide)])
 
 ## The MLP of `nt` tokens whose normed inputs `h` holds, into the residual: SwiGLU, or without a gate the squares of a ReLU;
 ## nothing in a layer without one.
@@ -1131,9 +1485,8 @@ fn HybDev.mlp_jobs(self, l HybLayer, nt int, mut js HybJobs)
     if l.down == none
         return
     self.mlp_out(l, self.y, nt, mut js)
-    if p := l.post2
-        js.add("norm", [self.post(self.y, p, nt)])
-    self.join_by(l.ex.scale, nt, mut js)
+    self.post_mlp(l, nt, mut js)
+    self.take(l, true, l.ex.scale, nt, mut js)
 
 ## What the MLP adds, into `out`.
 fn HybDev.mlp_out(self, l HybLayer, out gpu.Buffer, nt int, mut js HybJobs)
@@ -1150,6 +1503,8 @@ fn HybDev.mlp_out(self, l HybLayer, out gpu.Buffer, nt int, mut js HybJobs)
     if gate := l.gate
         js.add("mlp gate", self.kp.prod(gate, self.h, 0, self.ga, up.rows, nt, false, false))
         js.add("mlp up", self.kp.prod(up, self.h, 0, self.up, up.rows, nt, false, false))
+        self.loras(l, LORA_GATE, 1, self.h, self.ga, up.rows, nt, mut js)
+        self.loras(l, LORA_UP, 1, self.h, self.up, up.rows, nt, mut js)
         self.biased(self.ga, l.ex.gate, up.rows, nt, mut js)
         self.biased(self.up, l.ex.up, up.rows, nt, mut js)
         js.add("swiglu", [
@@ -1179,8 +1534,12 @@ fn HybDev.mlp_out(self, l HybLayer, out gpu.Buffer, nt int, mut js HybJobs)
                     n,
                 ),
         ])
+    if r := l.res
+        if w := r.sub2
+            js.add("norm", [self.rows_norm(self.ga, w, up.rows, nt)])
     # Squares can pass half's range.
     js.add("mlp down", self.kp.prod(down, self.ga, 0, out, self.dim, nt, false, l.gate == none))
+    self.loras(l, LORA_DOWN, 1, self.ga, out, self.dim, nt, mut js)
     self.biased(out, l.ex.down, self.dim, nt, mut js)
     self.shared(l, out, nt, mut js)
 
@@ -1214,35 +1573,43 @@ fn HybDev.ssm_jobs(self, s HybSsm, st DevState, nt int, m int, mut js HybJobs)
     if s.v2
         js.add("scan", [gpu.Job(
             p: self.ps["scan2"],
-            bufs: [self.cv, self.rt, s.d, st.s1, out, self.raw],
-            consts: [s.di, s.ds, s.rank, s.ng, s.ch, nt].concat(gate),
+            bufs: [self.cv, self.rt, s.d, st.s1, out, self.raw, self.cv],
+            consts: [s.di, s.ds, s.rank, s.ng, s.ch, nt].concat(gate).concat([s.ch, s.di]),
             n: s.di / 4 * 32,
             tg: 128,
         )])
     else
-        w := s.rank + 2 * s.ds
+        w := s.dr + 2 * s.ds
         if xp := s.xproj
             js.add("ssm x", self.kp.prod(xp, self.cv, 0, self.xd, w, nt, false, false))
         if b := s.bc
-            js.add("bc norm", [self.each(
-                "bcrms",
-                [self.xd, b],
-                [s.rank, s.ds, fbits(self.eps)],
-                nt,
-            )])
+            js.add("bc norm", [self.each("bcrms", [self.xd, b], [s.dr, s.ds, fbits(self.eps)], nt)])
+        steps := if s.heads then s.rank else s.di
         if dt := s.dt
             js.add("ssm dt", [self.each(
                 "dense",
                 [dt, self.xd, self.dtw],
-                [s.di, s.rank, w],
-                nt * s.di,
+                [steps, s.dr, w],
+                nt * steps,
             )])
-        js.add("scan", [gpu.Job(
-            p: self.ps["scan1"],
-            bufs: [self.cv, self.xd, self.dtw, s.dtb, s.a, s.d, st.s1, out, self.raw],
-            consts: [s.di, s.rank, nt].concat(gate),
-            n: s.di,
-        )])
+        if s.heads
+            js.add("scan", [
+                self.each("rates", [self.dtw, s.dtb, s.a, self.rt], [s.rank], nt * s.rank),
+                gpu.Job(
+                    p: self.ps["scan2"],
+                    bufs: [self.cv, self.rt, s.d, st.s1, out, self.raw, self.xd],
+                    consts: [s.di, s.ds, s.rank, 1, s.di, nt].concat(gate).concat([w, s.dr]),
+                    n: s.di / 4 * 32,
+                    tg: 128,
+                ),
+            ])
+        else
+            js.add("scan", [gpu.Job(
+                p: self.ps["scan1"],
+                bufs: [self.cv, self.xd, self.dtw, s.dtb, s.a, s.d, st.s1, out, self.raw],
+                consts: [s.di, s.dr, nt].concat(gate),
+                n: s.di,
+            )])
     if w := s.norm
         js.add("gate", [gpu.Job(
             p: self.ps["gate"],
@@ -1273,9 +1640,36 @@ fn HybDev.att_jobs(
     li int,
     mut js HybJobs,
 )
-    rs := qkv.rows
+    # Mallard's keys and values follow the queries' rows later.
+    mut rs := qkv.rows + (if self.mal == none then 0 else 2 * l.nkv * self.hd)
+    if r := l.res
+        if v := r.val
+            # The values' input is its own.
+            rs += v.rows
+            js.add("att in", [self.each(
+                "blend",
+                [self.x0, self.h, self.mid],
+                [fbits(r.share)],
+                nt * self.dim,
+            )])
+            js.add("att in", self.kp.prod_at(
+                v,
+                self.mid,
+                0,
+                self.raw,
+                qkv.rows,
+                rs,
+                nt,
+                false,
+                false,
+            ))
     js.add("att in", self.kp.prod(qkv, self.h, 0, self.raw, rs, nt, false, false))
+    self.loras(l, LORA_Q, 3, self.h, self.raw, rs, nt, mut js)
+    if d := self.met
+        self.met_term(d, li, rs, nt, mut js)
     self.biased(self.raw, l.ex.qkv, rs, nt, mut js)
+    if d := self.qk
+        self.quark_values(d, li, rs, (l.nh + l.nkv) * self.hd, l.nkv, nt, mut js)
     if self.clamp > 0.0
         js.add("clamp", [self.each("clamp", [self.raw], [fbits(self.clamp)], nt * rs)])
     js.add("prep", [gpu.Job(
@@ -1304,6 +1698,17 @@ fn HybDev.att_jobs(
         n: nt * (l.nh + l.nkv) * self.hd,
         tg: self.hd,
     )])
+    if d := self.mal
+        if e := d.layers[li]
+            self.mal_keys(d, e, st, pos0, nt, mut js)
+    if r := l.res
+        if r.power != 0.0
+            js.add("prep", [self.each(
+                "qpow",
+                [self.qb],
+                [l.nh * self.hd, pos0, fbits(r.power), fbits(r.length)],
+                nt * l.nh * self.hd,
+            )])
     if w := self.attx
         if b := l.heads
             js.add("attn", [w.job(self.cfg, l, self.qb, st, self.o2, b, pos0, nt, self.att_scale)])
@@ -1321,6 +1726,30 @@ fn HybDev.att_jobs(
                 nt,
             ))
             return
+    if d := self.mm3
+        if w := d.layers[li]
+            if self.mm3_attn(d, w, li, st, pos0, nt, mut js)
+                return
+    if d := self.dsa
+        if w := d.layers[li]
+            if ix := self.kv.at.get(self.layers.len() + li)
+                if self.dsa_attn(
+                    d,
+                    w,
+                    st,
+                    ix,
+                    DsaShape(
+                        nh: self.nh,
+                        nkv: self.nkv,
+                        hd: self.hd,
+                        scale: self.att_scale,
+                        mag: fbits(1.0),
+                    ),
+                    pos0,
+                    nt,
+                    mut js,
+                )
+                    return
     if d := self.q4
         w := d.layers[li]
         if w.ratio > 0
@@ -1407,6 +1836,8 @@ fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
     mut js := HybJobs(js: [], ns: [])
     if e := self.emb
         js.add("norm", [self.norm_of(self.x, 0, e, self.embb, self.x, nt)])
+    if self.x0.size() > 4
+        js.add("copy", [self.each("blend", [self.x, self.x, self.x0], [0], nt * self.dim)])
     if z := self.zaya
         js.add("add", [self.zaya_res(z, self.x, z.in_s, z.zeros, z.in_b, nt)])
     if d := self.q4
@@ -1416,9 +1847,42 @@ fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
             consts: [self.dim, d.hc, nt * d.hc * self.dim],
             n: nt * d.hc * self.dim,
         )])
+    if d := self.met
+        self.met_start(d, nt, mut js)
+    if d := self.nemo
+        js.add("streams", [gpu.Job(
+            p: d.ps["spread"],
+            bufs: [d.ein, self.x],
+            consts: [self.dim, 3 * nt * self.dim],
+            n: 3 * nt * self.dim,
+        )])
+    if d := self.mh
+        js.add("streams", [gpu.Job(
+            p: d.ps["spread"],
+            bufs: [d.ein, self.x],
+            consts: [self.dim, d.hc * nt * self.dim],
+            n: d.hc * nt * self.dim,
+        )])
+        if r := self.raon
+            if n := r.nano
+                self.nano_start(r, n, d.ein, nt, mut js)
     # RWKV's channel mix reads the token before; ZAYA1's layers are its own.
-    cuts := self.mix == none and self.zaya == none and self.q4 == none and not self.beside
+    cuts := self.mix == none
+        and self.zaya == none
+        and self.q4 == none
+        and self.nemo == none
+        and self.mh == none
+        and self.loops == none
+        and self.k3 == none
+        and self.gsw == none
+        and self.m01 == none
+        and self.ola == none
+        and self.met == none
+        and not self.beside
+        and not self.skips()
     rest := if head then 1 else 0
+    if d := self.gsw
+        self.gsw_route(d, pos0, nt, mut js)
     if k := self.ink
         self.ink_layers(k, pos0, nt, mut js)
     for li in 0..(if self.ink == none then self.layers.len() else 0)
@@ -1431,6 +1895,25 @@ fn HybDev.jobs(self, pos0 int, nt int, head bool) HybJobs
             from = 4 * (nt - 1) * self.dim
         elif k := self.ink
             self.ink_read(k, nt, mut js)
+        elif d := self.met
+            self.met_out(d, nt, mut js)
+        elif self.ola != none
+            # The last state goes to the head as it is.
+            from = 4 * (nt - 1) * self.dim
+        elif d := self.nemo
+            js.add("streams", [self.nemo_read(d, d.head, self.lnf, self.h, nt - 1, 1)])
+        elif d := self.mh
+            self.mhc_out(d, nt, mut js)
+        elif d := self.k3
+            self.k3_read(
+                d,
+                (self.layers.len() + d.block - 1) / d.block,
+                d.out,
+                self.lnf,
+                nt - 1,
+                1,
+                mut js,
+            )
         elif nt == 1 or cuts
             self.norm_in(self.lnf, self.lnfb, 1, mut js)
         else
@@ -1475,6 +1958,23 @@ fn HybDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, hea
     mut pre := List[gpu.Job]()
     if d := self.q4
         self.q4_inputs(m, d, toks, xs)
+    elif d := self.nemo
+        d.ein.write_f32(xs)
+    elif d := self.met
+        d.ein.write_f32(xs)
+    elif d := self.mh
+        d.ein.write_f32(xs)
+        self.nano_inputs(m, toks)
+        if w := self.ds4
+            w.toks.write_i32(toks)
+        if e := self.eng
+            self.engram_inputs(m, e, toks, pos)
+    elif d := self.gsw
+        self.x.write_f32(self.gsw_inputs(m, d, toks, xs))
+    elif self.ola != none
+        ones := [ola_embed(m, t) for t in toks].flatten()
+        self.x.write_f32(ones)
+        self.h.write_f32(ones)
     elif r := self.xr
         pre.push(r.job(m.d, toks, self.dim, self.x))
     else
@@ -1483,20 +1983,16 @@ fn HybDev.run_tokens(self, m Model, toks List[int], xs List[float], pos int, hea
     if nt == 1 and head and not prof
         if own_step(self.dev, self.ahead, self.kv.maxn, pos, |p int| self.jobs(p, 1, true).js)?
             return self.tok.read_i32(1)[0]
+    if nt == 1 and head and not prof
+        if js := own_kept(self.ahead, self.kv.maxn, pos, |p int| self.jobs(p, 1, true).js)
+            own_run(self.dev, pre.concat(js), 1)?
+            return self.tok.read_i32(1)[0]
     mut all := self.jobs(pos, nt, head)
     all.before("rows", pre)
     if prof
         own_profile(self.dev, "hyb", all.js, all.ns, pos, nt)?
     else
-        # A step in a few command buffers, so the device starts while the rest are encoded; a pass in short ones, which leave
-        # the screen its turns.
-        n := 4 + nt / 32
-        k := all.js.len()
-        self.dev.run_chunks_with(
-            [all.js[i * k / n..(i + 1) * k / n] for i in 0..n],
-            if nt == 1 then gpu.ENC_SPIN else 0,
-        ) else err
-            return hyb_fail(err)
+        own_run(self.dev, all.js, nt)?
     if head then self.tok.read_i32(1)[0] else -1
 
 HYB_MSL := """
@@ -1767,6 +2263,89 @@ HYB_MSL := """
         for (int s = 0; s < used; s++) w[s] *= k;
     }
 
+    // a = an activation of the gate's product a times the up's u (ghyb_opts.ail has the kinds).
+    kernel void hyb_xglu(device float *a [[buffer(0)]], device const float *ub [[buffer(1)]], constant int &kind [[buffer(2)]],
+        constant int &limb [[buffer(3)]], constant int &lim2b [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        float x = a[i];
+        float u = ub[i];
+        float lim2 = as_type<float>(lim2b);
+        float lim = as_type<float>(limb);
+        float r = max(x, 0.0f);
+        float y = 0.0f;
+        if (kind == 0) y = hy_silu(x) * u;
+        else if (kind == 1 || kind == 2 || kind == 9 || kind == 12) \{
+            y = x > 10.0f ? x : 0.0f;
+            if (fabs(x) <= 10.0f)
+                y = 0.5f * x * (1.0f + (kind == 1 || kind == 12 ? tanh(0.7978845608f * (x + 0.044715f * x * x * x)) : hyb_erf(0.7071067812f * x)));
+            if (kind < 9) y *= u;
+        }
+        else if (kind == 3) y = r * r * u;
+        else if (kind == 4) y = r * u;
+        else if (kind == 5) \{ float g = min(x, 7.0f); y = g / (1.0f + exp(-1.702f * g)) * (clamp(u, -7.0f, 7.0f) + 1.0f); }
+        else if (kind == 6) y = hy_silu(min(x, lim)) * clamp(u, -lim, lim);
+        else if (kind == 7) y = min(hy_silu(x), lim) * clamp(u, -lim, lim);
+        else if (kind == 8) y = r * r;
+        else if (kind == 10) y = hy_silu(x);
+        else if (kind == 11) y = r;
+        else if (kind == 13) \{ float s = 16.0f * tanh(r / 16.0f); y = s * s; }
+        else if (kind == 14) y = lim * tanh(x / lim) / (1.0f + exp(-x)) * (lim2 > 0.0f ? lim2 * tanh(u / lim2) : u);
+        a[i] = y;
+    }
+
+    // A token's input x (dim numbers) for each of its used experts, times its weight where before.
+    kernel void hyb_slots(device const float *x [[buffer(0)]], device const float *wt [[buffer(1)]], device float *xs [[buffer(2)]],
+        constant int &dim [[buffer(3)]], constant int &used [[buffer(4)]], constant int &before [[buffer(5)]], constant int &n [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int s = int(i) / dim;
+        xs[i] = x[s / used * dim + int(i) % dim] * (before != 0 ? wt[s] : 1.0f);
+    }
+
+    // out = by * ids + off.
+    kernel void hyb_ids(device const int *ids [[buffer(0)]], device int *out [[buffer(1)]], constant int &by [[buffer(2)]],
+        constant int &off [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) out[i] = by * ids[i] + off;
+    }
+
+    // Each weight times its expert's scale.
+    kernel void hyb_wscale(device float *wt [[buffer(0)]], device const int *ids [[buffer(1)]], device const float *sc [[buffer(2)]],
+        constant int &n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) wt[i] *= sc[ids[i]];
+    }
+
+    // GroveMoE's chunk experts (`grove_adj`, moe.ail): of the best used logits of n, the chunk of each and its weight.
+    kernel void hyb_chunks(device const float *lg [[buffer(0)]], device int *ids [[buffer(1)]], device float *wt [[buffer(2)]],
+        constant int &n [[buffer(3)]], constant int &used [[buffer(4)]], constant int &group [[buffer(5)]],
+        constant int &scaleb [[buffer(6)]], constant int &nt [[buffer(7)]], uint t [[thread_position_in_grid]]) \{
+        if (int(t) >= nt) return;
+        device const float *l = lg + int(t) * n;
+        device int *id = ids + int(t) * used;
+        device float *w = wt + int(t) * used;
+        float top = l[0];
+        for (int e = 1; e < n; e++) top = max(top, l[e]);
+        float sum = 0.0f;
+        for (int e = 0; e < n; e++) sum += exp(l[e] - top);
+        float last = 0.0f;
+        int lid = -1;
+        float all = 0.0f;
+        for (int s = 0; s < used; s++) \{
+            // The best of the experts after the last one in the order of falling scores, the first of equals first.
+            int best = -1;
+            for (int e = 0; e < n; e++) \{
+                if (lid >= 0 && (l[e] > last || (l[e] == last && e <= lid))) continue;
+                if (best < 0 || l[e] > l[best]) best = e;
+            }
+            lid = best;
+            last = l[best];
+            id[s] = best / group;
+            w[s] = exp(l[best / group] - top) / sum;
+            all += w[s];
+        }
+        float k = as_type<float>(scaleb) / max(all, 6.103515625e-05f);
+        for (int s = 0; s < used; s++) w[s] *= k;
+    }
+
     // x times its gate, one for `per` numbers: kind 0 the sigmoid, 1 the softplus, 2 log2(1 + 2^g).
     kernel void hyb_agate(device float *x [[buffer(0)]], device const float *gt [[buffer(1)]], constant int &kind [[buffer(2)]],
         constant int &per [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
@@ -1857,11 +2436,13 @@ HYB_MSL := """
     }
 
     // Mamba-2's scan: a SIMD group four channels of a head, each lane HY_P of their state numbers in registers for all tokens. A
-    // token: S = S * decay + B * (x * dt); y = S . C + D * x. cv holds each token's x, then B and C of each group.
+    // token: S = S * decay + B * (x * dt); y = S . C + D * x. cv holds each token's x (C numbers a token), bc each group's B and C from
+    // number bo on (bs a token).
     kernel void hyb_scan2(device const float *cv [[buffer(0)]], device const float *rt [[buffer(1)]], device const float *D [[buffer(2)]],
-        device float *S [[buffer(3)]], device float *o [[buffer(4)]], device const float *z [[buffer(5)]], constant int &di [[buffer(6)]],
-        constant int &ds [[buffer(7)]], constant int &nh [[buffer(8)]], constant int &ng [[buffer(9)]], constant int &C [[buffer(10)]], constant int &nt [[buffer(11)]],
-        constant int &gated [[buffer(12)]], constant int &zs [[buffer(13)]], constant int &zo [[buffer(14)]], uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        device float *S [[buffer(3)]], device float *o [[buffer(4)]], device const float *z [[buffer(5)]], device const float *bc [[buffer(6)]],
+        constant int &di [[buffer(7)]], constant int &ds [[buffer(8)]], constant int &nh [[buffer(9)]], constant int &ng [[buffer(10)]],
+        constant int &C [[buffer(11)]], constant int &nt [[buffer(12)]], constant int &gated [[buffer(13)]], constant int &zs [[buffer(14)]],
+        constant int &zo [[buffer(15)]], constant int &bs [[buffer(16)]], constant int &bo [[buffer(17)]], uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
         int row = int(tid) / 32 * 4;
         if (row >= di) return;
         int h = row / (di / nh);
@@ -1872,7 +2453,7 @@ HYB_MSL := """
         float d = D[h];
         for (int tt = 0; tt < nt; tt++) \{
             device const float *c0 = cv + long(tt) * long(C);
-            device const float *bp = c0 + di + g * ds + int(lane);
+            device const float *bp = bc + long(tt) * long(bs) + long(bo + g * ds + int(lane));
             device const float *cp = bp + ng * ds;
             float4 x = float4(c0[row], c0[row + 1], c0[row + 2], c0[row + 3]);
             float4 xdt = x * rt[2 * tt * nh + h];
@@ -1906,6 +2487,17 @@ HYB_MSL := """
             S0[2 * ds + 32 * p] = s[p].z;
             S0[3 * ds + 32 * p] = s[p].w;
         }
+    }
+
+    // PLaMo 2's rates of each token and head as hyb_conv makes Mamba-2's, from the time steps before their bias.
+    kernel void hyb_rates(device const float *dtw [[buffer(0)]], device const float *dtb [[buffer(1)]], device const float *A [[buffer(2)]],
+        device float *rt [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int tt = int(i) / nh;
+        int h = int(i) % nh;
+        float sp = hy_softplus(dtw[i] + dtb[h]);
+        rt[2 * tt * nh + h] = sp;
+        rt[(2 * tt + 1) * nh + h] = exp(sp * A[h]);
     }
 
     // Mamba's scan: a thread a channel, its HY_Q * 4 state numbers in registers for all tokens. xd holds each token's time step
@@ -2089,8 +2681,8 @@ fn hyb_test_run(dev gpu.Device, js List[gpu.Job]) ! Fail
             ),
             gpu.Job(
                 p: ps["scan2"],
-                bufs: [cv, rt, fbuf(dev, d)?, state, o, rb],
-                consts: [di, ds, nh, 1, c, nt, 0, rs, 0],
+                bufs: [cv, rt, fbuf(dev, d)?, state, o, rb, cv],
+                consts: [di, ds, nh, 1, c, nt, 0, rs, 0, c, di],
                 n: di / 4 * 32,
                 tg: 128,
             ),

@@ -1,0 +1,890 @@
+use std.gpu
+
+# DeepSeek 4's attention (ds4.ail) on the plan of ghyb.ail: one key head that is its value too, a window of the newest keys, beside
+# them keys each pooled from a block of positions, all of those or the ones an indexer picks, and an output turned back and
+# multiplied a group at a time. The streams around it are ghyb_mhc.ail's, the experts ghyb_moe.ail's. DeepSeek 4.1's (ds41.ail) too, whose
+# layers share pooled keys and picks.
+
+## A compressor on the device (`Ds4Comp`).
+struct HybDs4Comp
+    kv KMat
+    ## None for blocks of one position.
+    gate KMat?
+    ape gpu.Buffer
+    norm gpu.Buffer
+    ## The numbers of a position's outputs: twice the key's where a block reads the one before it too.
+    cw int
+
+struct HybDs4Layer
+    qa KMat
+    qan gpu.Buffer
+    qb KMat
+    kv KMat
+    kvn gpu.Buffer
+    ## The output's groups.
+    oa List[KMat]
+    ob KMat
+    ratio int
+    comp HybDs4Comp?
+    iqb KMat?
+    ip KMat?
+    icomp HybDs4Comp?
+    sinks gpu.Buffer?
+    ## The layer whose pooled keys it reads; DeepSeek 4.1's may be one before it.
+    src int
+    ## DeepSeek 4.1's indexer key, which it makes of the pooled key, and that product's norm.
+    ik KMat? = none
+    ikn gpu.Buffer? = none
+
+struct HybDs4
+    ps Map[str, gpu.Pipeline]
+    layers List[HybDs4Layer]
+    inv_main gpu.Buffer
+    inv_comp gpu.Buffer
+    ## The same turned back.
+    back_main gpu.Buffer
+    back_comp gpu.Buffer
+    nh int
+    hd int
+    rd int
+    win int
+    nih int
+    ihd int
+    top int
+    wht int
+    ## Query heads the attention's kernel takes at once.
+    nq int
+    ## The ratio of the layers with an indexer, whose scores have room in `room`; 0 for none.
+    ratio int
+    ## A pass's query latents, queries, keys, compressor products and grouped outputs.
+    ql gpu.Buffer
+    q gpu.Buffer
+    k gpu.Buffer
+    cp gpu.Buffer
+    cg gpu.Buffer
+    oi gpu.Buffer
+    oa gpu.Buffer
+    ## The indexer's queries and head weights, and each token's picks.
+    iq gpu.Buffer
+    iw gpu.Buffer
+    sel gpu.Buffer
+    room ref HybQ4xRoom
+    ## The tokens of a pass, which a hash layer's experts go by.
+    toks gpu.Buffer
+    ## Whether a head of the query is normed.
+    qnorm bool
+    ## The layer that also keeps the `cblocks` best blocks of `cbs` pooled keys, which alone the indexers after it score; -1 for none.
+    ## The best score of each block, and whether it is kept.
+    cand int
+    cblocks int
+    cbs int
+    best ref HybQ4xRoom
+    kept ref HybQ4xRoom
+    ## Pooled keys before their turn, and the indexer's keys of them.
+    pk gpu.Buffer
+    pi gpu.Buffer
+
+## Whether the heads of layer `l` are the plan's own, not DeepSeek 4's.
+fn hyb_heads(m Model, l Layer) bool
+    hyb_att(l) and (not has_ds4(m) or has_mla(l))
+
+fn has_ds4(m Model) bool
+    m.ds4 != none or m.ds41 != none or m.ern != none
+
+## DeepSeek 4's numbers of `m`, 4.1's and ERNIE 5.5's too, whose latent layers have a ratio of -1; none for another model.
+fn ds4_of(m Model) Ds4?
+    if d := m.ds4
+        return d
+    if er := m.ern
+        mut one := none
+        for o in er.hca
+            if dl := o
+                one = dl
+        if dl := one
+            mut other := dl
+            other.ratio = -1
+            mut d := er.d4
+            d.layers = [o else other for o in er.hca]
+            return d
+        return none
+    d := m.ds41 else return none
+    Ds4(
+        layers: [
+            Ds4Layer(
+                qa: l.qa,
+                qan: l.qan,
+                qb: l.qb,
+                kv: l.kv,
+                kvn: l.kvn,
+                oa: l.oa,
+                oa_dt: l.oa_dt,
+                ob: l.ob,
+                ratio: l.ratio,
+                comp: none,
+                iqb: l.iqb,
+                ip: l.ip,
+                icomp: none,
+                tid: [],
+            )
+            for l in d.layers
+        ],
+        hc: d.hc,
+        inv_main: d.inv_main,
+        inv_comp: d.inv_comp,
+        rd: d.rd,
+        hd: m.cfg.hd,
+        win: d.win,
+        groups: d.groups,
+        orank: d.orank,
+        nih: d.nih,
+        ihd: d.ihd,
+        top: d.top,
+        wht: 0,
+    )
+
+## Why the plan cannot run DeepSeek 4's attention `d`, or "".
+fn hyb_ds4_why(m Model, d Ds4) str
+    nh := m.cfg.n_heads
+    if v := m.ds41
+        # Where the kept blocks hold as many keys as are picked, no pick is ever short.
+        if v.cand >= 0 and (v.cblocks - 1) * v.cbs + 1 < v.top
+            return "{v.cblocks} blocks of {v.cbs} keys for {v.top} picks"
+        if v.cand >= 0
+            and v.layers[v.cand..].any(|l| l.iqb != none and l.ratio != v.layers[v.cand].ratio)
+            return "kept blocks of keys of several ratios"
+        if v.layers.any(|l| ds41_mats(l).any(|q| not q.bias.is_empty()))
+            return "a matrix has a bias"
+    if d.hd % 32 != 0 or d.hd > 256 or d.rd > d.hd or d.rd % 2 != 0
+        return "heads of {d.hd} that turn {d.rd}"
+    if nh * d.hd % d.groups != 0 or nh * d.hd / d.groups % 64 != 0
+        return "an output of {d.groups} groups"
+    for dl in d.layers
+        if hyb_ds4_mats(d, dl).any(|q| not q.bias.is_empty())
+            return "a matrix has a bias"
+        if dl.iqb != none
+            and (d.ihd % 32 != 0 or d.ihd > 256 or d.nih > 64 or d.top > 8192 or d.wht > d.ihd or d.rd > d.ihd)
+            return "{d.nih} indexer heads of {d.ihd} that pick {d.top}"
+    ""
+
+## The matrices of `dl` that run as single products.
+fn hyb_ds4_mats(d Ds4, dl Ds4Layer) List[QLin]
+    mut qs := [dl.qa, dl.qb, dl.kv, glin_rows(dl.oa, dl.oa_dt, 0, d.orank), dl.ob]
+    for o in [dl.comp, dl.icomp]
+        if c := o
+            qs.extend([c.kv, c.gate])
+    if q := dl.iqb
+        qs.push(q)
+    if q := dl.ip
+        qs.push(q)
+    qs
+
+## DeepSeek 4.1's own matrices of layer `l`.
+fn ds41_mats(l Ds41Layer) List[QLin]
+    mut qs := List[QLin]()
+    for o in [l.ckv, l.cg, l.ik]
+        if q := o
+            qs.push(q)
+    qs
+
+## Every matrix of DeepSeek 4's or 4.1's attention.
+fn hyb_ds4_all(m Model) List[QLin]
+    d := ds4_of(m) else return []
+    mut qs := [q for l in d.layers for q in hyb_ds4_mats(d, l)]
+    if v := m.ds41
+        for l in v.layers
+            qs.extend(ds41_mats(l))
+    qs
+
+fn hyb_ds4_comp(dev gpu.Device, m Model, c0 Ds4Comp?, how KHow) HybDs4Comp? ! Fail
+    c := c0 else return none
+    HybDs4Comp(
+        kv: kmat(dev, m, [c.kv], how)?,
+        gate: kmat(dev, m, [c.gate], how)?,
+        ape: fbuf(dev, c.ape)?,
+        norm: fbuf(dev, c.norm)?,
+        cw: c.kv.rows,
+    )
+
+fn hyb_ds41_comp(dev gpu.Device, m Model, l Ds41Layer, how KHow) HybDs4Comp? ! Fail
+    kv := l.ckv else return none
+    HybDs4Comp(
+        kv: kmat(dev, m, [kv], how)?,
+        gate: if q := l.cg then kmat(dev, m, [q], how)? else none,
+        ape: fbuf(dev, [0.0 for _i in 0..l.ratio * kv.rows])?,
+        norm: fbuf(dev, l.cn)?,
+        cw: kv.rows,
+    )
+
+## DeepSeek 4's parts for passes of `tm` tokens and `maxn` positions, its caches into `kv`; none for another model.
+fn hyb_ds4(dev gpu.Device, m Model, how KHow, kv ref HybKv, tm int, maxn int) HybDs4? ! Fail
+    d := ds4_of(m) else return none
+    nh := m.cfg.n_heads
+    n := m.layers.len()
+    mut ls := List[HybDs4Layer]()
+    mut ratio := 0
+    for li, dl in d.layers.enumerate()
+        if dl.ratio < 0
+            # Nothing reads a latent layer's.
+            if l := ls.first()
+                ls.push(l)
+                continue
+        mut comp := hyb_ds4_comp(dev, m, dl.comp, how)?
+        mut src := li
+        mut ik := none
+        mut ikn := none
+        if v := m.ds41
+            l := v.layers[li]
+            comp = hyb_ds41_comp(dev, m, l, how)?
+            src = l.src
+            if q := l.ik
+                ik = kmat(dev, m, [q], how)?
+                ikn = fbuf(dev, l.ikn)?
+        ls.push(HybDs4Layer(
+            qa: kmat(dev, m, [dl.qa], how)?,
+            qan: fbuf(dev, dl.qan)?,
+            qb: kmat(dev, m, [dl.qb], how)?,
+            kv: kmat(dev, m, [dl.kv], how)?,
+            kvn: fbuf(dev, dl.kvn)?,
+            oa: hyb_ds4_groups(dev, m, d, dl, how)?,
+            ob: kmat(dev, m, [dl.ob], how)?,
+            ratio: dl.ratio,
+            comp: comp,
+            iqb: if q := dl.iqb then kmat(dev, m, [q], how)? else none,
+            ip: if q := dl.ip then kmat(dev, m, [q], how)? else none,
+            icomp: hyb_ds4_comp(dev, m, dl.icomp, how)?,
+            sinks: hyb_floats(dev, m.layers[li].sinks)?,
+            src: src,
+            ik: ik,
+            ikn: ikn,
+        ))
+        # The keys and, in the values' place, the blocks' keys; then each compressor's outputs and gates, and the indexer's keys.
+        if dl.ratio < 0
+            continue
+        kv.at[li] = hyb_ds4_state(dev, 2 * d.hd, maxn)?
+        if c := comp
+            kv.at[n + li] = hyb_ds4_state(dev, 4 * c.cw, maxn)?
+        if ik != none
+            # A block may be one position.
+            kv.at[3 * n + li] = hyb_ds4_state(dev, 4 * d.ihd, maxn)?
+        if dl.iqb != none
+            ratio = if ratio == 0 then dl.ratio else ratio.min(dl.ratio)
+        if c := dl.icomp
+            kv.at[2 * n + li] = hyb_ds4_state(dev, 4 * c.kv.rows, maxn)?
+            kv.at[3 * n + li] = hyb_ds4_state(dev, 4 * d.ihd, maxn)?
+    nq := q4_lanes(nh, d.hd)
+    mut ps := Map[str, gpu.Pipeline]()
+    lib := dev.library("{q4_defs(nq, d.hd, 1)}{HYB_DS4_MSL}") else err
+        return hyb_fail(err)
+    for e in ["head", "put", "block", "attn", "split", "hash", "best", "kept", "mask"]
+        ps[e] = lib.pipeline(dev, "ds4_{e}") else err
+            return Fail(msg: "ds4_{e}: {err}")
+    # The indexer's keys are in single precision (`dsa_single`).
+    klib := dev.library("#define DS4_K float\n{q4_defs(nq, d.hd, 1)}{HYB_DS4_MSL}") else err
+        return hyb_fail(err)
+    for e in ["head", "block"]
+        ps["i{e}"] = klib.pipeline(dev, "ds4_{e}") else err
+            return Fail(msg: "ds4_{e}: {err}")
+    ilib := dev.library("#define DS_K float\n#define DS_P {(d.ihd / 32).max(1)}\n{HYB_DSA_MSL}") else err
+        return hyb_fail(err)
+    for e in ["score", "pick", "turn", "wht"]
+        ps[e] = ilib.pipeline(dev, "dsa_{e}") else err
+            return Fail(msg: "dsa_{e}: {err}")
+    wide := 2 * d.hd.max(d.ihd)
+    v := m.ds41
+    cand := if k := v then k.cand else -1
+    cbs := if k := v then k.cbs.max(1) else 1
+    blocks := if cand >= 0 then tm * (maxn / ratio.max(1) / cbs + 1) else 1
+    HybDs4(
+        ps: ps,
+        layers: ls,
+        inv_main: fbuf(dev, d.inv_main)?,
+        inv_comp: fbuf(dev, d.inv_comp)?,
+        back_main: fbuf(dev, [-v for v in d.inv_main])?,
+        back_comp: fbuf(dev, [-v for v in d.inv_comp])?,
+        nh: nh,
+        hd: d.hd,
+        rd: d.rd,
+        win: d.win,
+        nih: d.nih,
+        ihd: d.ihd,
+        top: d.top,
+        wht: d.wht,
+        nq: nq,
+        ratio: ratio,
+        ql: hyb_zeros(dev, tm * d.layers.fold(1, |s, l| s.max(l.qa.rows)))?,
+        q: hyb_zeros(dev, tm * nh * d.hd)?,
+        k: hyb_zeros(dev, tm * d.hd)?,
+        cp: hyb_zeros(dev, tm * wide)?,
+        cg: hyb_zeros(dev, tm * wide)?,
+        oi: hyb_zeros(dev, tm * nh * d.hd)?,
+        oa: hyb_zeros(dev, tm * d.groups * d.orank)?,
+        iq: hyb_zeros(dev, tm * d.nih * d.ihd)?,
+        iw: hyb_zeros(dev, tm * d.nih)?,
+        sel: hyb_zeros(dev, tm * d.top)?,
+        room: ref HybQ4xRoom(sc: hyb_zeros(dev, if ratio > 0 then tm * (maxn / ratio + 1) else 1)?),
+        toks: hyb_zeros(dev, tm)?,
+        qnorm: v == none,
+        cand: cand,
+        cblocks: if k := v then k.cblocks else 0,
+        cbs: cbs,
+        best: ref HybQ4xRoom(sc: hyb_zeros(dev, blocks)?),
+        kept: ref HybQ4xRoom(sc: hyb_zeros(dev, blocks)?),
+        pk: hyb_zeros(dev, if v == none then 1 else (tm + 1) * d.hd)?,
+        pi: hyb_zeros(dev, if v == none then 1 else (tm + 1) * d.ihd)?,
+    )
+
+fn hyb_ds4_groups(dev gpu.Device, m Model, d Ds4, dl Ds4Layer, how KHow) List[KMat] ! Fail
+    mut out := List[KMat]()
+    for g in 0..d.groups
+        out.push(kmat(dev, m, [glin_rows(dl.oa, dl.oa_dt, g * d.orank, (g + 1) * d.orank)], how)?)
+    out
+
+## The numbers `xs` on the device; none for none.
+fn hyb_ints(dev gpu.Device, xs List[int]) gpu.Buffer? ! Fail
+    if xs.is_empty()
+        return none
+    b := hyb_zeros(dev, xs.len())?
+    b.write_i32(xs)
+    b
+
+fn hyb_ds4_state(dev gpu.Device, per int, maxn int) DevState ! Fail
+    DevState(
+        gdn: false,
+        s0: hyb_zeros(dev, maxn * per / 4)?,
+        s1: hyb_zeros(dev, maxn * per / 4)?,
+        per: per,
+    )
+
+## Room for the scores of `n` positions; what went wrong, or "".
+fn HybDev.ds4_grow(self, n int) str
+    d := self.ds4 else return ""
+    if d.ratio == 0
+        return ""
+    sc := self.dev.buffer(4 * self.tmax * (n / d.ratio + 1)) else err
+        return "{err}"
+    d.room.sc.release()
+    d.room.sc = sc
+    if d.cand >= 0
+        for o in [d.best, d.kept]
+            b := self.dev.buffer(4 * self.tmax * (n / d.ratio / d.cbs + 1)) else err
+                return "{err}"
+            o.sc.release()
+            o.sc = b
+    ""
+
+# ---- Jobs ----
+
+## Each head of `w` numbers of `x`, a token's `nh`, RMS-normed by `norm` (0: without a weight, 1: with `n`, 2: not at all) and its last
+## `rd` turned by its token's position; with `to` to that cache, the indexer's (`index`) in single precision and the attention's in half, else in place. `step`: the rows are `k` blocks of so
+## many positions from that of `pos0` on, each turned by its first.
+fn HybDev.ds4_head(
+    self,
+    d HybDs4,
+    x gpu.Buffer,
+    w int,
+    norm int,
+    n gpu.Buffer,
+    inv gpu.Buffer,
+    to gpu.Buffer?,
+    nh int,
+    step int,
+    pos0 int,
+    k int,
+    index bool = false,
+) gpu.Job
+    gpu.Job(
+        p: d.ps[(if index then "ihead" else "head")],
+        bufs: [x, n, inv, to else self.ones],
+        consts: [w, nh, d.rd, norm, if to == none then 0 else 1, fbits(self.eps), step, pos0],
+        n: k * nh * w,
+        tg: w,
+    )
+
+## The blocks of `r` positions that `nt` tokens touch at most.
+fn ds4_blocks_of(nt int, r int) int
+    if nt == 1 or r == 1 then nt else nt / r + 1
+
+## The compressor `c` of `w` numbers a key: the products of `nt` tokens join its history `st`, and the keys of the blocks of `r`
+## positions they complete go to `to`, mixed by Walsh-Hadamard blocks of `wht`; without `to` to `pk`, as the norm leaves them.
+fn HybDev.ds4_blocks(
+    self,
+    d HybDs4,
+    c HybDs4Comp,
+    st DevState,
+    to gpu.Buffer?,
+    w int,
+    wht int,
+    r int,
+    pos0 int,
+    nt int,
+    mut js HybJobs,
+    index bool = false,
+)
+    js.add("blocks", self.kp.prod(c.kv, self.h, 0, d.cp, c.cw, nt, false, false))
+    if g := c.gate
+        js.add("blocks", self.kp.prod(g, self.h, 0, d.cg, c.cw, nt, false, false))
+    js.add("blocks", [gpu.Job(
+        p: d.ps["put"],
+        bufs: [d.cp, d.cg, st.s0, st.s1],
+        consts: [pos0, c.cw, if c.gate == none then 0 else 1, nt * c.cw],
+        n: nt * c.cw,
+    )])
+    js.add("blocks", [gpu.Job(
+        p: d.ps[(if index then "iblock" else "block")],
+        bufs: [st.s0, st.s1, c.ape, c.norm, d.inv_comp, to else self.ones, d.pk],
+        consts: [w, c.cw, r, d.rd, wht, if to == none then 1 else 0, fbits(self.eps), pos0, nt],
+        n: ds4_blocks_of(nt, r) * w,
+        tg: w,
+    )])
+
+## The attention of `nt` tokens whose normed inputs `h` holds, its output in `y`.
+fn HybDev.ds4_att(self, d HybDs4, li int, pos0 int, nt int, mut js HybJobs)
+    w := d.layers[li]
+    n := self.layers.len()
+    st := self.kv.at.get(li) else return
+    r := w.ratio
+    inv := if r > 0 then d.inv_comp else d.inv_main
+    js.add("att in", self.kp.prod(w.qa, self.h, 0, d.ql, w.qa.rows, nt, false, false))
+    js.add("att in", self.kp.prod(w.kv, self.h, 0, d.k, d.hd, nt, false, false))
+    js.add("att in", [gpu.Job(
+        p: self.ps["norm"],
+        bufs: [d.ql, w.qan, d.ql],
+        consts: [w.qa.rows, fbits(self.eps), 1],
+        n: 256 * nt,
+        tg: 256,
+    )])
+    self.ern_gate(li, d.ql, nt, mut js)
+    js.add("att in", self.kp.prod(w.qb, d.ql, 0, d.q, d.nh * d.hd, nt, false, false))
+    js.add("prep", [
+        self.ds4_head(
+            d,
+            d.q,
+            d.hd,
+            if d.qnorm then 0 else 2,
+            self.ones,
+            inv,
+            none,
+            d.nh,
+            1,
+            pos0,
+            nt,
+        ),
+        self.ds4_head(d, d.k, d.hd, 1, w.kvn, inv, st.s0, 1, 1, pos0, nt),
+    ])
+    if c := w.comp
+        if h := self.kv.at.get(n + li)
+            self.ds4_blocks(
+                d,
+                c,
+                h,
+                if w.ik == none then st.s1 else none,
+                d.hd,
+                0,
+                r,
+                pos0,
+                nt,
+                mut js,
+            )
+    if q := w.ik
+        if kn := w.ikn
+            if ix := self.kv.at.get(3 * n + li)
+                k := ds4_blocks_of(nt, r)
+                js.add("blocks", self.kp.prod(q, d.pk, 0, d.pi, d.ihd, k, false, false))
+                js.add("blocks", [
+                    self.ds4_head(d, d.pk, d.hd, 2, self.ones, inv, st.s1, 1, r, pos0, k),
+                    self.ds4_head(d, d.pi, d.ihd, 1, kn, inv, ix.s0, 1, r, pos0, k, index: true),
+                ])
+    picks := r > 0 and (w.icomp != none or not d.qnorm)
+    bs := self.kv.at.get(w.src.max(0)) else st
+    if c := w.icomp
+        if h := self.kv.at.get(2 * n + li)
+            if ix := self.kv.at.get(3 * n + li)
+                self.ds4_blocks(d, c, h, ix.s0, d.ihd, d.wht, r, pos0, nt, mut js, index: true)
+    if w.iqb != none
+        if ix := self.kv.at.get(3 * n + w.src)
+            self.ds4_picks(d, w, ix, li, pos0, nt, mut js)
+    js.add("attn", [gpu.Job(
+        p: d.ps["attn"],
+        bufs: [d.q, st.s0, bs.s1, d.sel, w.sinks else self.ones, self.o2],
+        consts: [
+            pos0,
+            d.nh,
+            d.hd,
+            d.win,
+            r,
+            if picks then d.top else 0,
+            if w.sinks == none then 0 else 1,
+            fbits(1.0 / d.hd.to_float().sqrt()),
+        ],
+        n: nt * d.nh / d.nq * 32 * GEM_ATT,
+        tg: 32 * GEM_ATT,
+    )])
+    back := nt * d.nh * d.rd / 2
+    js.add("att out", [gpu.Job(
+        p: d.ps["turn"],
+        bufs: [self.o2, if r > 0 then d.back_comp else d.back_main],
+        consts: [d.hd, d.nh, d.rd, d.hd - d.rd, 0, fbits(1.0), pos0, back],
+        n: back,
+    )])
+    # A group's part of every token side by side, as a product reads them.
+    ng := w.oa.len()
+    gd := d.nh * d.hd / ng
+    mut x := self.o2
+    if e := self.ern
+        js.add("att out", [self.ern_mix(e, li, x, d.nh, d.hd, nt)])
+        x = e.t
+    if nt > 1
+        js.add("att out", [gpu.Job(
+            p: d.ps["split"],
+            bufs: [x, d.oi],
+            consts: [gd, ng, nt, nt * ng * gd],
+            n: nt * ng * gd,
+        )])
+        x = d.oi
+    rank := w.oa[0].rows
+    mut outs := List[gpu.Job]()
+    for g, o in w.oa.enumerate()
+        outs.extend(self.kp.prod_at(
+            o,
+            x,
+            4 * g * nt * gd,
+            d.oa,
+            g * rank,
+            ng * rank,
+            nt,
+            false,
+            false,
+        ))
+    js.add("att out", outs)
+    if e := self.ern
+        js.add("att gate", [self.ern_gated(e, d.oa, d.oa, nt * ng * rank)])
+    js.add("att out", self.kp.prod(w.ob, d.oa, 0, self.y, self.dim, nt, false, false))
+
+## The blocks that the indexer of `w` picks for each of `nt` tokens, whose keys `ix` holds.
+fn HybDev.ds4_picks(
+    self,
+    d HybDs4,
+    w HybDs4Layer,
+    ix DevState,
+    li int,
+    pos0 int,
+    nt int,
+    mut js HybJobs,
+)
+    qb := w.iqb else return
+    pj := w.ip else return
+    js.add("index query", self.kp.prod(qb, d.ql, 0, d.iq, d.nih * d.ihd, nt, false, false))
+    js.add("index query", self.kp.prod(pj, self.h, 0, d.iw, d.nih, nt, false, false))
+    js.add("index query", [gpu.Job(
+        p: d.ps["turn"],
+        bufs: [d.iq, d.inv_comp],
+        consts: [d.ihd, d.nih, d.rd, d.ihd - d.rd, 0, fbits(1.0), pos0, nt * d.nih * d.rd / 2],
+        n: nt * d.nih * d.rd / 2,
+    )])
+    if d.wht > 0
+        k := nt * d.nih * d.ihd / d.wht
+        js.add("index query", [gpu.Job(p: d.ps["wht"], bufs: [d.iq], consts: [d.wht, k], n: k)])
+    nb := (if nt > 1 then pos0 + nt else self.kv.maxn) / w.ratio
+    if nb == 0
+        return
+    js.add("index score", [gpu.Job(
+        p: d.ps["score"],
+        bufs: [d.iq, d.iw, ix.s0, d.room.sc],
+        consts: [pos0, d.ihd, d.nih, nb, d.top, w.ratio],
+        n: nt * nb * 32,
+        tg: 32,
+    )])
+    if d.cand >= 0 and li >= d.cand
+        # The blocks of keys that the indexers from this one on may pick from.
+        k := (nb + d.cbs - 1) / d.cbs
+        c := [pos0, nb, k, d.top, w.ratio, d.cbs, d.cblocks]
+        if li == d.cand
+            js.add("index blocks", [
+                gpu.Job(
+                    p: d.ps["best"],
+                    bufs: [d.room.sc, d.best.sc],
+                    consts: c.concat([nt * k]),
+                    n: nt * k,
+                ),
+                gpu.Job(
+                    p: d.ps["kept"],
+                    bufs: [d.best.sc, d.kept.sc],
+                    consts: c.concat([nt * k]),
+                    n: nt * k,
+                ),
+            ])
+        else
+            js.add("index blocks", [gpu.Job(
+                p: d.ps["mask"],
+                bufs: [d.kept.sc, d.room.sc],
+                consts: c.concat([nt * nb]),
+                n: nt * nb,
+            )])
+    js.add("index pick", [gpu.Job(
+        p: d.ps["pick"],
+        bufs: [d.room.sc, d.sel],
+        consts: [pos0, nb, d.top, w.ratio],
+        n: nt * 256,
+        tg: 256,
+    )])
+
+## The experts of a hash layer: those `tid` names for each token, by the router's `sqrt(softplus)` of them.
+fn HybDev.ds4_hash(self, d HybDs4, w HybMoe, tid gpu.Buffer, b HybExperts, nt int) gpu.Job
+    e := w.shape
+    gpu.Job(
+        p: d.ps["hash"],
+        bufs: [b.lg, tid, d.toks, b.ids, b.wt],
+        consts: [e.n, e.used, if e.norm then 1 else 0, fbits(e.scale), nt],
+        n: nt,
+    )
+
+HYB_DS4_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // What ds4_head and ds4_block keep keys in.
+    #ifndef DS4_K
+    #define DS4_K half
+    #endif
+
+    // A head of w numbers in place (or kept in kc): over its root mean square (not where normed is 2), times n where that
+    // is 1, and its last rd turned in pairs by its token's position, or its block's first of step. A threadgroup of w threads a head.
+    kernel void ds4_head(device float *x [[buffer(0)]], device const float *n [[buffer(1)]], device const float *inv [[buffer(2)]],
+        device DS4_K *kc [[buffer(3)]], constant int &w [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &rd [[buffer(6)]],
+        constant int &normed [[buffer(7)]], constant int &put [[buffer(8)]], constant int &epsb [[buffer(9)]], constant int &step [[buffer(10)]],
+        constant int &pos0 [[buffer(11)]],
+        uint t0 [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int t = int(t0);
+        device float *v = x + long(g) * long(w);
+        int row = pos0 / step + int(g) / nh;
+        sh[sg] = simd_sum(v[t] * v[t]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s = 0.0f;
+        for (int i = 0; i < w / 32; i++) s += sh[i];
+        float k = normed == 2 ? 1.0f : rsqrt(s / float(w) + as_type<float>(epsb));
+        float y = v[t] * k * (normed == 1 ? n[t] : 1.0f);
+        int p = t - (w - rd);
+        if (p >= 0) \{
+            int o = (p % 2 == 0) ? t + 1 : t - 1;
+            float z = v[o] * k * (normed == 1 ? n[o] : 1.0f);
+            float an = float(row * step) * inv[p / 2];
+            y = p % 2 == 0 ? y * cos(an) - z * sin(an) : y * cos(an) + z * sin(an);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        if (put != 0) kc[long(row) * long(w) + long(t)] = DS4_K(y); else v[t] = y;
+    }
+
+    // A pass's compressor outputs and gates into their histories.
+    kernel void ds4_put(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *ha [[buffer(2)]],
+        device float *hb [[buffer(3)]], constant int &pos0 [[buffer(4)]], constant int &w [[buffer(5)]], constant int &gated [[buffer(6)]],
+        constant int &n [[buffer(7)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        long at = long(pos0) * long(w) + long(i);
+        ha[at] = a[i];
+        if (gated != 0) hb[at] = b[i];
+    }
+
+    // The key of w numbers of each block of r positions that the nt tokens complete: number by number the sum of its members' outputs
+    // by the softmax of their gates plus the place's shift, RMS-normed by nw, its last rd turned at the block's first position, then
+    // the Walsh-Hadamard transform of every wht numbers. Where the outputs are twice as wide (cw) the block before gives its first
+    // halves too, and the block's own members their second ones. plain: the norm's numbers go to raw instead. w threads a block.
+    kernel void ds4_block(device const float *ha [[buffer(0)]], device const float *hb [[buffer(1)]], device const float *ape [[buffer(2)]],
+        device const float *nw [[buffer(3)]], device const float *inv [[buffer(4)]], device DS4_K *out [[buffer(5)]], device float *raw [[buffer(6)]],
+        constant int &w [[buffer(7)]], constant int &cw [[buffer(8)]], constant int &r [[buffer(9)]], constant int &rd [[buffer(10)]],
+        constant int &wht [[buffer(11)]], constant int &plain [[buffer(12)]], constant int &epsb [[buffer(13)]], constant int &pos0 [[buffer(14)]],
+        constant int &nt [[buffer(15)]],
+        uint t0 [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        threadgroup float tv[256];
+        int f = int(t0);
+        int j = pos0 / r + int(g);
+        if ((j + 1) * r > pos0 + nt) return;
+        bool two = cw > w;
+        int p0 = two && j > 0 ? (j - 1) * r : j * r;
+        float top = -1e30f;
+        for (int p = p0; p < (j + 1) * r; p++) \{
+            int c = two && p >= j * r ? w + f : f;
+            top = max(top, hb[long(p) * long(cw) + long(c)] + ape[p % r * cw + c]);
+        }
+        float all = 0.0f;
+        float s = 0.0f;
+        for (int p = p0; p < (j + 1) * r; p++) \{
+            int c = two && p >= j * r ? w + f : f;
+            float e = exp(hb[long(p) * long(cw) + long(c)] + ape[p % r * cw + c] - top);
+            all += e;
+            s += e * ha[long(p) * long(cw) + long(c)];
+        }
+        float v = s / all;
+        sh[sg] = simd_sum(v * v);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int i = 0; i < w / 32; i++) a += sh[i];
+        v *= rsqrt(a / float(w) + as_type<float>(epsb)) * nw[f];
+        if (plain != 0) \{
+            raw[long(g) * long(w) + long(f)] = v;
+            return;
+        }
+        tv[f] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int p = f - (w - rd);
+        if (p >= 0) \{
+            float z = tv[p % 2 == 0 ? f + 1 : f - 1];
+            float an = float(j * r) * inv[p / 2];
+            v = p % 2 == 0 ? v * cos(an) - z * sin(an) : v * cos(an) + z * sin(an);
+        }
+        for (int b = 1; b < wht; b *= 2) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tv[f] = v;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            v = (f & b) == 0 ? v + tv[f + b] : tv[f - b] - v;
+        }
+        if (wht > 0) v *= rsqrt(float(wht));
+        out[long(j) * long(w) + long(f)] = DS4_K(v);
+    }
+
+    // GA_NQ heads of each of a pass's tokens over the last win keys kc, and where r is not 0 over the whole blocks' keys bc: all of
+    // them, or the top that sel names. A key is its value; a sink is one more score without one. As `q4_attn` (ghyb_q4x.ail).
+    kernel void ds4_attn(device const float *q0 [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *bc [[buffer(2)]],
+        device const int *sel [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *out [[buffer(5)]],
+        constant int &pos0 [[buffer(6)]], constant int &nh [[buffer(7)]], constant int &hd [[buffer(8)]], constant int &win [[buffer(9)]],
+        constant int &r [[buffer(10)]], constant int &top [[buffer(11)]], constant int &sinked [[buffer(12)]], constant int &scaleb [[buffer(13)]],
+        uint gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \{
+        threadgroup GA_V to[GA_N * 32];
+        threadgroup GA_V tm[GA_N];
+        threadgroup GA_V ts[GA_N];
+        int per = nh / GA_NQ;
+        int t = int(gid) / per;
+        int h0 = int(gid) % per * GA_NQ;
+        int pos = pos0 + t;
+        long qo = long(t) * long(nh * hd);
+        device const float *q = q0 + qo;
+        float scale = as_type<float>(scaleb);
+        GA_V qv[GA_HP];
+        GA_V o[GA_HP];
+        for (int p = 0; p < GA_HP; p++) \{
+            for (int e = 0; e < GA_NQ; e++) GA_AT(qv[p], e) = q[(h0 + e) * hd + int(lane) + 32 * p] * scale;
+            o[p] = GA_V(0.0f);
+        }
+        GA_V m = GA_V(-1e30f);
+        GA_V sum = GA_V(0.0f);
+        int nw = min(win, pos + 1);
+        int nb = r > 0 ? (pos + 1) / r : 0;
+        if (top > 0) nb = min(nb, top);
+        int ne = nw + nb;
+        // Every SIMD group walks as far as the first, as in `gem_attn`.
+        for (int e0 = 0; e0 < ne; e0 += GA_N) \{
+            bool in = e0 + int(sg) < ne;
+            int e = in ? e0 + int(sg) : ne - 1;
+            device const half *k;
+            if (e < nw) k = kc + long(pos + 1 - nw + e) * long(hd) + long(lane);
+            else k = bc + long(top > 0 ? sel[t * top + e - nw] : e - nw) * long(hd) + long(lane);
+            GA_V d = GA_V(0.0f);
+            for (int i = 0; i < GA_HP; i++) d += qv[i] * float(k[32 * i]);
+            d = simd_sum(d);
+            if (!in) d = GA_V(-1e30f);
+            GA_V nm = max(m, d);
+            GA_V f = exp(m - nm);
+            GA_V x = exp(d - nm);
+            m = nm;
+            sum = sum * f + x;
+            for (int i = 0; i < GA_HP; i++) o[i] = o[i] * f + x * float(k[32 * i]);
+        }
+        if (lane == 0) \{ tm[sg] = m; ts[sg] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GA_V big = tm[0];
+        for (int i = 1; i < GA_N; i++) big = max(big, tm[i]);
+        GA_V all = GA_V(0.0f);
+        if (sinked != 0) \{
+            GA_V s = GA_V(0.0f);
+            for (int e = 0; e < GA_NQ; e++) GA_AT(s, e) = sinks[h0 + e];
+            big = max(big, s);
+            all = exp(s - big);
+        }
+        for (int i = 0; i < GA_N; i++) all += ts[i] * exp(tm[i] - big);
+        GA_V fac = GA_V(0.0f);
+        if (lane < GA_N) fac = exp(tm[lane] - big) / all;
+        for (int i = 0; i < GA_HP; i++) \{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            to[sg * 32 + lane] = o[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(sg); j < 32; j += GA_N) \{
+                GA_V a = GA_V(0.0f);
+                if (lane < GA_N) a = to[int(lane) * 32 + j] * fac;
+                a = simd_sum(a);
+                if (lane == 0)
+                    for (int e = 0; e < GA_NQ; e++) out[qo + long((h0 + e) * hd + j + 32 * i)] = GA_AT(a, e);
+            }
+        }
+    }
+
+    // Each token's ng groups of gd numbers, in the order of the groups.
+    kernel void ds4_split(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &gd [[buffer(2)]],
+        constant int &ng [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int a = int(i) / gd;
+        out[(long(a % ng) * long(nt) + long(a / ng)) * long(gd) + long(int(i) % gd)] = x[i];
+    }
+
+    // The used experts that tid names for each token, and their weights.
+    kernel void ds4_hash(device const float *lg [[buffer(0)]], device const int *tid [[buffer(1)]], device const int *toks [[buffer(2)]],
+        device int *ids [[buffer(3)]], device float *wt [[buffer(4)]], constant int &n [[buffer(5)]], constant int &used [[buffer(6)]],
+        constant int &normed [[buffer(7)]], constant int &scaleb [[buffer(8)]], constant int &nt [[buffer(9)]], uint t [[thread_position_in_grid]]) \{
+        if (int(t) >= nt) return;
+        float all = 0.0f;
+        for (int u = 0; u < used; u++) \{
+            int e = tid[long(toks[t]) * long(used) + long(u)];
+            float v = lg[long(t) * long(n) + long(e)];
+            v = sqrt(v > 15.0f ? v : log(1.0f + exp(v)));
+            ids[t * used + u] = e;
+            wt[t * used + u] = v;
+            all += v;
+        }
+        float k = as_type<float>(scaleb) / (normed != 0 ? max(all, 6.103515625e-05f) : 1.0f);
+        for (int u = 0; u < used; u++) wt[t * used + u] *= k;
+    }
+
+    // The best score of each of a token's nk blocks of bs of its nb scores (`dsa_score`; none are made for up to top); the newest
+    // block is always the best.
+    kernel void ds4_best(device const float *sc [[buffer(0)]], device float *best [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &nb [[buffer(3)]], constant int &nk [[buffer(4)]], constant int &top [[buffer(5)]], constant int &r [[buffer(6)]],
+        constant int &bs [[buffer(7)]], constant int &keep [[buffer(8)]], constant int &all [[buffer(9)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        int t = int(i) / nk;
+        int b = int(i) % nk;
+        int n = (pos0 + t + 1) / r;
+        if (n <= top) return;
+        float v = -INFINITY;
+        for (int j = b * bs; j < min((b + 1) * bs, n); j++) v = max(v, sc[long(t) * long(nb) + long(j)]);
+        best[i] = (n - 1) / bs == b ? INFINITY : v;
+    }
+
+    // Whether fewer than keep of a token's blocks are better; of equals the first is.
+    kernel void ds4_kept(device const float *best [[buffer(0)]], device float *kept [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &nb [[buffer(3)]], constant int &nk [[buffer(4)]], constant int &top [[buffer(5)]], constant int &r [[buffer(6)]],
+        constant int &bs [[buffer(7)]], constant int &keep [[buffer(8)]], constant int &all [[buffer(9)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        int t = int(i) / nk;
+        int b = int(i) % nk;
+        int n = (pos0 + t + 1) / r;
+        if (n <= top) return;
+        device const float *p = best + long(t) * long(nk);
+        int c = 0;
+        for (int k = 0; k < (n + bs - 1) / bs; k++) if (p[k] > p[b] || (p[k] == p[b] && k < b)) c++;
+        kept[i] = c < keep ? 1.0f : 0.0f;
+    }
+
+    // The scores outside the kept blocks are below all others.
+    kernel void ds4_mask(device const float *kept [[buffer(0)]], device float *sc [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &nb [[buffer(3)]], constant int &nk [[buffer(4)]], constant int &top [[buffer(5)]], constant int &r [[buffer(6)]],
+        constant int &bs [[buffer(7)]], constant int &keep [[buffer(8)]], constant int &all [[buffer(9)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        int t = int(i) / nb;
+        int j = int(i) % nb;
+        int n = (pos0 + t + 1) / r;
+        if (n <= top || j >= n) return;
+        if (kept[long(t) * long(nk) + long(j / bs)] == 0.0f) sc[i] = -INFINITY;
+    }
+"""

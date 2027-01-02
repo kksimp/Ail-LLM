@@ -1,0 +1,217 @@
+use std.gpu
+
+# Qwen 3.5's kin on the plan of ghyb.ail: SenseNova Loop's streams around some of its layers (snloop.ail), by the kernels of
+# ghyb_mhc.ail, and Matilda Quokka's map between two of them (relay.ail).
+
+## SenseNova Loop's streams: the layers that have them, and which of those are the first and the last of a run.
+struct HybLoop
+    mh HybMhc
+    layers List[HybMhcLayer?]
+    first List[bool]
+    last List[bool]
+    leave gpu.Pipeline
+
+## Matilda Quokka's map, before layer `before`.
+struct HybRelay
+    before int
+    w KMat
+    b gpu.Buffer
+
+fn hyb_loop_mats(m Model) List[QLin]
+    mut out := List[QLin]()
+    if s := m.snl
+        for q in s.att.concat(s.ffn)
+            if x := q
+                out.push(x)
+    if r := m.relay
+        out.push(r.w)
+    out
+
+## Why the plan cannot run the streams of `m`, or "".
+fn hyb_loop_why(m Model) str
+    s := m.snl else return ""
+    if s.hc < 2
+        return ""
+    if s.hc > 8 or not s.fixed and s.iters < 1
+        return "{s.hc} streams of {s.iters} rounds"
+    if m.cfg.norm_ln or m.cfg.norm_groups > 1 or m.cfg.residual_scale != 1.0
+        return "its norms are not the plan's"
+    for i, l in m.layers.enumerate()
+        if s.att[i] != none
+            and (not l.post1.is_empty() or not l.post2.is_empty() or l.ln2.is_empty() or l.lone != 0 or has_moe(l))
+            return "a layer in the streams is not the plan's"
+    ""
+
+## The map of a router, whose biases are the product's shifts.
+fn hyb_loop_map(dev gpu.Device, m Model, q QLin, hc int, how KHow) HybMhcMap ! Fail
+    mut w := q
+    w.bias = []
+    hyb_mhc_map(
+        dev,
+        m,
+        w,
+        if q.bias.is_empty() then [0.0 for _i in 0..q.rows] else q.bias,
+        [1.0 for _i in 0..hc],
+        how,
+    )?
+
+fn hyb_loop(dev gpu.Device, m Model, tm int, how KHow) HybLoop? ! Fail
+    s := m.snl else return none
+    if s.hc < 2 or s.att.all(|q| q == none)
+        return none
+    dim := m.cfg.dim
+    mut ls := List[HybMhcLayer?]()
+    for i in 0..s.att.len()
+        a := s.att[i] else
+            ls.push(none)
+            continue
+        f := s.ffn[i] else return Fail(msg: "layer {i} without its router")
+        ls.push(HybMhcLayer(
+            att: hyb_loop_map(dev, m, a, s.hc, how)?,
+            ffn: hyb_loop_map(dev, m, f, s.hc, how)?,
+        ))
+    lib := dev.library("#define MH {s.hc}\n{HYB_LOOP_MSL}") else err
+        return hyb_fail(err)
+    leave := lib.pipeline(dev, "hyb_leave") else err
+        return hyb_fail(err)
+    eps := m.cfg.eps
+    HybLoop(
+        mh: HybMhc(
+            ps: hyb_mhc_ps(dev, s.hc)?,
+            layers: [],
+            head: none,
+            hc: s.hc,
+            iters: s.iters,
+            heps: 0.0,
+            reps: 0.0,
+            mag: 2.0,
+            peps: 0.0,
+            comb: not s.fixed,
+            xt: true,
+            eout: false,
+            hout: false,
+            late: false,
+            sx: hyb_zeros(dev, tm * s.hc * dim)?,
+            ieps: 1e-6,
+            # A norm of a sum times `pre`.
+            reads: eps / (s.pre * s.pre),
+            mx2: hyb_zeros(dev, 1)?,
+            ein: hyb_zeros(dev, 1)?,
+            inp: hyb_zeros(dev, tm * s.hc * dim)?,
+            mx: hyb_zeros(dev, tm * (2 * s.hc + s.hc * s.hc))?,
+            par: hyb_zeros(dev, tm * (s.hc + s.hc * s.hc))?,
+        ),
+        layers: ls,
+        first: s.first,
+        last: s.last,
+        leave: leave,
+    )
+
+## HRM-Text's passes of two stacks (hrm.ail) over the plan's layers, which hold them one after the other (`hrm_unrolled`).
+struct HybHrm
+    ## A stack's layers, and the low stack's passes before each of the high one's.
+    lps int
+    lc int
+    first gpu.Buffer
+    ones gpu.Buffer
+    high gpu.Buffer
+    low gpu.Buffer
+
+## `m` with a layer for each cache slot, its stacks' over and over.
+fn hrm_unrolled(m Model, h Hrm) Model
+    mut out := m
+    out.hrm = none
+    out.layers = [
+        m.layers[(if s / h.lps % (h.lc + 1) == h.lc then h.lps else 0) + s % h.lps]
+        for s in 0..h.lps * h.hc * (h.lc + 1)
+    ]
+    out.cfg.n_layers = out.layers.len()
+    # The last state's norm is the stack's own.
+    out.norm = [1.0 for _i in 0..m.cfg.dim]
+    out.cfg.no_out_norm = false
+    out
+
+fn hyb_hrm(dev gpu.Device, m Model, tm int) HybHrm? ! Fail
+    h := m.hrm else return none
+    n := m.cfg.dim
+    HybHrm(
+        lps: h.lps,
+        lc: h.lc,
+        first: fbuf(dev, h.z_init)?,
+        ones: fbuf(dev, [1.0 for _i in 0..n])?,
+        high: hyb_zeros(dev, tm * n)?,
+        low: hyb_zeros(dev, tm * n)?,
+    )
+
+## What stands before layer `li` of `nt` tokens: the end of the stack before it and the sum of both states that its own starts from.
+fn HybDev.hrm_jobs(self, h HybHrm, li int, nt int, mut js HybJobs)
+    if li % h.lps != 0
+        return
+    n := nt * self.dim
+    if li == 0
+        js.add("stack", [self.each("blend", [self.x, self.x, h.high], [0], n)])
+        js.add("stack", [self.each("shift", [h.high, h.first, self.x], [self.dim], n)])
+        return
+    done := li / h.lps - 1
+    out := if done % (h.lc + 1) == h.lc then h.high else h.low
+    js.add("stack", [self.norm_of(self.x, 0, h.ones, none, out, nt)])
+    js.add("stack", [self.each("shift", [h.high, h.low, self.x], [n], n)])
+
+fn hyb_relay(dev gpu.Device, m Model, how KHow) HybRelay? ! Fail
+    r := m.relay else return none
+    mut w := r.w
+    w.bias = []
+    b := if r.w.bias.is_empty() then [0.0 for _i in 0..w.rows] else r.w.bias
+    HybRelay(before: r.before, w: kmat(dev, m, [w], how)?, b: fbuf(dev, b)?)
+
+## The map of `nt` tokens' rows, where it stands before layer `li`.
+fn HybDev.relay_jobs(self, r HybRelay, li int, nt int, mut js HybJobs)
+    if li != r.before
+        return
+    js.add("relay", self.kp.prod(r.w, self.x, 0, self.y, self.dim, nt, false, false))
+    js.add("relay", [self.each("shift", [self.y, r.b, self.x], [self.dim], nt * self.dim)])
+
+## Layer `li` of `nt` tokens in the streams; false where it has none.
+fn HybDev.loop_layer(self, k HybLoop, li int, pos0 int, nt int, mut js HybJobs) bool
+    w := k.layers[li] else return false
+    l := self.layers[li]
+    ln2 := l.ln2 else return false
+    d := k.mh
+    sx := d.sx else return false
+    if k.first[li]
+        js.add("streams", [gpu.Job(
+            p: d.ps["spread"],
+            bufs: [self.x, sx],
+            consts: [self.dim, nt * d.hc * self.dim],
+            n: nt * d.hc * self.dim,
+        )])
+    self.mhc_sub(d, w.att, l.ln, not k.first[li], nt, false, none, mut js)
+    self.mixer_jobs(l, li, pos0, nt, mut js)
+    self.mhc_sub(d, w.ffn, ln2, true, nt, true, none, mut js)
+    self.mlp_out(l, self.y, nt, mut js)
+    if k.last[li]
+        js.add("streams", [self.mhc_in(d, 0, nt, true, false)])
+        js.add("streams", [gpu.Job(
+            p: k.leave,
+            bufs: [sx, self.x],
+            consts: [self.dim, nt * self.dim],
+            n: nt * self.dim,
+        )])
+    true
+
+HYB_LOOP_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // The mean of a token's MH streams of n numbers.
+    kernel void hyb_leave(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &all [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        device const float *s0 = x + long(int(i) / n) * long(MH * n) + long(int(i) % n);
+        float a = 0.0f;
+        for (int s = 0; s < MH; s++) a += s0[s * n];
+        out[i] = a / float(MH);
+    }
+"""

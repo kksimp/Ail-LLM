@@ -1,0 +1,241 @@
+use std.gpu
+
+# MiniMax-M3's block-sparse attention (mm3.ail), and Maxwell V1's, on the plan of ghyb.ail: past `top` blocks of positions each key
+# head of a token scores every block by its best position, and its query heads read its best ones.
+
+struct HybMm3Layer
+    q KMat
+    k KMat
+    qn gpu.Buffer
+    kn gpu.Buffer
+
+struct HybMm3
+    ps Map[str, gpu.Pipeline]
+    layers List[HybMm3Layer?]
+    nih int
+    idim int
+    rot int
+    blk int
+    top int
+    local int
+    pre int
+    dense int
+    ## Query heads the attention's kernel takes at once.
+    nq int
+    ## A pass's indexer keys, its queries, and each key head's blocks.
+    kx gpu.Buffer
+    iq gpu.Buffer
+    sel gpu.Buffer
+    ## The blocks' scores, whose room grows with the cache.
+    room ref HybQ4xRoom
+
+fn hyb_mm3_mats(m Model) List[QLin]
+    mut out := List[QLin]()
+    if d := m.mm3
+        for l in d.layers
+            if x := l
+                out.extend([x.q, x.k])
+    out
+
+## Why the plan cannot run `d`, or "".
+fn hyb_mm3_why(m Model, d Mm3) str
+    c := m.cfg
+    if d.idim % 32 != 0 or d.idim > 256 or d.top < 1 or d.top > 1024 or d.nih != c.n_kv
+        return "{d.nih} indexer heads of {d.idim} that pick {d.top} blocks"
+    for i, l in d.layers.enumerate()
+        x := l else continue
+        if not x.q.bias.is_empty() or not x.k.bias.is_empty()
+            return "a matrix has a bias"
+        if not m.layers[i].rope or c.rope_perm or m.layers[i].swa or hyb_attx_needs(m, m.layers[i])
+            return "its attention is not the plan's"
+    ""
+
+fn mm3_room(d Mm3, tm int, n int) int
+    tm * d.nih * (n / d.blk + 1)
+
+## The indexers of `m` for passes of `tm` tokens and `maxn` positions, their keys' caches in `kv`; none for another model.
+fn hyb_mm3(dev gpu.Device, m Model, how KHow, kv ref HybKv, tm int, maxn int) HybMm3? ! Fail
+    d := m.mm3 else return none
+    c := m.cfg
+    mut ls := List[HybMm3Layer?]()
+    for li, l in d.layers.enumerate()
+        x := l else
+            ls.push(none)
+            continue
+        ls.push(HybMm3Layer(
+            q: kmat(dev, m, [x.q], how)?,
+            k: kmat(dev, m, [x.k], how)?,
+            qn: fbuf(dev, x.qn)?,
+            kn: fbuf(dev, x.kn)?,
+        ))
+        # In single precision, as `dsa_single`.
+        per := 4 * d.idim
+        kv.at[m.layers.len() + li] = DevState(
+            gdn: false,
+            s0: hyb_zeros(dev, maxn * per / 4)?,
+            s1: hyb_zeros(dev, maxn * per / 4)?,
+            per: per,
+        )
+    n := q4_lanes(c.n_heads / c.n_kv, c.hd)
+    mut ps := Map[str, gpu.Pipeline]()
+    alib := dev.library("#define Q4_OUT(a, g, i) (a)\n#define Q4_IK float\n#define Q4_BLOCKS 1\n{q4_defs(n, c.hd, 1)}{HYB_Q4X_MSL}") else err
+        return hyb_fail(err)
+    ps["attn"] = alib.pipeline(dev, "q4_attn") else err
+        return hyb_fail(err)
+    ps["put"] = alib.pipeline(dev, "q4_iput") else err
+        return hyb_fail(err)
+    tlib := dev.library("#define DS_P {d.idim / 32}\n{HYB_DSA_MSL}") else err
+        return hyb_fail(err)
+    ps["turn"] = tlib.pipeline(dev, "dsa_turn") else err
+        return hyb_fail(err)
+    lib := dev.library("#define MM_P {d.idim / 32}\n{HYB_MM3_MSL}") else err
+        return hyb_fail(err)
+    for e in ["score", "pick"]
+        ps[e] = lib.pipeline(dev, "mm3_{e}") else err
+            return Fail(msg: "mm3_{e}: {err}")
+    HybMm3(
+        ps: ps,
+        layers: ls,
+        nih: d.nih,
+        idim: d.idim,
+        rot: (if c.n_rot == 0 then c.hd else c.n_rot).min(d.idim),
+        blk: d.blk,
+        top: d.top,
+        local: d.local,
+        pre: d.pre,
+        dense: d.dense,
+        nq: n,
+        kx: hyb_zeros(dev, tm * d.idim)?,
+        iq: hyb_zeros(dev, tm * d.nih * d.idim)?,
+        sel: hyb_zeros(dev, tm * d.nih * d.top)?,
+        room: ref HybQ4xRoom(sc: hyb_zeros(dev, mm3_room(d, tm, maxn))?),
+    )
+
+## Room for the scores of `n` positions; what went wrong, or "".
+fn HybDev.mm3_grow(self, n int) str
+    d := self.mm3 else return ""
+    sc := self.dev.buffer(4 * self.tmax * d.nih * (n / d.blk + 1)) else err
+        return "{err}"
+    d.room.sc.release()
+    d.room.sc = sc
+    ""
+
+## The attention of `nt` tokens whose queries `qb` and inputs `h` hold, into `o2`; the indexer's keys join their cache. False while
+## every token reads every position: then the attention is the plan's.
+fn HybDev.mm3_attn(
+    self,
+    d HybMm3,
+    w HybMm3Layer,
+    li int,
+    st DevState,
+    pos0 int,
+    nt int,
+    mut js HybJobs,
+) bool
+    ix := self.kv.at.get(self.layers.len() + li) else return false
+    row := |x gpu.Buffer, by gpu.Buffer, n int| gpu.Job(
+        p: self.ps["norm"],
+        bufs: [x, by, x],
+        consts: [d.idim, fbits(self.eps), 1],
+        n: 256 * n,
+        tg: 256,
+    )
+    turn := |x gpu.Buffer, nh int| gpu.Job(
+        p: d.ps["turn"],
+        bufs: [x, self.inv],
+        consts: [d.idim, nh, d.rot, 0, 1, fbits(1.0), pos0, nt * nh * d.rot / 2],
+        n: nt * nh * d.rot / 2,
+    )
+    js.add("index key", self.kp.prod(w.k, self.h, 0, d.kx, d.idim, nt, false, false))
+    js.add("index key", [row(d.kx, w.kn, nt)])
+    js.add("index key", [turn(d.kx, 1)])
+    js.add("index key", [gpu.Job(
+        p: d.ps["put"],
+        bufs: [d.kx, ix.s0],
+        consts: [pos0, d.idim, nt * d.idim],
+        n: nt * d.idim,
+    )])
+    # A single step has one form for every position (gahead.ail).
+    last := pos0 + nt - 1
+    if nt > 1 and (last < d.dense or last / d.blk + 1 <= d.top)
+        return false
+    nb := (if nt > 1 then pos0 + nt else self.kv.maxn) / d.blk + 1
+    js.add("index query", self.kp.prod(w.q, self.h, 0, d.iq, d.nih * d.idim, nt, false, false))
+    js.add("index query", [row(d.iq, w.qn, nt * d.nih)])
+    js.add("index query", [turn(d.iq, d.nih)])
+    js.add("index score", [gpu.Job(
+        p: d.ps["score"],
+        bufs: [d.iq, ix.s0, d.room.sc],
+        consts: [pos0, d.idim, d.nih, nb, d.top, d.blk, d.dense, d.pre, d.local],
+        n: nt * d.nih * nb * 32,
+        tg: 32,
+    )])
+    js.add("index pick", [gpu.Job(
+        p: d.ps["pick"],
+        bufs: [d.room.sc, d.sel],
+        consts: [pos0, d.nih, nb, d.top, d.blk, d.dense, nt * d.nih],
+        n: nt * d.nih,
+    )])
+    js.add("attn", [gpu.Job(
+        p: d.ps["attn"],
+        bufs: [self.qb, st.s0, st.s1, d.sel, self.ones, self.o2],
+        consts: [pos0, self.nh, self.nkv, self.hd, d.blk, d.top, fbits(self.att_scale), d.dense],
+        n: nt * self.nh / d.nq * 32 * GEM_ATT,
+        tg: 32 * GEM_ATT,
+    )])
+    true
+
+HYB_MM3_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Each key head's score of each block of r positions, its best position's q . key, where the token leaves blocks out; the
+    // first pre and the last local blocks before all others. A SIMD group a token, head and block; nb blocks have room.
+    kernel void mm3_score(device const float *q [[buffer(0)]], device const float *keys [[buffer(1)]], device float *sc [[buffer(2)]],
+        constant int &pos0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &nh [[buffer(5)]], constant int &nb [[buffer(6)]],
+        constant int &top [[buffer(7)]], constant int &r [[buffer(8)]], constant int &dense [[buffer(9)]], constant int &pre [[buffer(10)]],
+        constant int &local [[buffer(11)]], uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int b = int(g) % nb;
+        int th = int(g) / nb;
+        int pos = pos0 + th / nh;
+        int last = pos / r;
+        if (b > last || pos < dense || last + 1 <= top) return;
+        device const float *qp = q + long(th) * long(w) + long(lane);
+        float best = -INFINITY;
+        for (int p = b * r; p < min(pos + 1, (b + 1) * r); p++) \{
+            device const float *k = keys + long(p) * long(w) + long(lane);
+            float d = 0.0f;
+            for (int i = 0; i < MM_P; i++) d += qp[32 * i] * k[32 * i];
+            best = max(best, simd_sum(d));
+        }
+        if (b < pre || b > last - local) best = 1e30f;
+        if (lane == 0) sc[long(th) * long(nb) + long(b)] = best;
+    }
+
+    // The top blocks of each token's key heads by falling scores, the first of equals first. A thread a head.
+    kernel void mm3_pick(device const float *sc [[buffer(0)]], device int *sel [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &nh [[buffer(3)]], constant int &nb [[buffer(4)]], constant int &top [[buffer(5)]], constant int &r [[buffer(6)]],
+        constant int &dense [[buffer(7)]], constant int &n [[buffer(8)]], uint g [[thread_position_in_grid]]) \{
+        if (int(g) >= n) return;
+        int pos = pos0 + int(g) / nh;
+        int all = pos / r + 1;
+        if (pos < dense || all <= top) return;
+        device const float *s = sc + long(g) * long(nb);
+        device int *out = sel + long(g) * long(top);
+        float last = INFINITY;
+        int at = -1;
+        for (int k = 0; k < top; k++) \{
+            int b = -1;
+            for (int i = 0; i < all; i++) \{
+                if (s[i] > last || (s[i] == last && i <= at)) continue;
+                if (b < 0 || s[i] > s[b]) b = i;
+            }
+            if (b < 0) b = all - 1;
+            out[k] = b;
+            last = s[b];
+            at = b;
+        }
+    }
+"""

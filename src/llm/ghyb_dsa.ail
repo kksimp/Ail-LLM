@@ -1,0 +1,665 @@
+use std.gpu
+
+# The lightning indexer of DeepSeek's sparse attention (dsa.ail) on the plan of ghyb.ail: past `top` positions each token of a pass
+# scores every position and its attention reads the best alone.
+
+## A layer's indexer on the device (`DsaLayer`): what reads the query's input and the key's, each LayerNorm's weights then its biases.
+struct HybDsaLayer
+    qb KMat
+    k KMat
+    proj KMat
+    kn gpu.Buffer
+    knb gpu.Buffer
+    ## None where the indexer reads the normed query latent of the layer's latent attention.
+    qn gpu.Buffer?
+    qnb gpu.Buffer?
+    ## The scales and shifts of the query heads by the position (`ssmax_in`).
+    ss gpu.Buffer?
+    ## GLM-5.3-Flash's indexer of pools: the gate of each position in its pool's key, and the gate's shift by the place in it.
+    pg KMat? = none
+    ape gpu.Buffer? = none
+    ## Hy4-Flash's: what makes the member's share of its normed key, and the pooled key's norm; its keys turn once pooled.
+    pv KMat? = none
+    pn gpu.Buffer? = none
+
+## The attention that reads the picks: its heads, the scores' scale, and whether and how the layer rotates (`hyb_prep`'s `rot`, the
+## size's bits).
+struct DsaShape
+    nh int
+    nkv int
+    hd int
+    scale float
+    rot int = 0
+    mag int = 0
+    ## The heads' sinks.
+    sinks gpu.Buffer? = none
+    ## The pools' keys where the indexer's state has no room for them.
+    pools gpu.Buffer? = none
+
+struct HybDsa
+    ps Map[str, gpu.Pipeline]
+    layers List[HybDsaLayer?]
+    ## The positions picked, and how many following ones are scored and picked as one.
+    top int
+    kp int
+    nih int
+    idim int
+    eps float
+    ## The numbers of an indexer's head that turn, the first of them, and whether in halves.
+    rot int
+    roff int
+    neox bool
+    ## The numbers of a Walsh-Hadamard block (0: none), which changes what half precision keeps of a key.
+    wht int
+    ## Query heads the attention's kernel takes at once.
+    nq int
+    ## The query's normed input, the keys, queries and head weights of a pass's tokens, and each token's picks.
+    qx gpu.Buffer
+    kx gpu.Buffer
+    kg gpu.Buffer
+    iq gpu.Buffer
+    iw gpu.Buffer
+    sel gpu.Buffer
+    ## Scores of a pass's tokens over the positions, whose room grows with the cache.
+    room ref HybQ4xRoom
+
+## Hy4-Flash's indexers of `m`.
+fn hy4f_of(m Model) Hy4f?
+    if g := m.g5 then g.hf else none
+
+## The indexers of `m`; Hy4-Flash's as the others' are, the best pools beside the one that still fills.
+fn dsa_of(m Model) Dsa?
+    if d := m.mal
+        return mal_dsa(m, d)
+    if er := m.ern
+        return er.dsa
+    h := hy4f_of(m) else return m.dsa
+    mut ls := List[DsaLayer?]()
+    for i, l in h.layers.enumerate()
+        ix := if m.layers[i].swa then none else l.ix
+        if x := ix
+            ls.push(DsaLayer(
+                qn: [],
+                qnb: [],
+                qb: x.qb,
+                k: x.k,
+                kn: x.kn,
+                knb: [0.0 for _i in 0..x.kn.len()],
+                proj: x.proj,
+            ))
+        else
+            ls.push(none)
+    Dsa(
+        top_k: h.top_k / h.kpool * h.kpool - (if h.tail then h.kpool else 0),
+        nih: h.nih,
+        idim: h.idim,
+        eps: m.cfg.eps,
+        layers: ls,
+        rot: h.rot,
+        roff: h.idim - h.rot,
+        neox: false,
+    )
+
+## Why the plan cannot run the indexers of `d`, or "".
+fn hyb_dsa_why(m Model, d Dsa) str
+    c := m.cfg
+    if d.idim % 32 != 0 or d.idim > 256 or d.nih > 64 or d.top_k > 8192
+        return "{d.nih} indexer heads of {d.idim} that pick {d.top_k}"
+    if dsa_pools(m) == 1 and (d.rot % 2 != 0 or d.rot > 0 and m.inv_freq.len() != d.rot / 2)
+        return "an indexer that turns {d.rot} numbers"
+    for i, l in d.layers.enumerate()
+        if ix := l
+            q := if a := m.layers[i].mla then a.q.len() else 0
+            if ix.qn.len() != c.dim and not (ix.qn.is_empty() and q == 2) and m.mal == none
+                return "this indexer's queries are not in the plan"
+            if hyb_dsa_mats(ix).concat(hyb_pool_mats(m, i)).any(|q| not q.bias.is_empty())
+                return "a matrix has a bias"
+            if dsa_pools(m) > 1
+                and (i >= m.layers.len() or hyb_pool_mats(m, i).is_empty() or d.top_k % dsa_pools(m) != 0)
+                return "this indexer's pools are not in the plan"
+    if h := hy4f_of(m)
+        for i, l in m.layers.enumerate()
+            if not l.swa and h.layers[i].ix == none or l.mla == none
+                return "a layer without an indexer"
+        if d.top_k < 1 or h.idim > 256
+            return "{d.top_k} picks of {h.idim} numbers"
+    ""
+
+## Whether the attention that reads the picks has a sink a head.
+fn dsa_sinks(m Model) bool
+    (m.dsa != none or m.ern != none) and m.layers.any(|l| not l.sinks.is_empty())
+
+## The positions of a pool of the model's indexer; 1 for none.
+fn dsa_pools(m Model) int
+    if h := hy4f_of(m)
+        return h.kpool
+    if g := m.g5 then g.kpool.max(1) else 1
+
+fn hyb_pool_mats(m Model, li int) List[QLin]
+    if h := hy4f_of(m)
+        if x := h.layers[li].ix
+            return [x.pg, x.pv]
+    if g := m.g5
+        if q := g.layers[li].pg
+            return [q]
+    []
+
+## The shifts of a pool's gates by the place in it.
+fn hyb_ape(m Model, li int) List[float]
+    if h := hy4f_of(m)
+        return if x := h.layers[li].ix then x.ape else List[float]()
+    if g := m.g5 then g.layers[li].ape else []
+
+fn hyb_dsa_mats(ix DsaLayer) List[QLin]
+    [ix.qb, ix.k, ix.proj]
+
+## The indexers of `d0` beside attention heads of `hd` numbers, `nq` a key head, for passes of `tm` tokens and `maxn` positions; none for a model without.
+fn hyb_dsa(
+    dev gpu.Device,
+    m Model,
+    how KHow,
+    d0 Dsa?,
+    hd int,
+    nq int,
+    tm int,
+    maxn int,
+) HybDsa? ! Fail
+    d := d0 else return none
+    c := m.cfg
+    mut ls := List[HybDsaLayer?]()
+    for li, l in d.layers.enumerate()
+        ix := l else
+            ls.push(none)
+            continue
+        ls.push(HybDsaLayer(
+            qb: kmat(dev, m, [ix.qb], how)?,
+            k: kmat(dev, m, [ix.k], how)?,
+            proj: kmat(dev, m, [ix.proj], how)?,
+            kn: fbuf(dev, ix.kn)?,
+            knb: fbuf(dev, ix.knb)?,
+            qn: hyb_floats(dev, ix.qn)?,
+            qnb: hyb_floats(dev, ix.qnb)?,
+            ss: hyb_floats(dev, ix.ss.concat(ix.sb))?,
+            pg: if q := hyb_pool_mats(m, li).first() then kmat(dev, m, [q], how)? else none,
+            ape: hyb_floats(dev, hyb_ape(m, li))?,
+            pv: if q := hyb_pool_mats(m, li).get(1) then kmat(dev, m, [q], how)? else none,
+            pn: hyb_floats(
+                dev,
+                if h := hy4f_of(m) then (if x := h.layers[li].ix then x.pn else []) else [],
+            )?,
+        ))
+    n := q4_lanes(nq, hd)
+    mut ps := Map[str, gpu.Pipeline]()
+    alib := dev.library("{if m.mal == none then "#define Q4_OUT(a, g, i) (a)\n" else "#define Q4_OUT(a, g, i) ((a) / (1.0f + exp(-((g)[i]))))\n"}{if hy4f_of(m) == none then "" else "#define Q4_NV(p, r) ((p) / (r))\n"}{if dsa_sinks(m) then "#define Q4_SINKS 1\n" else ""}{if dsa_single(m) then "#define Q4_IK float\n" else ""}{q4_defs(n, hd, 1)}{HYB_Q4X_MSL}") else err
+        return hyb_fail(err)
+    ps["attn"] = alib.pipeline(dev, "q4_attn") else err
+        return hyb_fail(err)
+    ps["put"] = alib.pipeline(dev, "q4_iput") else err
+        return hyb_fail(err)
+    lib := dev.library("{if hy4f_of(m) == none then "" else "#define DS_N(p, r) ((p) / (r))\n"}{if dsa_single(m) then "#define DS_K float\n" else ""}#define DS_P {d.idim / 32}\n{HYB_DSA_MSL}") else err
+        return hyb_fail(err)
+    for e in ["score", "pick", "turn", "ssmax", "wht", "gput", "pool"]
+        ps[e] = lib.pipeline(dev, "dsa_{e}") else err
+            return Fail(msg: "dsa_{e}: {err}")
+    if hy4f_of(m) != none
+        blib := dev.library("#define DS4_K float\n{q4_defs(1, 32, 1)}{HYB_DS4_MSL}") else err
+            return hyb_fail(err)
+        for e in ["hist", "block"]
+            ps[e] = blib.pipeline(dev, if e == "hist" then "ds4_put" else "ds4_block") else err
+                return Fail(msg: "ds4_{e}: {err}")
+    HybDsa(
+        ps: ps,
+        layers: ls,
+        top: d.top_k,
+        kp: dsa_pools(m),
+        nih: d.nih,
+        idim: d.idim,
+        eps: d.eps,
+        rot: d.rot,
+        roff: d.roff,
+        neox: d.neox,
+        wht: d.wht,
+        nq: n,
+        qx: hyb_zeros(dev, tm * c.dim)?,
+        kx: hyb_zeros(dev, tm * d.idim)?,
+        kg: hyb_zeros(dev, if dsa_pools(m) > 1 then tm * d.idim else 1)?,
+        iq: hyb_zeros(dev, tm * d.nih * d.idim)?,
+        # Mallard's indexer has no weights.
+        iw: if m.mal == none then hyb_zeros(dev, tm * d.nih)? else fbuf(dev, [1.0 for _i in 0..tm * d.nih])?,
+        sel: hyb_zeros(dev, tm * d.top_k)?,
+        room: ref HybQ4xRoom(sc: hyb_zeros(dev, tm * maxn)?),
+    )
+
+## Whether `m`'s indexer keeps its keys in single precision: near the last place picked the scores of many positions lie closer than
+## half's errors. Mallard's keys are FP8, which half holds exactly.
+fn dsa_single(m Model) bool
+    m.mal == none
+
+## Whether the indexers are all that keeps `m` from the plan's own layers.
+fn hyb_dsa_plain(m Model) bool
+    mut p := m
+    p.dsa = none
+    not std_own_graph(p) and not step_only(p)
+
+## The most query heads that every layer of latent attention without a window has in whole numbers.
+fn mla_heads_all(m Model) int
+    mut n := 4
+    for l in m.layers
+        if a := l.mla
+            while not l.swa and a.nh % n != 0
+                n = n / 2
+    n
+
+## The indexer's keys of a layer, in the second halves' place too, which nothing reads; of pools the keys and gates, and the pools' keys.
+fn hyb_dsa_keys(dev gpu.Device, d Dsa, kp int, single bool, maxn int) DevState ! Fail
+    per := (if kp > 1 then 4 else 2) * (if single then 2 else 1) * d.idim
+    DevState(
+        gdn: false,
+        s0: hyb_zeros(dev, maxn * per / 4)?,
+        s1: hyb_zeros(dev, maxn * per / 4)?,
+        per: per,
+    )
+
+## Room for the scores of `n` positions; what went wrong, or "".
+fn HybDev.dsa_grow(self, n int) str
+    d := self.dsa else return ""
+    sc := self.dev.buffer(4 * self.tmax * n) else err
+        return "{err}"
+    d.room.sc.release()
+    d.room.sc = sc
+    ""
+
+## The LayerNorm of `nt` rows of `n` numbers of `x` by `w` and `b`, into `out`.
+fn HybDev.lnorm_rows(
+    self,
+    x gpu.Buffer,
+    w gpu.Buffer,
+    b gpu.Buffer,
+    out gpu.Buffer,
+    n int,
+    eps float,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: self.ps["lnorm"],
+        bufs: [x, w, b, out],
+        consts: [n, fbits(eps)],
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## The attention of `nt` tokens, whose queries `qb` and inputs `h` hold, over the positions each picks, into `o2`: the indexer's
+## keys join `ix0`. A layer without one of its own (`w0`) reads the picks of the layer before. False while a pass has no more positions than are picked: then the attention is the plan's over all of them.
+fn HybDev.dsa_attn(
+    self,
+    d HybDsa,
+    w0 HybDsaLayer?,
+    st DevState,
+    ix0 DevState?,
+    s DsaShape,
+    pos0 int,
+    nt int,
+    mut js HybJobs,
+) bool
+    # A single step has one form for every position (gahead.ail).
+    all := nt > 1 and pos0 + nt <= d.top and s.sinks == none
+    if w := w0
+        if ix := ix0
+            self.dsa_picks(d, w, ix, s, pos0, nt, all, mut js)
+    if all
+        return false
+    js.add("attn", [gpu.Job(
+                p: d.ps["attn"],
+                # Mallard's gates are in the second half of the queries' buffer.
+                bufs: [self.qb, st.s0, st.s1, d.sel, if self.mal == none then (s.sinks else self.ones) else self.qb, self.o2],
+                offs: [0, 0, 0, 0, if self.mal == none then 0 else self.qb.size() / 2],
+                consts: [pos0, s.nh, s.nkv, s.hd, d.kp, d.top / d.kp, fbits(s.scale), 0],
+                n: nt * s.nh / d.nq * 32 * GEM_ATT,
+                tg: 32 * GEM_ATT,
+            )])
+    true
+
+## The attention of `nt` tokens with a sink a head over their last `win` positions, into `o2`.
+fn HybDev.dsa_window(self, d HybDsa, st DevState, s DsaShape, win int, pos0 int, nt int) gpu.Job
+    gpu.Job(
+        p: d.ps["attn"],
+        bufs: [self.qb, st.s0, st.s1, d.sel, s.sinks else self.ones, self.o2],
+        consts: [pos0, s.nh, s.nkv, s.hd, 1, 0, fbits(s.scale), win],
+        n: nt * s.nh / d.nq * 32 * GEM_ATT,
+        tg: 32 * GEM_ATT,
+    )
+
+## Hy4-Flash's pools: the shares and gates that `nt` tokens' raw keys in `kx` make join the history `ix`, and the keys of the pools
+## they fill its room for those.
+fn HybDev.dsa_pools(
+    self,
+    d HybDsa,
+    w HybDsaLayer,
+    pv KMat,
+    ix DevState,
+    s DsaShape,
+    pos0 int,
+    nt int,
+    mut js HybJobs,
+)
+    pg := w.pg else return
+    pools := s.pools else return
+    js.add("index key", [gpu.Job(
+        p: self.ps["norm"],
+        bufs: [d.kx, w.kn, d.kx],
+        consts: [d.idim, fbits(d.eps), 1],
+        n: 256 * nt,
+        tg: 256,
+    )])
+    js.add("index key", self.kp.prod(pg, d.kx, 0, d.kg, d.idim, nt, false, false))
+    js.add("index key", self.kp.prod(pv, d.kx, 0, d.qx, d.idim, nt, false, false))
+    js.add("index key", [gpu.Job(
+        p: d.ps["hist"],
+        bufs: [d.qx, d.kg, ix.s0, ix.s1],
+        consts: [pos0, d.idim, 1, nt * d.idim],
+        n: nt * d.idim,
+    )])
+    js.add("index key", [gpu.Job(
+        p: d.ps["block"],
+        bufs: [ix.s0, ix.s1, w.ape else self.ones, w.pn else self.ones, self.inv, pools, self.ones],
+        consts: [d.idim, d.idim, d.kp, d.rot, 0, 0, fbits(d.eps), pos0, nt],
+        n: ds4_blocks_of(nt, d.kp) * d.idim,
+        tg: d.idim,
+    )])
+
+## The keys of `nt` tokens into `ix`, and unless `keys` is all there is to do each token's picks.
+fn HybDev.dsa_picks(
+    self,
+    d HybDsa,
+    w HybDsaLayer,
+    ix DevState,
+    s DsaShape,
+    pos0 int,
+    nt int,
+    keys bool,
+    mut js HybJobs,
+)
+    turn := |x gpu.Buffer, nh int| gpu.Job(
+        p: d.ps["turn"],
+        bufs: [x, self.inv],
+        consts: [
+            d.idim,
+            nh,
+            d.rot,
+            d.roff,
+            if d.neox then 1 else 0,
+            s.mag,
+            pos0,
+            nt * nh * d.rot / 2,
+        ],
+        n: nt * nh * d.rot / 2,
+    )
+    mix := |x gpu.Buffer, nh int| gpu.Job(
+        p: d.ps["wht"],
+        bufs: [x],
+        consts: [d.wht, nt * nh * d.idim / d.wht.max(1)],
+        n: nt * nh * d.idim / d.wht.max(1),
+    )
+    turns := d.rot > 0 and (s.rot != 0 or self.mal != none) and d.kp == 1
+    js.add("index key", self.kp.prod(w.k, self.h, 0, d.kx, d.idim, nt, false, false))
+    if pv := w.pv
+        self.dsa_pools(d, w, pv, ix, s, pos0, nt, mut js)
+    elif self.mal == none
+        js.add("index key", [self.lnorm_rows(d.kx, w.kn, w.knb, d.kx, d.idim, d.eps, nt)])
+    if turns
+        js.add("index key", [turn(d.kx, 1)])
+    if d.wht > 0 and d.kp == 1
+        js.add("index key", [mix(d.kx, 1)])
+    if pg := w.pg
+        if w.pv == none
+            js.add("index key", self.kp.prod(pg, self.h, 0, d.kg, d.idim, nt, false, false))
+            js.add("index key", [gpu.Job(
+                p: d.ps["gput"],
+                bufs: [d.kx, d.kg, ix.s0],
+                consts: [pos0, d.idim, nt * d.idim],
+                n: nt * d.idim,
+            )])
+            js.add("index key", [gpu.Job(
+                p: d.ps["pool"],
+                bufs: [ix.s0, w.ape else self.ones, ix.s1],
+                consts: [pos0, nt, d.idim, d.kp],
+                n: (nt / d.kp + 1) * d.idim,
+            )])
+    elif z := self.mal
+        js.add("index key", [gpu.Job(
+            p: z.ps["fp8"],
+            bufs: [d.kx, ix.s0],
+            consts: [d.idim, pos0, nt * d.idim],
+            n: nt * d.idim,
+        )])
+    else
+        js.add("index key", [gpu.Job(
+            p: d.ps["put"],
+            bufs: [d.kx, ix.s0],
+            consts: [pos0, d.idim, nt * d.idim],
+            n: nt * d.idim,
+        )])
+    if keys
+        return
+    # Latent attention leaves its normed query latent in `o2`.
+    mut qx := if self.mal == none then self.o2 else self.h
+    if qn := w.qn
+        js.add("index query", [self.lnorm_rows(
+            self.h,
+            qn,
+            w.qnb else self.ones,
+            d.qx,
+            self.dim,
+            d.eps,
+            nt,
+        )])
+        qx = d.qx
+    js.add("index query", self.kp.prod(w.qb, qx, 0, d.iq, d.nih * d.idim, nt, false, false))
+    if b := w.ss
+        js.add("index query", [gpu.Job(
+            p: d.ps["ssmax"],
+            bufs: [d.iq, b],
+            consts: [d.idim, d.nih, pos0, nt * d.nih * d.idim],
+            n: nt * d.nih * d.idim,
+        )])
+    if turns or w.pv != none
+        js.add("index query", [turn(d.iq, d.nih)])
+    if d.wht > 0 and d.kp == 1
+        js.add("index query", [mix(d.iq, d.nih)])
+    if self.mal == none
+        js.add("index query", self.kp.prod(w.proj, self.h, 0, d.iw, d.nih, nt, false, false))
+    nb := (if nt > 1 then pos0 + nt else self.kv.maxn) / d.kp
+    js.add("index score", [gpu.Job(
+        p: d.ps["score"],
+        bufs: [d.iq, d.iw, s.pools else (if d.kp > 1 then ix.s1 else ix.s0), d.room.sc],
+        consts: [pos0, d.idim, d.nih, nb, d.top / d.kp, d.kp],
+        n: nt * nb * 32,
+        tg: 32,
+    )])
+    js.add("index pick", [gpu.Job(
+        p: d.ps["pick"],
+        bufs: [d.room.sc, d.sel],
+        consts: [pos0, nb, d.top / d.kp, d.kp],
+        n: nt * 256,
+        tg: 256,
+    )])
+
+HYB_DSA_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // The whole pools of r positions that position p picks from: with its own where p fills it, unless the plan says otherwise.
+    // What the indexer's keys are kept in.
+    #ifndef DS_K
+    #define DS_K half
+    #endif
+    #ifndef DS_N
+    #define DS_N(p, r) (((p) + 1) / (r))
+    #endif
+
+    // A position's score for a token, where there are more than top: the sum over the heads of max(q . key, 0) times the head's
+    // weight over sqrt(nh * w). A SIMD group a token and position; nb positions a token have room.
+    kernel void dsa_score(device const float *q [[buffer(0)]], device const float *iw [[buffer(1)]], device const DS_K *keys [[buffer(2)]],
+        device float *sc [[buffer(3)]], constant int &pos0 [[buffer(4)]], constant int &w [[buffer(5)]], constant int &nh [[buffer(6)]],
+        constant int &nb [[buffer(7)]], constant int &top [[buffer(8)]], constant int &r [[buffer(9)]], uint g [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) \{
+        int t = int(g) / nb;
+        int j = int(g) % nb;
+        int n = DS_N(pos0 + t, r);
+        if (j >= n || n <= top) return;
+        device const DS_K *k = keys + long(j) * long(w) + long(lane);
+        device const float *qp = q + long(t) * long(nh * w) + long(lane);
+        float s = 0.0f;
+        for (int h = 0; h < nh; h++) \{
+            float d = 0.0f;
+            for (int p = 0; p < DS_P; p++) d += qp[h * w + 32 * p] * float(k[32 * p]);
+            s += max(simd_sum(d), 0.0f) * iw[t * nh + h];
+        }
+        if (lane == 0) sc[long(t) * long(nb) + long(j)] = s * rsqrt(float(nh * w));
+    }
+
+    // A pass's keys, and beside each the gate of it in its pool's key.
+    kernel void dsa_gput(device const float *k [[buffer(0)]], device const float *g [[buffer(1)]], device DS_K *raw [[buffer(2)]],
+        constant int &pos0 [[buffer(3)]], constant int &w [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        long at = long(pos0 + int(i) / w) * long(2 * w) + long(int(i) % w);
+        raw[at] = DS_K(k[i]);
+        raw[at + long(w)] = DS_K(g[i]);
+    }
+
+    // The key of each pool of kp positions that the nt tokens complete: number by number the sum of its members' by the softmax
+    // of their gates plus the place's own shift.
+    kernel void dsa_pool(device const DS_K *raw [[buffer(0)]], device const float *ape [[buffer(1)]], device DS_K *pool [[buffer(2)]],
+        constant int &pos0 [[buffer(3)]], constant int &nt [[buffer(4)]], constant int &w [[buffer(5)]], constant int &kp [[buffer(6)]],
+        uint i [[thread_position_in_grid]]) \{
+        int j = pos0 / kp + int(i) / w;
+        int f = int(i) % w;
+        if ((j + 1) * kp > pos0 + nt) return;
+        device const DS_K *p = raw + long(j * kp) * long(2 * w) + long(f);
+        float top = -1e30f;
+        for (int m = 0; m < kp; m++) top = max(top, float(p[long(m) * long(2 * w) + long(w)]) + ape[m * w + f]);
+        float all = 0.0f;
+        float s = 0.0f;
+        for (int m = 0; m < kp; m++) \{
+            float e = exp(float(p[long(m) * long(2 * w) + long(w)]) + ape[m * w + f] - top);
+            all += e;
+            s += e * float(p[long(m) * long(2 * w)]);
+        }
+        pool[long(j) * long(w) + long(f)] = DS_K(s / all);
+    }
+
+    // Each of a token's nh heads of w numbers times s[h] * ln(its positions) + s[nh + h].
+    kernel void dsa_ssmax(device float *x [[buffer(0)]], device const float *s [[buffer(1)]], constant int &w [[buffer(2)]],
+        constant int &nh [[buffer(3)]], constant int &pos0 [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int th = int(i) / w;
+        int h = th % nh;
+        x[i] *= s[h] * log(float(pos0 + th / nh + 1)) + s[nh + h];
+    }
+
+    // The nr numbers from off on of each of a token's nh heads of w turned by its position, a thread a pair: halves apart, or
+    // neighbours.
+    kernel void dsa_turn(device float *x [[buffer(0)]], device const float *inv [[buffer(1)]], constant int &w [[buffer(2)]],
+        constant int &nh [[buffer(3)]], constant int &nr [[buffer(4)]], constant int &off [[buffer(5)]], constant int &halves [[buffer(6)]],
+        constant int &magb [[buffer(7)]], constant int &pos0 [[buffer(8)]], constant int &n [[buffer(9)]], uint g [[thread_position_in_grid]]) \{
+        if (int(g) >= n) return;
+        int h2 = nr / 2;
+        int i = int(g) % h2;
+        int th = int(g) / h2;
+        device float *v = x + long(th) * long(w) + long(off);
+        int ia = halves != 0 ? i : 2 * i;
+        int ib = halves != 0 ? i + h2 : 2 * i + 1;
+        float a = v[ia];
+        float b = v[ib];
+        float an = float(pos0 + th / nh) * inv[i];
+        float cs = cos(an) * as_type<float>(magb);
+        float sn = sin(an) * as_type<float>(magb);
+        v[ia] = a * cs - b * sn;
+        v[ib] = b * cs + a * sn;
+    }
+
+    // The Walsh-Hadamard transform of each block of w numbers in place (`wht_in`), a thread a block.
+    kernel void dsa_wht(device float *x [[buffer(0)]], constant int &w [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint g [[thread_position_in_grid]]) \{
+        if (int(g) >= n) return;
+        float v[256];
+        device float *o = x + long(g) * long(w);
+        for (int i = 0; i < w; i++) v[i] = o[i];
+        for (int s = 1; s < w; s *= 2)
+            for (int i = 0; i < w; i++)
+                if ((i & s) == 0) \{
+                    float a = v[i];
+                    float b = v[i + s];
+                    v[i] = a + b;
+                    v[i + s] = a - b;
+                }
+        float k = rsqrt(float(w));
+        for (int i = 0; i < w; i++) o[i] = v[i] * k;
+    }
+
+    // A score's bits as a number that orders as the scores do; both zeros are 0.
+    static inline int dsa_key(float v) \{
+        int s = as_type<int>(v);
+        return s >= 0 ? s : -(s & 0x7fffffff);
+    }
+
+    // c = how many of a token's n scores fulfil ok, which reads s (`dsa_key`) and i.
+    #define DSA_COUNT(c, ok) \\
+        \{ int c_ = 0; \\
+        for (int i = int(t); i < n; i += 256) \{ int s = dsa_key(sp[i]); if (ok) c_++; } \\
+        sh[sg] = simd_sum(c_); \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        c = 0; \\
+        for (int k_ = 0; k_ < 8; k_++) c += sh[k_]; \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); }
+
+    // The k positions with the largest scores of each token, in order, the first of equals (`top_of`); all where there are no
+    // more. `q4_ipick` (ghyb_q4x.ail) for scores of both signs.
+    kernel void dsa_pick(device const float *sc [[buffer(0)]], device int *sel [[buffer(1)]], constant int &pos0 [[buffer(2)]],
+        constant int &nb [[buffer(3)]], constant int &k [[buffer(4)]], constant int &r [[buffer(5)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup int sh[8];
+        threadgroup int cnt[256];
+        int n = DS_N(pos0 + int(g), r);
+        device const float *sp = sc + long(g) * long(nb);
+        device int *out = sel + long(g) * long(k);
+        if (n <= k) \{
+            for (int i = int(t); i < n; i += 256) out[i] = i;
+            return;
+        }
+        int c;
+        DSA_COUNT(c, s >= 0)
+        int lo = c >= k ? 0 : -0x7f800001;
+        int hi = c >= k ? 0x7f800001 : 0;
+        for (int z = 0; z < 32 && hi - lo > 1; z++) \{
+            int mid = lo + (hi - lo) / 2;
+            DSA_COUNT(c, s >= mid)
+            if (c >= k) lo = mid; else hi = mid;
+        }
+        DSA_COUNT(c, s > lo)
+        int ties = k - c;
+        int a = -1;
+        int b = n - 1;
+        for (int z = 0; z < 31 && b - a > 1; z++) \{
+            int mid = a + (b - a) / 2;
+            DSA_COUNT(c, s == lo && i <= mid)
+            if (c >= ties) b = mid; else a = mid;
+        }
+        // A stretch of the positions a thread, each after the picks of the ones before it.
+        int per = (n + 255) / 256;
+        int from = int(t) * per;
+        int to = min(n, from + per);
+        int mine = 0;
+        for (int i = from; i < to; i++) \{ int s = dsa_key(sp[i]); if (s > lo || (s == lo && i <= b)) mine++; }
+        cnt[t] = mine;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int at = 0;
+        for (int u = 0; u < int(t); u++) at += cnt[u];
+        for (int i = from; i < to; i++) \{
+            int s = dsa_key(sp[i]);
+            if (s > lo || (s == lo && i <= b)) \{ if (at < k) out[at] = i; at++; }
+        }
+    }
+"""

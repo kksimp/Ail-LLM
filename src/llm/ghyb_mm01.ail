@@ -1,0 +1,228 @@
+use std.gpu
+
+# MiniMax-Text-01 and MiniMax-M1 (mm01.ail) on the plan of ghyb.ail: most layers' heads read a decaying sum of key times value
+# instead of a cache, and each half of a layer adds to its normed input, not to the residual.
+
+struct HybMm01Layer
+    ## The queries, keys and values (`3 hd` a head in a row) and the gate.
+    qkv KMat
+    gate KMat
+    o KMat
+    norm gpu.Buffer
+    ## Each head's decay a position, and its state by value number, then key number.
+    dec gpu.Buffer
+    st DevState
+
+struct HybMm01
+    ps Map[str, gpu.Pipeline]
+    ## None for a layer of plain attention.
+    layers List[HybMm01Layer?]
+    ln2 List[gpu.Buffer]
+    alpha float
+    g gpu.Buffer
+    o gpu.Buffer
+
+## The matrices of `m`'s recurrent layers.
+fn hyb_mm01_mats(m Model, mm Mm01) List[QLin]
+    mut out := List[QLin]()
+    for i, l in m.layers.enumerate()
+        if mm.recr[i]
+            out.extend([l.q, l.k, l.o])
+    out
+
+## Why the plan cannot run MiniMax-Text-01's own parts, or "".
+fn hyb_mm01_why(m Model, mm Mm01) str
+    c := m.cfg
+    if c.hd % 4 != 0 or c.hd > 256
+        return "heads of {c.hd}"
+    for i, l in m.layers.enumerate()
+        if mm.recr[i] and (l.q.rows != 3 * c.n_heads * c.hd or l.k.rows != c.n_heads * c.hd)
+            return "recurrent heads of another shape"
+        if l.ln2.is_empty()
+            return "an MLP without a norm"
+    if hyb_mm01_mats(m, mm).any(|q| not q.bias.is_empty())
+        return "a matrix has a bias"
+    ""
+
+## `m` whose recurrent layers the plan's own attention leaves alone.
+fn mm01_plain(m Model, mm Mm01) Model
+    mut out := m
+    for i, r in mm.recr.enumerate()
+        if r
+            out.layers[i].lone = LONE_MLP
+    out
+
+## The parts for passes of `tm` tokens; none for another model.
+fn hyb_mm01(dev gpu.Device, m Model, tm int, how KHow) HybMm01? ! Fail
+    mm := m.mm01 else return none
+    c := m.cfg
+    wide := c.n_heads * c.hd
+    lib := dev.library("#define LA_N {c.hd / 4}\n{HYB_MM01_MSL}") else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in ["silu", "scan", "gate", "take"]
+        ps[n] = lib.pipeline(dev, "mm01_{n}") else err
+            return hyb_fail(err)
+    mut ls := List[HybMm01Layer?]()
+    for i, l in m.layers.enumerate()
+        if not mm.recr[i]
+            ls.push(none)
+            continue
+        ls.push(HybMm01Layer(
+            qkv: kmat(dev, m, [l.q], how)?,
+            gate: kmat(dev, m, [l.k], how)?,
+            o: kmat(dev, m, [l.o], how)?,
+            norm: fbuf(dev, mm.n2[i])?,
+            dec: fbuf(dev, mm.dec[i])?,
+            st: DevState(gdn: true, s0: hyb_zeros(dev, wide * c.hd)?, s1: hyb_zeros(dev, 1)?),
+        ))
+    HybMm01(
+        ps: ps,
+        layers: ls,
+        ln2: [fbuf(dev, l.ln2)? for l in m.layers],
+        alpha: mm.alpha,
+        g: hyb_zeros(dev, tm * wide)?,
+        o: hyb_zeros(dev, tm * wide)?,
+    )
+
+fn HybDev.mm01_layer(self, d HybMm01, li int, pos0 int, nt int, mut js HybJobs)
+    l := self.layers[li]
+    self.norm_in(l.ln, l.ex.ln1, nt, mut js)
+    if w := d.layers[li]
+        wide := w.gate.rows
+        js.add("att in", self.kp.prod(w.qkv, self.h, 0, self.raw, w.qkv.rows, nt, false, false))
+        js.add("att gate", self.kp.prod(w.gate, self.h, 0, d.g, wide, nt, false, false))
+        for j in mm01_scan(d, w, self.raw, nt)
+            js.add("scan", [j])
+        js.add("norm", [self.rows_norm(d.o, w.norm, wide, nt)])
+        js.add("att gate", [gpu.Job(
+            p: d.ps["gate"],
+            bufs: [d.o, d.g],
+            consts: [nt * wide],
+            n: nt * wide,
+        )])
+        js.add("att out", self.kp.prod(w.o, d.o, 0, self.y, self.dim, nt, false, false))
+    elif qkv := l.qkv
+        if k := self.kv.at.get(li)
+            self.att_jobs(l, qkv, k, pos0, nt, li, mut js)
+        if o := l.o
+            js.add("att out", self.kp.prod(o, self.o2, 0, self.y, self.dim, nt, false, false))
+    self.mm01_take(d, nt, mut js)
+    self.norm_x(d.ln2[li], none, nt, mut js)
+    if e := l.moe
+        if b := self.ex
+            self.moe_jobs(e, b, nt, mut js, keep: true)
+    else
+        self.mlp_out(l, self.y, nt, mut js)
+    self.mm01_take(d, nt, mut js)
+
+## The residual becomes `y` and the normed input `h` times the model's share.
+fn HybDev.mm01_take(self, d HybMm01, nt int, mut js HybJobs)
+    js.add("add", [gpu.Job(
+        p: d.ps["take"],
+        bufs: [self.h, self.y, self.x],
+        consts: [fbits(d.alpha), nt * self.dim],
+        n: nt * self.dim,
+    )])
+
+## The products `raw` of `nt` tokens through the SiLU, then the heads' sums: their outputs in `HybMm01.o`.
+fn mm01_scan(d HybMm01, w HybMm01Layer, raw gpu.Buffer, nt int) List[gpu.Job]
+    wide := w.gate.rows
+    [
+        gpu.Job(p: d.ps["silu"], bufs: [raw], consts: [3 * nt * wide], n: 3 * nt * wide),
+        gpu.Job(p: d.ps["scan"], bufs: [raw, w.dec, w.st.s0, d.o], consts: [wide, nt], n: wide),
+    ]
+
+HYB_MM01_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    #define LA_HD (4 * LA_N)
+
+    kernel void mm01_silu(device float *x [[buffer(0)]], constant int &n [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] = x[i] / (1.0f + exp(-x[i]));
+    }
+
+    // Number j of a head's output for each of nt tokens: its state's row j, which decays and takes the key times number j of the
+    // value, times the query. A head's row of x is its query, key and value.
+    kernel void mm01_scan(device const float *x [[buffer(0)]], device const float *dec [[buffer(1)]], device float4 *st [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &wide [[buffer(4)]], constant int &nt [[buffer(5)]],
+        uint gid [[thread_position_in_grid]]) \{
+        int g = int(gid);
+        if (g >= wide) return;
+        int h = g / LA_HD;
+        int j = g % LA_HD;
+        float d = dec[h];
+        float4 s[LA_N];
+        for (int i = 0; i < LA_N; i++) s[i] = st[g * LA_N + i];
+        for (int t = 0; t < nt; t++) \{
+            device const float *q = x + long(t) * long(3 * wide) + long(3 * h * LA_HD);
+            device const float *k = q + LA_HD;
+            float v = k[LA_HD + j];
+            float a = 0.0f;
+            for (int i = 0; i < LA_N; i++) \{
+                float4 kv = float4(k[4 * i], k[4 * i + 1], k[4 * i + 2], k[4 * i + 3]);
+                float4 qv = float4(q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]);
+                s[i] = s[i] * d + kv * v;
+                a += dot(qv, s[i]);
+            }
+            out[long(t) * long(wide) + long(g)] = a;
+        }
+        for (int i = 0; i < LA_N; i++) st[g * LA_N + i] = s[i];
+    }
+
+    kernel void mm01_gate(device float *x [[buffer(0)]], device const float *g [[buffer(1)]], constant int &n [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] = x[i] / (1.0f + exp(-g[i]));
+    }
+
+    kernel void mm01_take(device const float *h [[buffer(0)]], device const float *y [[buffer(1)]], device float *x [[buffer(2)]],
+        constant int &ab [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) < n) x[i] = y[i] + as_type<float>(ab) * h[i];
+    }
+"""
+
+## Two heads of 32 over five tokens, in passes of three and two that go on from each other, against `mm01_advance` and `mm01_read`.
+@needs(fs) @test fn a_decaying_sum_of_heads_is_the_cpus()
+    dev := gpu.open() else return
+    if not dev.msl_simd()
+        return
+    nh := 2
+    hd := 32
+    wide := nh * hd
+    lib := dev.library("#define LA_N {hd / 4}\n{HYB_MM01_MSL}") else err
+        return hyb_fail(err)
+    silu := lib.pipeline(dev, "mm01_silu") else err
+        return hyb_fail(err)
+    scan := lib.pipeline(dev, "mm01_scan") else err
+        return hyb_fail(err)
+    nt := 5
+    x := [(3.0 * v).to_f32().to_float() for v in q35_noise(nt * 3 * wide, 3)]
+    dec := [0.5, 0.875]
+    st := hyb_zeros(dev, wide * hd)?
+    out := hyb_zeros(dev, nt * wide)?
+    w := fbuf(dev, dec)?
+    mut got := List[float]()
+    for part in [(0, 3), (3, 2)]
+        raw := fbuf(dev, x[part.0 * 3 * wide..(part.0 + part.1) * 3 * wide])?
+        hyb_test_run(dev, [
+            gpu.Job(p: silu, bufs: [raw], consts: [part.1 * 3 * wide], n: part.1 * 3 * wide),
+            gpu.Job(p: scan, bufs: [raw, w, st, out], consts: [wide, part.1], n: wide),
+        ])?
+        got.extend(out.read_f32(part.1 * wide))
+    mut s := [0.0 for _i in 0..1 + nh * hd * hd]
+    for t in 0..nt
+        qkv := [silu1(v) for v in x[t * 3 * wide..(t + 1) * 3 * wide]]
+        mut row := List[float]()
+        for h in 0..nh
+            row.extend(qkv[(3 * h + 1) * hd..(3 * h + 3) * hd])
+        s = mm01_advance(s, row, dec, nh, hd)
+        want := mm01_read(qkv, s, nh, hd)
+        for i in 0..wide
+            g := got[t * wide + i]
+            assert(
+                (g - want[i]).abs() < 1e-3 * want[i].abs().max(1.0),
+                "token {t}, number {i}: {g} for {want[i]}",
+            )

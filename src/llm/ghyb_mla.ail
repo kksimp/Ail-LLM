@@ -21,44 +21,58 @@ struct HybMla
     rope int
     vd int
     nh int
-    ## The numbers of a key: `rope + rank`, and zeros up to whole SIMD groups.
+    ## The numbers of a key: `rope + rank`, and zeros up to those of the model's widest layer in whole SIMD groups.
     wide int
     eps float
+    ## Zeros after the rotated part, the layer whose keys it reads (-1: its own), its scores' scale (0: the model's), the scales and
+    ## shifts of its query heads by the position (`ssmax_in`), and the norm of the rotated part.
+    pad int = 0
+    src int = -1
+    sc float = 0.0
+    sinks gpu.Buffer? = none
+    ss gpu.Buffer? = none
+    ropen gpu.Buffer? = none
+    ## The attention's kernels for its heads and window.
+    at GemAtt
 
 ## The numbers of one key of `a` on the device.
 fn mla_wide(a Mla) int
-    (a.rank + a.rope + 31) / 32 * 32
+    (a.rank + a.rope + a.pad + 31) / 32 * 32
 
 ## Why the plan cannot run the latent attention of layer `l`, or "".
 fn hyb_mla_why(m Model, l Layer) str
     a := l.mla else return ""
     c := m.cfg
-    if a.pad != 0
-        or a.tail != 0
-        or a.src >= 0
-        or not a.ss.is_empty()
-        or a.sc != 0.0
-        or not a.kn.is_empty()
+    if a.pad > 0 and a.rope > 0 or a.src >= 0 and not has_mla(m.layers[a.src])
         return "this latent attention is not in the plan"
-    if a.nh != c.n_heads or a.rope != (if c.n_rot == 0 then c.hd else c.n_rot)
+    if a.rope != (if a.pad > 0 then 0 elif c.n_rot == 0 then c.hd else c.n_rot)
         return "latent attention of {a.nh} heads, {a.rope} numbers of them rotated"
-    if [a.rank, a.nope, a.rope, a.vd].any(|n| n % 4 != 0) or a.rope == 0 or mla_wide(a) > 1024
+    if [a.rank, a.nope, a.rope, a.vd].any(|n| n % 4 != 0) or mla_wide(a) > 1024
         return "latents of {a.rank} beside {a.rope}, heads of {a.nope} and values of {a.vd}"
-    if l.rope and m.inv_freq.len() != a.rope / 2
+    if not l.sinks.is_empty() and (m.dsa == none and m.ern == none or l.swa and hy4f_of(m) == none)
+        return "latent attention with sinks over every position"
+    inv := if l.swa and not m.inv_swa.is_empty() then m.inv_swa else m.inv_freq
+    if l.rope and inv.len() != a.rope / 2
         return "a rotation of part of a head"
     for b in m.layers
-        if z := b.mla
-            if z.nh > 0 and mla_wide(z) != mla_wide(a)
-                return "latents of several widths"
-        elif hyb_att(b)
+        if hyb_heads(m, b) and not has_mla(b)
             return "latent attention beside another kind"
     ""
 
 ## The matrices of `l`'s latent attention that run in the file's blocks.
 fn hyb_mla_mats(a Mla) List[QLin]
-    a.q.concat([a.kv_a])
+    if a.src < 0 then a.q.concat([a.kv_a]) else a.q
 
-fn hyb_mla(dev gpu.Device, m Model, a Mla, how KHow) HybMla ! Fail
+## `a` on the device, its keys `wide` numbers; `at` runs its heads.
+fn hyb_mla(
+    dev gpu.Device,
+    m Model,
+    a Mla,
+    how KHow,
+    sinks List[float],
+    wide int,
+    at GemAtt,
+) HybMla ! Fail
     # A head's rows a task.
     kbs := if a.k_b.is_empty() then [mla_kb_rows(m, a, h) par for h in 0..a.nh] else [
         mla_halves(m, a.k_b[0], h * a.rank, a.rank) par
@@ -73,7 +87,7 @@ fn hyb_mla(dev gpu.Device, m Model, a Mla, how KHow) HybMla ! Fail
         qn: if a.q.len() == 2 then fbuf(dev, a.q_norm)? else none,
         q2: if a.q.len() == 2 then kmat(dev, m, [a.q[1]], how)? else none,
         kv: kmat(dev, m, [a.kv_a], how)?,
-        kn: fbuf(dev, a.kv_norm)?,
+        kn: fbuf(dev, if a.src < 0 then a.kv_norm else [0.0])?,
         kb: mla_join(dev, kbs)?,
         vb: mla_join(dev, vbs)?,
         rank: a.rank,
@@ -81,8 +95,18 @@ fn hyb_mla(dev gpu.Device, m Model, a Mla, how KHow) HybMla ! Fail
         rope: a.rope,
         vd: a.vd,
         nh: a.nh,
-        wide: mla_wide(a),
+        wide: wide,
         eps: mla_eps(m, a),
+        pad: a.pad,
+        src: a.src,
+        sc: a.sc,
+        ss: hyb_floats(dev, a.ss.concat(a.sb))?,
+        sinks: if dsa_sinks(m) then fbuf(
+            dev,
+            if sinks.is_empty() then [-1e30 for _h in 0..a.nh] else sinks,
+        )? else none,
+        ropen: hyb_floats(dev, a.kn)?,
+        at: at,
     )
 
 ## Rows `r0..r0 + n` of `q` in half precision.
@@ -113,9 +137,12 @@ fn mla_join(dev gpu.Device, bs List[bytes]) gpu.Buffer ! Fail
         at += x.len()
     b
 
-## The latent attention of `nt` tokens whose normed inputs `h` holds: the output matrix's input in `qb`.
-fn HybDev.mla_jobs(self, a HybMla, rot int, st DevState, pos0 int, nt int, mut js HybJobs)
-    k := self.mla else return
+## The latent attention of layer `li` for `nt` tokens whose normed inputs `h` holds: the output matrix's input in `qb`.
+fn HybDev.mla_jobs(self, a HybMla, l HybLayer, li int, pos0 int, nt int, mut js HybJobs)
+    st := self.kv.at.get(if a.src < 0 then li else a.src) else return
+    k := a.at
+    rot := l.rot
+    inv := if l.win > 0 and self.inv_swa.size() > 4 then self.inv_swa else self.inv
     hq := a.nope + a.rope
     if q2 := a.q2
         js.add("q a", self.kp.prod(a.q, self.h, 0, self.o2, a.q.rows, nt, false, false))
@@ -126,42 +153,96 @@ fn HybDev.mla_jobs(self, a HybMla, rot int, st DevState, pos0 int, nt int, mut j
             n: 256 * nt,
             tg: 256,
         )])
+        self.ern_gate(li, self.o2, nt, mut js)
         js.add("q b", self.kp.prod(q2, self.o2, 0, self.raw, a.nh * hq, nt, false, false))
     else
         js.add("q", self.kp.prod(a.q, self.h, 0, self.raw, a.nh * hq, nt, false, false))
-    js.add("kv a", self.kp.prod(a.kv, self.h, 0, self.cv, a.rank + a.rope, nt, false, false))
-    mag := fbits(self.rope_mag)
-    js.add("keys", [gpu.Job(
-        p: self.ps["mla_kv"],
-        bufs: [self.cv, a.kn, self.inv, st.s0, st.s1],
-        consts: [a.rank, a.rope, a.wide, pos0, rot, mag, fbits(a.eps)],
-        n: 256 * nt,
-        tg: 256,
-    )])
+    mag := fbits(if l.mag > 0.0 then l.mag else 1.0)
+    if a.src < 0
+        rs := a.rank + a.rope
+        js.add("kv a", self.kp.prod(a.kv, self.h, 0, self.cv, rs, nt, false, false))
+        if w := a.ropen
+            js.add("keys", [self.each(
+                "mla_rn",
+                [self.cv, w],
+                [a.rank, a.rope, fbits(self.eps)],
+                nt,
+            )])
+        js.add("keys", [gpu.Job(
+            p: self.ps["mla_kv"],
+            bufs: [self.cv, a.kn, inv, st.s0, st.s1],
+            consts: [a.rank, a.rope, a.wide, pos0, rot, mag, fbits(a.eps), a.pad],
+            n: 256 * nt,
+            tg: 256,
+        )])
     js.add("queries", [gpu.Job(
         p: self.ps["mla_q"],
-        bufs: [self.raw, a.kb, self.inv, self.qb],
-        consts: [a.nh, a.nope, a.rope, a.rank, a.wide, pos0, rot, mag, nt],
+        bufs: [self.raw, a.kb, inv, self.qb],
+        consts: [a.nh, a.nope, a.rope, a.rank, a.wide, pos0, rot, mag, nt, a.pad],
         n: nt * a.nh * a.wide,
     )])
-    js.add("attn", k.jobs(
-        self.qb,
-        st,
-        self.sc,
-        self.o2,
-        [pos0, a.nh, 1, a.wide],
-        self.kv.maxn,
-        self.att_scale,
-        nt,
-    ))
+    if w := a.ss
+        js.add("queries", [self.each(
+            "ssmax",
+            [self.qb, w],
+            [a.wide, a.nh, pos0],
+            nt * a.nh * a.wide,
+        )])
+    scale := if a.sc > 0.0 then a.sc else self.att_scale
+    mut picks := false
+    if d := self.dsa
+        if l.win > 0 and a.sinks != none
+            picks = true
+            js.add("attn", [self.dsa_window(
+                d,
+                st,
+                DsaShape(nh: a.nh, nkv: 1, hd: a.wide, scale: scale, sinks: a.sinks),
+                l.win,
+                pos0,
+                nt,
+            )])
+        if l.win == 0
+            picks = self.dsa_attn(
+                d,
+                d.layers[li],
+                st,
+                self.kv.at.get(self.layers.len() + li),
+                DsaShape(
+                    nh: a.nh,
+                    nkv: 1,
+                    hd: a.wide,
+                    scale: scale,
+                    rot: rot,
+                    mag: mag,
+                    sinks: a.sinks,
+                    pools: if p := self.kv.at.get(2 * self.layers.len() + li) then p.s0 else none,
+                ),
+                pos0,
+                nt,
+                mut js,
+            )
+    if not picks
+        js.add("attn", k.jobs(
+            self.qb,
+            st,
+            self.sc,
+            self.o2,
+            [pos0, a.nh, 1, a.wide],
+            self.kv.maxn,
+            scale,
+            nt,
+        ))
     js.add("values", [gpu.Job(
         p: self.ps["mla_v"],
         bufs: [self.o2, a.vb, self.qb],
         consts: [a.nh, a.vd, a.rank, a.wide, nt],
         n: nt * a.nh * a.vd,
     )])
+    if e := self.ern
+        js.add("values", [self.ern_mix(e, li, self.qb, a.nh, a.vd, nt)])
+        js.add("att gate", [self.ern_gated(e, e.t, self.qb, nt * a.nh * a.vd)])
 
-HYB_MLA_KERNELS := ["mla_kv", "mla_q", "mla_v"]
+HYB_MLA_KERNELS := ["mla_kv", "mla_q", "mla_v", "mla_rn", "ssmax"]
 
 HYB_MLA_MSL := """
     #ifdef __METAL_VERSION__
@@ -192,7 +273,7 @@ HYB_MLA_MSL := """
     kernel void hyb_mla_kv(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *inv [[buffer(2)]],
         device half *kc [[buffer(3)]], device half *vc [[buffer(4)]], constant int &rank [[buffer(5)]], constant int &rope [[buffer(6)]],
         constant int &wide [[buffer(7)]], constant int &pos0 [[buffer(8)]], constant int &rot [[buffer(9)]],
-        constant int &magb [[buffer(10)]], constant int &epsb [[buffer(11)]], uint t [[thread_position_in_threadgroup]],
+        constant int &magb [[buffer(10)]], constant int &epsb [[buffer(11)]], constant int &pad [[buffer(12)]], uint t [[thread_position_in_threadgroup]],
         uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
         threadgroup float sh[8];
         device const float *row = x + long(g) * long(rank + rope);
@@ -206,8 +287,9 @@ HYB_MLA_MSL := """
         float r = rsqrt(s / float(rank) + as_type<float>(epsb));
         for (int i = int(t); i < wide; i += 256) \{
             vc[at + i] = i < rank ? half(row[i] * r * w[i]) : half(0.0f);
-            int c = i - rope;
-            if (c < 0) kc[at + i] = half(mla_turn(row + rank, inv, i, rope, pos0 + int(g), rot, as_type<float>(magb)));
+            int c = i - rope - pad;
+            if (i < rope) kc[at + i] = half(mla_turn(row + rank, inv, i, rope, pos0 + int(g), rot, as_type<float>(magb)));
+            else if (c < 0) kc[at + i] = half(0.0f);
             else kc[at + i] = c < rank ? half(row[c] * r * w[c]) : half(0.0f);
         }
     }
@@ -216,17 +298,38 @@ HYB_MLA_MSL := """
     kernel void hyb_mla_q(device const float *raw [[buffer(0)]], device const half *kb [[buffer(1)]], device const float *inv [[buffer(2)]],
         device float *out [[buffer(3)]], constant int &nh [[buffer(4)]], constant int &nope [[buffer(5)]], constant int &rope [[buffer(6)]],
         constant int &rank [[buffer(7)]], constant int &wide [[buffer(8)]], constant int &pos0 [[buffer(9)]], constant int &rot [[buffer(10)]],
-        constant int &magb [[buffer(11)]], constant int &nt [[buffer(12)]], uint gid [[thread_position_in_grid]]) \{
+        constant int &magb [[buffer(11)]], constant int &nt [[buffer(12)]], constant int &pad [[buffer(13)]],
+        uint gid [[thread_position_in_grid]]) \{
         int i = int(gid) % wide;
         int th = int(gid) / wide;
         if (th >= nt * nh) return;
         device const float *row = raw + long(th) * long(nope + rope);
-        int c = i - rope;
+        int c = i - rope - pad;
         float y = 0.0f;
-        if (c < 0) y = mla_turn(row + nope, inv, i, rope, pos0 + th / nh, rot, as_type<float>(magb));
-        else if (c < rank)
+        if (i < rope) y = mla_turn(row + nope, inv, i, rope, pos0 + th / nh, rot, as_type<float>(magb));
+        else if (c >= 0 && c < rank)
             y = mla_dot((device const half4 *)(kb + (long(th % nh) * long(rank) + long(c)) * long(nope)), (device const float4 *)row, nope);
         out[gid] = y;
+    }
+
+    // The rotated part of each token's key, its last rope numbers, RMS-normed by w. A thread a token.
+    kernel void hyb_mla_rn(device float *x [[buffer(0)]], device const float *w [[buffer(1)]], constant int &rank [[buffer(2)]],
+        constant int &rope [[buffer(3)]], constant int &epsb [[buffer(4)]], constant int &nt [[buffer(5)]], uint t [[thread_position_in_grid]]) \{
+        if (int(t) >= nt) return;
+        device float *v = x + long(t) * long(rank + rope) + long(rank);
+        float s = 0.0f;
+        for (int i = 0; i < rope; i++) s += v[i] * v[i];
+        float r = rsqrt(s / float(rope) + as_type<float>(epsb));
+        for (int i = 0; i < rope; i++) v[i] = v[i] * r * w[i];
+    }
+
+    // Each of a token's nh heads of w numbers times s[h] * ln(its positions) + s[nh + h].
+    kernel void hyb_ssmax(device float *x [[buffer(0)]], device const float *s [[buffer(1)]], constant int &w [[buffer(2)]],
+        constant int &nh [[buffer(3)]], constant int &pos0 [[buffer(4)]], constant int &n [[buffer(5)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        int th = int(i) / w;
+        int h = th % nh;
+        x[i] *= s[h] * log(float(pos0 + th / nh + 1)) + s[nh + h];
     }
 
     // A thread a number of a head's output: its latent through the head's matrix.
@@ -268,14 +371,14 @@ HYB_MLA_MSL := """
             gpu.Job(
                 p: lib.pipeline(dev, "hyb_mla_kv")?,
                 bufs: [fbuf(dev, kva)?, fbuf(dev, w)?, fbuf(dev, inv)?, kc, vc],
-                consts: [rank, rope, wide, pos0, rot, fbits(mag), fbits(1e-6)],
+                consts: [rank, rope, wide, pos0, rot, fbits(mag), fbits(1e-6), 0],
                 n: 256 * nt,
                 tg: 256,
             ),
             gpu.Job(
                 p: lib.pipeline(dev, "hyb_mla_q")?,
                 bufs: [fbuf(dev, raw)?, put(kb)?, fbuf(dev, inv)?, qo],
-                consts: [nh, nope, rope, rank, wide, pos0, rot, fbits(mag), nt],
+                consts: [nh, nope, rope, rank, wide, pos0, rot, fbits(mag), nt, 0],
                 n: nt * nh * wide,
             ),
             gpu.Job(

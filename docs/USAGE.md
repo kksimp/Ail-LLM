@@ -2667,19 +2667,37 @@ gate, experts without a gate, in a latent width or in chunks, each scaled, or be
 MoE, GroveMoE, Maion-Coder, Step 3.5, Nemotron-H with experts). Qwen 4 runs there too (`src/llm/ghyb_q4x.ail`): its residual
 streams, the attention over the blocks that each token picks, and the n-gram layer; the usual IQ4_XS files have no product on a Mac's GPU yet and
 stay on the CPU. Inkling 2 runs there as well (`src/llm/ghyb_ink.ail`), looped or not: its attention over depth, its convolutions of keys, values and
-outputs, its bias by distance and the messages between the passes of a loop. What a layer has follows from the file. The recurrent states are in single precision and read and
-written once a pass, the keys and values in half (in single in Inkling 2's looped form, whose passes add half's errors up); the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
+outputs, its bias by distance and the messages between the passes of a loop. These run there as well:
+
+- attention over the positions or blocks that an indexer picks (`src/llm/ghyb_dsa.ail`, `src/llm/ghyb_mm3.ail`): DeepSeek 3.2, GLM 5, Mistral
+  Large 4, dots.llm3, Hy 4, Mallard, MiniMax-M3 and Maxwell; over compressed positions (`src/llm/ghyb_ds4.ail`): DeepSeek 4 and 4.1;
+  ERNIE 5.5 (`src/llm/ghyb_ern.ail`), which has both;
+- residual streams with maps (`src/llm/ghyb_mhc.ail`): Xing 4, GLM 5.3 Flash and Hy4-Flash with its n-gram memory (`src/llm/ghyb_engram.ail`);
+- delta attention (`src/llm/ghyb_gdn.ail`): Kimi Linear, Ling 3, Kimi K3 and K3.1 with their mixes over depth (`src/llm/ghyb_k3.ail`), Raon-1 and
+  Raon-1 nano (`src/llm/ghyb_raon.ail`), NemoChonk (`src/llm/ghyb_nemo.ail`) and Quokka; MiniMax-Text-01's decaying sums (`src/llm/ghyb_mm01.ail`);
+- layers that repeat (`src/llm/ghyb_loop.ail`): HRM-Text and SenseNova Loop;
+- layers whose residual or norms are of their own kind (`src/llm/ghyb_res.ail`): Ergo, Muse Spark, Beam, Ricursive, Talkie, BitNet and
+  PLaMo 3; PLaMo 2's mixers, Jamba, Quark (`src/llm/ghyb_quark.ail`) and Granite Switch's adapters by token (`src/llm/ghyb_gsw.ail`);
+- Olala's Mamba-3 layers and its attention over turned states (`src/llm/ghyb_ola.ail`); Metis 1.6, whose passes each have their own caches and
+  which looks its earlier passes up in a memory (`src/llm/ghyb_met.ail`).
+
+What a layer has follows from the file. The recurrent states are in single precision and read and
+written once a pass, the keys and values in half (in single in Inkling 2's looped form, whose passes add half's errors up, and the keys that an indexer scores); the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
-[ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, and
+[ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`) and
 biased matrices beside recurrent layers stay on the CPU, which says why. It needs SIMD groups of 32 lanes and heads
 of 32, 64, 128 or 256 numbers.
+
+`tools/gpu_kinds.sh` makes a small file of random weights for each of these kinds and compares the GPU's text with the exact CPU mode's.
 
 `AIL_LLM_HYB_PROF=1` prints each stage's time a pass, `AIL_LLM_HYB_PASS=N` sets the tokens of a pass, `AIL_LLM_HYB_TILES=0` makes
 a prompt's products one token at a time, and `AIL_LLM_HYB_STACK=1` copies the matrices that read the same input into one.
 `AIL_LLM_HYB_ATTP="HEADS PARTS"` sets how a written token's attention is spread: the query heads a threadgroup and the parts of the
 positions (1 to 32); `AIL_LLM_HYB_ATTP=0` gives each key head one threadgroup, as with eight key heads or more on
 Metal. On CUDA and Vulkan one query head is a threadgroup and the parts are as many as fill a card of 46 processors, 8 at most.
-On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`); `AIL_LLM_HYB_AHEAD=0` turns that off.
+On Metal the next token's step is encoded while this one runs (`src/llm/gahead.ail`), on CUDA and Vulkan the list of a step's jobs
+is made once for all positions; `AIL_LLM_HYB_AHEAD=0` turns both off. `AIL_LLM_OWN_TIME=1` prints how long each step's launches and the
+wait for the card take there.
 On CUDA and Vulkan these plans, Gemma 4's and Dory's pack their matrices and multiply as the plan for NVIDIA cards does
 (`src/llm/gkprod_nv.ail`), gate, up and the activation in one product; the routed experts stay in the file's blocks. Hybrid kinds and
 Gemma 4 also make a pass's attention in that plan's tiles (`src/llm/gnv_attw.ail` for heads of 512 numbers), a token's in parts on all
@@ -2691,12 +2709,12 @@ a token's attention adds the attention's parts itself (off until it is timed).
 ## Gemma 4 on the GPU
 
 `--gpu-token gem` (`stdf` and `stdh` mean the same for these models) runs whole tokens and prompts of up to 256 tokens a pass on
-the GPU (`src/llm/ggem.ail`): Gemma 4's decoders without experts, with their window and global layers, per-layer inputs and the
+the GPU (`src/llm/ggem.ail`): Gemma 4's decoders, the mixture of experts (26B A4B) among them, with their window and global layers, per-layer inputs and the
 layers that read an earlier layer's keys and values. Of a prompt only the last token goes through those last layers, as on the
 CPU. Gemma 3n (`src/llm/ggem3n.ail`) runs on the same plan, with its four streams, LAuReL and activation sparsity. The table of
 per-layer embeddings stays in the file and is read a row a token by the CPU. Cache, `--prefix-file` and kept
 starts are `--gpu-token hyb`'s. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
-[ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-gemma-4)). The mixture of experts (26B A4B) stays on the CPU, which says why. It
+[ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-gemma-4)). It
 needs SIMD groups of 32 lanes. `AIL_LLM_GEM_PROF`, `_PASS`, `_TILES`, `_STACK` and `_AHEAD` are the `AIL_LLM_HYB_` switches above.
 
 ## Loop counts (Dory 2.0)

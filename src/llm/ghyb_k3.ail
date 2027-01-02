@@ -1,0 +1,148 @@
+use std.gpu
+
+# Kimi K3's and K3.1's depth mix (kimik3.ail) on the plan of ghyb.ail: the inputs of every `block`-th layer are kept, that layer's
+# residual starts again from its attention's output, and what each part and the head read is a softmax mix of the kept states and
+# the residual. Delta attention, latent attention, the indexer and the experts are the plan's own.
+
+struct HybK3
+    block int
+    ## The scores' weights before each layer's attention and MLP, and before the head.
+    ars List[gpu.Buffer]
+    frs List[gpu.Buffer]
+    out gpu.Buffer
+    ## The kept states, `tm` rows each, and a pass's mixes.
+    bank gpu.Buffer
+    mid gpu.Buffer
+    tm int
+    ps Map[str, gpu.Pipeline]
+
+## The most states the mix reads.
+K3_STATES := 64
+
+fn hyb_k3_why(k K3, layers int) str
+    if k.block > 0 and layers / k.block + 2 > K3_STATES
+        return "a depth mix of {layers / k.block + 2} states"
+    ""
+
+## The parts for passes of `tm` tokens; none for another model.
+fn hyb_k3(dev gpu.Device, m Model, how KHow, tm int) HybK3? ! Fail
+    k := m.k3 else return none
+    if k.block == 0
+        return none
+    lib := dev.library(HYB_K3_MSL) else err
+        return hyb_fail(err)
+    mut ps := Map[str, gpu.Pipeline]()
+    for n in ["mix", "start"]
+        ps[n] = lib.pipeline(dev, "k3_{n}") else err
+            return hyb_fail(err)
+    HybK3(
+        block: k.block,
+        ars: [fbuf(dev, l.ars)? for l in k.layers],
+        frs: [fbuf(dev, l.frs)? for l in k.layers],
+        out: fbuf(dev, k.out_rs)?,
+        bank: hyb_zeros(dev, ((m.layers.len() + k.block - 1) / k.block) * tm * m.cfg.dim)?,
+        mid: hyb_zeros(dev, tm * m.cfg.dim)?,
+        tm: tm,
+        ps: ps,
+    )
+
+## The norm by `ln` in `h` of the mix by `w` of the first `n` kept states and the residual, of `nt` tokens from `from` on.
+fn HybDev.k3_read(
+    self,
+    d HybK3,
+    n int,
+    w gpu.Buffer,
+    ln gpu.Buffer,
+    from int,
+    nt int,
+    mut js HybJobs,
+)
+    if n > 0
+        js.add("depth mix", [gpu.Job(
+            p: d.ps["mix"],
+            bufs: [self.x, d.bank, w, d.mid],
+            consts: [self.dim, n, d.tm, fbits(self.eps), from],
+            n: 256 * nt,
+            tg: 256,
+        )])
+    js.add("norm", [
+        if n > 0 then self.norm(d.mid, 0, ln, self.h, nt) else self.norm(
+            self.x,
+            4 * from * self.dim,
+            ln,
+            self.h,
+            nt,
+        ),
+    ])
+
+## Layer `li`'s attention output `y` into the residual of `nt` tokens; false where the plan's own sum does it.
+fn HybDev.k3_take(self, d HybK3, li int, nt int, mut js HybJobs) bool
+    if li % d.block != 0
+        return false
+    js.add("depth mix", [gpu.Job(
+        p: d.ps["start"],
+        bufs: [self.x, self.y, d.bank],
+        consts: [li / d.block * d.tm * self.dim, nt * self.dim],
+        n: nt * self.dim,
+    )])
+    true
+
+HYB_K3_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // A threadgroup a token: the softmax of each state's RMS norm dotted with w (nb kept ones of tm rows each, then x), and the sum
+    // of the states as they are by it.
+    kernel void k3_mix(device const float *x [[buffer(0)]], device const float *bank [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &dim [[buffer(4)]], constant int &nb [[buffer(5)]], constant int &tm [[buffer(6)]],
+        constant int &epsb [[buffer(7)]], constant int &from [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[16];
+        float sc[64];
+        long row = long(int(g) + from) * long(dim);
+        float top = -1e30f;
+        for (int s = 0; s <= nb; s++) \{
+            long at = long(s) * long(tm) * long(dim) + row;
+            float q = 0.0f;
+            float d = 0.0f;
+            for (int i = int(t); i < dim; i += 256) \{
+                float v = s < nb ? bank[at + i] : x[row + i];
+                q += v * v;
+                d += v * w[i];
+            }
+            sh[2 * sg] = simd_sum(q);
+            sh[2 * sg + 1] = simd_sum(d);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            q = 0.0f;
+            d = 0.0f;
+            for (int k = 0; k < 8; k++) \{
+                q += sh[2 * k];
+                d += sh[2 * k + 1];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            sc[s] = d * rsqrt(q / float(dim) + as_type<float>(epsb));
+            top = max(top, sc[s]);
+        }
+        float all = 0.0f;
+        for (int s = 0; s <= nb; s++) \{
+            sc[s] = exp(sc[s] - top);
+            all += sc[s];
+        }
+        long o = long(g) * long(dim);
+        for (int i = int(t); i < dim; i += 256) \{
+            float v = x[row + i] * sc[nb];
+            for (int s = 0; s < nb; s++) v += sc[s] * bank[long(s) * long(tm) * long(dim) + row + i];
+            out[o + i] = v / all;
+        }
+    }
+
+    // The residual is kept from number `at` on, and starts again as y.
+    kernel void k3_start(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device float *bank [[buffer(2)]],
+        constant int &at [[buffer(3)]], constant int &n [[buffer(4)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= n) return;
+        bank[at + int(i)] = x[i];
+        x[i] = y[i];
+    }
+"""

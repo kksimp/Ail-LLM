@@ -1,0 +1,407 @@
+use std.gpu
+
+# NemoChonk (nemo.ail) on the plan of ghyb.ail: three residual streams that every sublayer reads by weights and writes back to, delta
+# nets of `NEMO_HH` updates a token whose outputs are gated before their norm, and attention over the positions its indexer picks
+# (ghyb_dsa.ail). The products, the experts and the MLPs are ghyb.ail's.
+
+## A recurrent layer on the device: its products (q, k, v, the gate, the rates, the decays) and the convolution's taps in the order
+## of the rows they give.
+struct HybNemoRec
+    inp KMat
+    w gpu.Buffer
+    dt gpu.Buffer
+    a gpu.Buffer
+    norm gpu.Buffer
+    nh int
+    hk int
+    hv int
+    dc int
+    conv int
+
+## A sublayer's read: 12 numbers by which the sublayer before it still has to write (its `write` and `mix`; the first number of all
+## tells whether), then its own three.
+struct HybNemoLayer
+    att gpu.Buffer
+    moe gpu.Buffer?
+    pre gpu.Buffer
+    mlp gpu.Buffer?
+    rec HybNemoRec?
+
+pub struct HybNemo
+    ps Map[str, gpu.Pipeline]
+    layers List[HybNemoLayer]
+    head gpu.Buffer
+    ein gpu.Buffer
+    ## The lowest log decay a token, 0 for none, and whether the products go head by head (`Nemo.by_head`).
+    decay_min float
+    by_head bool
+
+## Why the plan cannot run NemoChonk's parts, or "".
+fn hyb_nemo_why(m Model, nk Nemo) str
+    c := m.cfg
+    if m.fold != none or c.norm_ln or c.norm_groups > 1 or c.residual_scale != 1.0
+        return "the weights are folded or its norms are not the plan's"
+    if c.hd % 32 != 0 or c.hd > 256 or c.n_heads % c.n_kv.max(1) != 0
+        return "{c.n_heads} heads of {c.hd} for {c.n_kv} key heads"
+    d := m.dsa else return "an attention without an indexer"
+    if why := nonempty(hyb_dsa_why(m, d))
+        return why
+    for i, l in m.layers.enumerate()
+        if g := l.gdn
+            if g.dc < 2 or g.dc > 16 or g.hk % 32 != 0 or g.hk > 256 or g.nv * g.hv % 4 != 0
+                return "a delta net of {g.nv} heads of {g.hk} by {g.hv}, {g.dc} taps"
+        elif d.layers[i] == none
+            return "an attention layer without an indexer"
+        if has_moe(l)
+            if why := nonempty(hyb_moe_why(m, l))
+                return why
+    for q in hyb_nemo_mats(m, nk)
+        if not q.bias.is_empty()
+            return "a matrix has a bias"
+    ""
+
+## The matrices that run as single products.
+fn hyb_nemo_mats(m Model, nk Nemo) List[QLin]
+    mut qs := List[QLin]()
+    for i, l in m.layers.enumerate()
+        qs.extend([l.q, l.k, l.v, l.o])
+        qs.extend(nk.layers[i].rec)
+        if d := m.dsa
+            if ix := d.layers[i]
+                qs.extend(hyb_dsa_mats(ix))
+        qs.extend(
+            if has_moe(l) then hyb_moe_mats(l) elif l.ln2.is_empty() then [] else [l.up, l.down],
+        )
+    qs
+
+## The numbers of a token of layer `l`'s products, of its convolution and of its heads' outputs.
+fn hyb_nemo_wide(m Model, l Layer) List[int]
+    g := l.gdn else return [l.q.rows + l.k.rows + l.v.rows, 1, 1]
+    [gdn_conv(g) + g.nv * g.hv + g.nv * (g.hh + 1), gdn_conv(g), g.nv * g.hv]
+
+fn hyb_nemo_read(dev gpu.Device, before List[NemoHc], read List[float]) gpu.Buffer ! Fail
+    w := if h := before.first() then h.write.concat(h.mix) else [0.0 for _i in 0..12]
+    fbuf(dev, [if before.is_empty() then 0.0 else 1.0].concat(w).concat(read))?
+
+## NemoChonk's parts on the device for passes of `tm` tokens; none for another model.
+fn hyb_nemo(dev gpu.Device, m Model, tm int, how KHow) HybNemo? ! Fail
+    nk := m.nemo else return none
+    mut before := List[NemoHc]()
+    mut ls := List[HybNemoLayer]()
+    mut p := 1
+    for i, l in m.layers.enumerate()
+        n := nk.layers[i]
+        mut rec := none
+        if g := l.gdn
+            p = g.hk / 32
+            kd := g.nv * g.hk * g.dc
+            vd := g.nv * g.hv * g.dc
+            # `gnemo_taps` put the updates first; the rows have the heads first then.
+            k := g.w[kd..(1 + g.hh) * kd]
+            v := g.w[(1 + g.hh) * kd..(1 + g.hh) * kd + g.hh * vd]
+            rec = HybNemoRec(
+                inp: kmat(dev, m, [l.q, l.k, l.v].concat(n.rec), how)?,
+                w: fbuf(
+                    dev,
+                    if nk.by_head then g.w[..kd].concat(by_update(k, g.hh, g.nv)).concat(by_update(
+                        v,
+                        g.hh,
+                        g.nv,
+                    )) else g.w,
+                )?,
+                dt: fbuf(dev, g.dt)?,
+                a: fbuf(dev, g.a)?,
+                norm: fbuf(dev, g.norm)?,
+                nh: g.nv,
+                hk: g.hk,
+                hv: g.hv,
+                dc: g.dc,
+                conv: gdn_conv(g),
+            )
+        att := hyb_nemo_read(dev, before, n.att.read)?
+        before = [n.att]
+        mut mlp := none
+        if not n.mlp.read.is_empty()
+            mlp = hyb_nemo_read(dev, before, n.mlp.read)?
+            before = [n.mlp]
+        ls.push(HybNemoLayer(
+            att: att,
+            moe: if n.moe_read.is_empty() then none else hyb_nemo_read(dev, [], n.moe_read)?,
+            pre: fbuf(dev, if n.pre_norm.is_empty() then [0.0] else n.pre_norm)?,
+            mlp: mlp,
+            rec: rec,
+        ))
+    mut ps := Map[str, gpu.Pipeline]()
+    lib := dev.library("#define NM_P {p}\n#define NM_R {NEMO_HH}\n{HYB_NEMO_MSL}") else err
+        return hyb_fail(err)
+    for e in ["spread", "read", "conv", "net", "norm"]
+        ps[e] = lib.pipeline(dev, "nm_{e}") else err
+            return Fail(msg: "nm_{e}: {err}")
+    HybNemo(
+        ps: ps,
+        layers: ls,
+        head: hyb_nemo_read(dev, before, nk.head_read)?,
+        ein: hyb_zeros(dev, tm * m.cfg.dim)?,
+        decay_min: nk.decay_min,
+        by_head: nk.by_head,
+    )
+
+## The states of the recurrent layer `g`.
+fn hyb_nemo_state(dev gpu.Device, g Gdn) DevState ! Fail
+    DevState(
+        gdn: true,
+        s0: hyb_zeros(dev, (g.dc - 1) * gdn_conv(g))?,
+        s1: hyb_zeros(dev, g.nv * g.hv * g.hk)?,
+    )
+
+# ---- Jobs ----
+
+## `out` = the norm by `w` of what `r` reads of the streams, for `nt` tokens from token `from` on, which first take what the sublayer
+## before left in `y` where `r` says so.
+fn HybDev.nemo_read(
+    self,
+    d HybNemo,
+    r gpu.Buffer,
+    w gpu.Buffer,
+    out gpu.Buffer,
+    from int,
+    nt int,
+) gpu.Job
+    gpu.Job(
+        p: d.ps["read"],
+        bufs: [self.x, self.y, r, w, out],
+        consts: [self.dim, fbits(self.eps), from],
+        n: 256 * nt,
+        tg: 256,
+    )
+
+## Layer `li` of `nt` tokens at positions `pos0` on.
+fn HybDev.nemo_layer(self, d HybNemo, li int, pos0 int, nt int, mut js HybJobs)
+    l := self.layers[li]
+    w := d.layers[li]
+    js.add("streams", [self.nemo_read(d, w.att, l.ln, self.h, 0, nt)])
+    if r := w.moe
+        js.add("streams", [self.nemo_read(d, r, w.pre, self.mid, 0, nt)])
+    if g := w.rec
+        if st := l.rec
+            self.nemo_rec(d, g, st, nt, mut js)
+    elif qkv := l.qkv
+        if k := self.kv.at.get(li)
+            self.att_jobs(l, qkv, k, pos0, nt, li, mut js)
+    if o := l.o
+        js.add("att out", self.kp.prod(o, self.o2, 0, self.y, self.dim, nt, false, false))
+    r := w.mlp else return
+    ln2 := l.ln2 else return
+    js.add("streams", [self.nemo_read(d, r, ln2, self.h, 0, nt)])
+    e := l.moe else
+        self.mlp_out(l, self.y, nt, mut js)
+        return
+    if b := self.ex
+        self.moe_jobs(e, b, nt, mut js, keep: true, from: self.mid)
+        if l.down != none
+            self.mlp_out(l, self.o2, nt, mut js)
+            js.add("add", [self.each("add", [self.y, self.o2], [fbits(1.0)], nt * self.dim)])
+
+## The delta net of `nt` tokens whose normed inputs `h` holds: the heads' gated and normed outputs in `o2`.
+fn HybDev.nemo_rec(self, d HybNemo, g HybNemoRec, st DevState, nt int, mut js HybJobs)
+    rs := g.inp.rows
+    js.add("gdn in", self.kp.prod(g.inp, self.h, 0, self.raw, rs, nt, false, false))
+    steps := hyb_nemo_steps(d, g, st, [self.raw, self.cv, self.o, self.o2], rs, nt, self.eps)
+    for i, n in ["gdn conv", "gdn", "gdn norm"].enumerate()
+        js.add(n, [steps[i]])
+
+## The convolution, the heads' steps and their norm: of `b` the products, the convolution's sums, the heads' outputs, what comes out.
+fn hyb_nemo_steps(
+    d HybNemo,
+    g HybNemoRec,
+    st DevState,
+    b List[gpu.Buffer],
+    rs int,
+    nt int,
+    eps float,
+) List[gpu.Job]
+    wide := g.nh * g.hv
+    [
+        gpu.Job(
+            p: d.ps["conv"],
+            bufs: [b[0], st.s0, g.w, b[1]],
+            consts: [g.conv, nt, rs, g.dc],
+            n: g.conv,
+        ),
+        gpu.Job(
+            p: d.ps["net"],
+            bufs: [b[1], b[0], g.dt, g.a, st.s1, b[2]],
+            consts: [
+                g.nh,
+                g.hk,
+                g.hv,
+                nt,
+                g.conv,
+                rs,
+                g.conv + wide,
+                fbits(d.decay_min),
+                if d.by_head then 1 else 0,
+            ],
+            n: wide / 4 * 32,
+            tg: 32,
+        ),
+        gpu.Job(
+            p: d.ps["norm"],
+            bufs: [b[2], b[0], g.norm, b[3]],
+            consts: [g.hv, fbits(eps), g.nh, rs, g.conv],
+            n: nt * g.nh * 256,
+            tg: 256,
+        ),
+    ]
+
+HYB_NEMO_MSL := """
+    #ifdef __METAL_VERSION__
+    #include <metal_stdlib>
+    using namespace metal;
+    #endif
+
+    // Each of the three streams of a token's n numbers starts as its embedding row.
+    kernel void nm_spread(device const float *e [[buffer(0)]], device float *x [[buffer(1)]], constant int &n [[buffer(2)]],
+        constant int &all [[buffer(3)]], uint i [[thread_position_in_grid]]) \{
+        if (int(i) >= all) return;
+        int s = int(i) / n;
+        x[i] = e[long(s / 3) * long(n) + long(int(i) % n)];
+    }
+
+    // The streams s of a token take y where r[0] is not 0: s = mix s + write y (r: write, then the mix row by row); then out = the
+    // RMS norm by w of their sum by the last three of r. A threadgroup of 256 a token, the first of them token from.
+    kernel void nm_read(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *r [[buffer(2)]],
+        device const float *w [[buffer(3)]], device float *out [[buffer(4)]], constant int &n [[buffer(5)]], constant int &epsb [[buffer(6)]],
+        constant int &from [[buffer(7)]], uint t [[thread_position_in_threadgroup]], uint g [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        device float *s0 = x + long(from + int(g)) * long(3 * n);
+        device const float *y0 = y + long(from + int(g)) * long(n);
+        device float *o = out + long(g) * long(n);
+        bool put = r[0] != 0.0f;
+        float sum = 0.0f;
+        for (int i = int(t); i < n; i += 256) \{
+            float a = s0[i];
+            float b = s0[n + i];
+            float c = s0[2 * n + i];
+            if (put) \{
+                float v = y0[i];
+                float p = a * r[4] + b * r[5] + c * r[6] + r[1] * v;
+                float q = a * r[7] + b * r[8] + c * r[9] + r[2] * v;
+                float u = a * r[10] + b * r[11] + c * r[12] + r[3] * v;
+                a = p;
+                b = q;
+                c = u;
+                s0[i] = a;
+                s0[n + i] = b;
+                s0[2 * n + i] = c;
+            }
+            float h = a * r[13] + b * r[14] + c * r[15];
+            o[i] = h;
+            sum += h * h;
+        }
+        sh[sg] = simd_sum(sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float inv = rsqrt(a / float(n) + as_type<float>(epsb));
+        for (int i = int(t); i < n; i += 256) o[i] = o[i] * inv * w[i];
+    }
+
+    // Channel c of the convolution of dc taps over the first n of a token's rs numbers; hist the dc - 1 rows before these.
+    kernel void nm_conv(device const float *raw [[buffer(0)]], device float *hist [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *cv [[buffer(3)]], constant int &n [[buffer(4)]], constant int &nt [[buffer(5)]], constant int &rs [[buffer(6)]],
+        constant int &dc [[buffer(7)]], uint c [[thread_position_in_grid]]) \{
+        if (int(c) >= n) return;
+        float v[16];
+        for (int k = 0; k < dc - 1; k++) v[k] = hist[long(k) * long(n) + long(c)];
+        for (int t = 0; t < nt; t++) \{
+            v[dc - 1] = raw[long(t) * long(rs) + long(c)];
+            float s = 0.0f;
+            for (int k = 0; k < dc; k++) s += v[k] * w[int(c) * dc + k];
+            cv[long(t) * long(n) + long(c)] = s / (1.0f + exp(-s));
+            for (int k = 0; k < dc - 1; k++) v[k] = v[k + 1];
+        }
+        for (int k = 0; k < dc - 1; k++) hist[long(k) * long(n) + long(c)] = v[k];
+    }
+
+    // Four rows of the heads' states (hv rows of hk a head) over a pass: a decay, NM_R updates by a key, a value and a rate each,
+    // then the read by the query. A SIMD group, NM_P numbers of a row a lane. bo: where a token's rates start, then its decays.
+    kernel void nm_net(device const float *cv [[buffer(0)]], device const float *raw [[buffer(1)]], device const float *dt [[buffer(2)]],
+        device const float *A [[buffer(3)]], device float *S [[buffer(4)]], device float *o [[buffer(5)]], constant int &nh [[buffer(6)]],
+        constant int &hk [[buffer(7)]], constant int &hv [[buffer(8)]], constant int &nt [[buffer(9)]], constant int &conv [[buffer(10)]],
+        constant int &rs [[buffer(11)]], constant int &bo [[buffer(12)]], constant int &lowb [[buffer(13)]], constant int &byhead [[buffer(14)]],
+        uint gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{
+        int row = int(gid) * 4;
+        if (row >= nh * hv) return;
+        float low = as_type<float>(lowb);
+        float s[4 * NM_P];
+        device float *S0 = S + long(row) * long(hk) + long(lane);
+        for (int i = 0; i < 4; i++)
+            for (int p = 0; p < NM_P; p++) s[i * NM_P + p] = S0[i * hk + 32 * p];
+        for (int t = 0; t < nt; t++) \{
+            device const float *c0 = cv + long(t) * long(conv);
+            device const float *b0 = raw + long(t) * long(rs) + long(bo);
+            float y[4];
+            for (int i0 = 0; i0 < 4; i0++) y[i0] = 0.0f;
+            // The rows may be of more than one head where a head has few.
+            for (int i = 0; i < 4; i++) \{
+                int h = (row + i) / hv;
+                int j = (row + i) % hv;
+                float av = b0[NM_R * nh + h] + dt[h];
+                float g = (av > 20.0f ? av : log(1.0f + exp(av))) * A[h];
+                if (low < 0.0f) g = clamp(g, low, 0.0f);
+                g = exp(g);
+                for (int r = 0; r < NM_R; r++) \{
+                    int at = byhead != 0 ? h * NM_R + r : r * nh + h;
+                    device const float *k = c0 + (nh + at) * hk + int(lane);
+                    float beta = 1.0f / (1.0f + exp(-b0[at]));
+                    float v = c0[nh * hk * (1 + NM_R) + at * hv + j];
+                    float kk = 0.0f;
+                    float sk = 0.0f;
+                    for (int p = 0; p < NM_P; p++) \{
+                        float kv = k[32 * p];
+                        kk += kv * kv;
+                        if (r == 0) s[i * NM_P + p] *= g;
+                        sk += s[i * NM_P + p] * kv;
+                    }
+                    float ki = rsqrt(simd_sum(kk) + 1e-6f);
+                    float d = (v - simd_sum(sk) * ki) * beta * ki;
+                    for (int p = 0; p < NM_P; p++) s[i * NM_P + p] += k[32 * p] * d;
+                }
+                device const float *q = c0 + h * hk + int(lane);
+                float qq = 0.0f;
+                float sq = 0.0f;
+                for (int p = 0; p < NM_P; p++) \{ qq += q[32 * p] * q[32 * p]; sq += s[i * NM_P + p] * q[32 * p]; }
+                y[i] = simd_sum(sq) * rsqrt(simd_sum(qq) + 1e-6f) * rsqrt(float(hk));
+            }
+            if (lane == 0)
+                for (int i = 0; i < 4; i++) o[long(t) * long(nh * hv) + long(row + i)] = y[i];
+        }
+        for (int i = 0; i < 4; i++)
+            for (int p = 0; p < NM_P; p++) S0[i * hk + 32 * p] = s[i * NM_P + p];
+    }
+
+    // out = the RMS norm of each head's outputs times SiLU of the gate (zs numbers a token, from zo on), by w. A threadgroup of 256 a
+    // head and token.
+    kernel void nm_norm(device const float *o [[buffer(0)]], device const float *z [[buffer(1)]], device const float *w [[buffer(2)]],
+        device float *out [[buffer(3)]], constant int &hv [[buffer(4)]], constant int &epsb [[buffer(5)]], constant int &nh [[buffer(6)]],
+        constant int &zs [[buffer(7)]], constant int &zo [[buffer(8)]], uint t [[thread_position_in_threadgroup]],
+        uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) \{
+        threadgroup float sh[8];
+        int h = int(g) % nh;
+        device const float *x = o + long(g) * long(hv);
+        device const float *zp = z + long(int(g) / nh) * long(zs) + long(zo + h * hv);
+        float s = 0.0f;
+        for (int i = int(t); i < hv; i += 256) \{
+            float v = x[i] * (zp[i] / (1.0f + exp(-zp[i])));
+            s += v * v;
+        }
+        sh[sg] = simd_sum(s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += sh[k];
+        float inv = rsqrt(a / float(hv) + as_type<float>(epsb));
+        for (int i = int(t); i < hv; i += 256) out[long(g) * long(hv) + long(i)] = x[i] * (zp[i] / (1.0f + exp(-zp[i]))) * inv * w[h * hv + i];
+    }
+"""

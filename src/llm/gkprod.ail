@@ -39,6 +39,15 @@ struct KProd
 fn KProd.how(self, apart bool) KHow
     KHow(apart: apart, nv: self.nv)
 
+## This with the kernels for the matrices that `kmat` has made since in the file's blocks although their formats can be packed (a few
+## rows, a stack with one that cannot). One vector's kernels: a pass takes its tokens one after the other.
+fn KProd.with_rest(self, dev gpu.Device) KProd ! Fail
+    v := self.nv else return self
+    mut out := self
+    out.kq = self.kq.with_formats(dev, v.rest.fmts) else err
+        return kp_fail(err)
+    out
+
 fn kp_fail(err gpu.GpuError) Fail
     Fail(msg: "{err}")
 
@@ -63,7 +72,7 @@ fn kprod_open(
     for qm in mats
         if packed != none and nv_mat_why(d, qm) == ""
             continue
-        f := std_fmt(qm.fmt)
+        f := kp_fmt(qm.fmt)
         if f == 0
             return Fail(msg: "a matrix in {fmt_name(qm.fmt)}, which has no product there")
         if kquant.row_bytes(f, qm.cols) == 0
@@ -135,6 +144,56 @@ fn kp_kind(g quant.GemmX, f int, kind str) quant.GemmX
     o.fmt = f
     o
 
+## The format `fmt`'s matrices have on the device (`std_fmt`): ternary ones are Q4_0 there, value for value.
+fn kp_fmt(fmt int) int
+    if fmt == FMT_TQ2_0 then std_fmt(FMT_Q4_0) else std_fmt(fmt)
+
+## The ternary matrix `q` of `d` into `w` from byte `at` on as Q4_0 (`tq_as_q4_0`'s values).
+fn tq_put(w gpu.Buffer, at int, d bytes, q QLin)
+    step := 64
+    parts := [
+        tq_rows_q4_0(d, q.woff, q.cols / 256, r * step, q.rows.min((r + 1) * step)) par
+        for r in 0..(q.rows + step - 1) / step
+    ]
+    mut to := at
+    for p in parts
+        b := bytes.from_list(p)
+        w.put_range(to, b, 0, b.len())
+        to += b.len()
+
+## Rows `r0` to `r1 - 1`, each of `nb` super-blocks, of the TQ2_0 matrix at `off` as Q4_0: weight `32 g + k` of a super-block is the
+## 2-bit code `g % 4` of byte `g / 4 * 32 + k`, and a code's nibble is 7 more.
+fn tq_rows_q4_0(d bytes, off int, nb int, r0 int, r1 int) List[u8]
+    mut out := List[u8]()
+    out.reserve(144 * nb * (r1 - r0))
+    for blk in r0 * nb..r1 * nb
+        b := off + 66 * blk
+        for g in 0..8
+            at := b + g / 4 * 32
+            sh := g % 4 * 2
+            out.push(d.u8(b + 64).to_u8())
+            out.push(d.u8(b + 65).to_u8())
+            for k in 0..16
+                lo := ((d.u8(at + k) >> sh) & 3) + 7
+                hi := ((d.u8(at + k + 16) >> sh) & 3) + 7
+                out.push((lo | (hi << 4)).to_u8())
+    out
+
+@test fn ternary_rows_keep_their_values()
+    mut b := List[u8]()
+    for i in 0..132
+        x := i * 53 + i * i
+        b.push(((x % 3) | ((x / 3 % 3) << 2) | ((x / 9 % 3) << 4) | ((x / 27 % 3) << 6)).to_u8())
+    for blk in 0..2
+        b[66 * blk + 64] = 0.to_u8()
+        b[66 * blk + 65] = (60 - blk).to_u8()
+    d := bytes.from_list(b)
+    assert_eq(tq_rows_q4_0(d, 0, 1, 0, 2), tq_as_q4_0(
+        d,
+        TensorInfo(dtype: "TQ2_0", shape: [2, 256], off: 0, nbytes: 132),
+        FMT_TQ2_0,
+    ))
+
 ## The matrices `qs` stacked, neighbours of one format in one buffer. A lone matrix is the file's own pages where the device
 ## can map them; a stacked one is a copy, whose pages of the file then leave memory;
 ## with `apart` none are stacked. On CUDA and Vulkan they are packed where `how.nv` runs them.
@@ -145,19 +204,33 @@ fn kmat(dev gpu.Device, m Model, qs List[QLin], how KHow) KMat ! Fail
             for q in qs
                 n += q.rows
             return KMat(parts: [], rows: n, cols: qs[0].cols, nv: a)
+        for q in qs
+            if not nv.rest.fmts.contains(kp_fmt(q.fmt))
+                nv.rest.fmts.push(kp_fmt(q.fmt))
     apart := how.apart
     mut parts := List[KPart]()
     mut rows := 0
     mut i := 0
     while i < qs.len()
-        f := std_fmt(qs[i].fmt)
+        f := kp_fmt(qs[i].fmt)
         rb := kquant.row_bytes(f, qs[i].cols)
         mut j := i
         mut n := 0
-        while j < qs.len() and std_fmt(qs[j].fmt) == f and (j == i or not apart)
+        while j < qs.len()
+            and kp_fmt(qs[j].fmt) == f
+            and qs[j].fmt == qs[i].fmt
+            and (j == i or not apart)
             n += qs[j].rows
             j += 1
-        if j == i + 1
+        if qs[i].fmt == FMT_TQ2_0
+            w := dev.buffer(n * rb) else err
+                return kp_fail(err)
+            mut at := 0
+            for q in qs[i..j]
+                tq_put(w, at, m.d, q)
+                at += q.rows * rb
+            parts.push(KPart(w: w, fmt: f, rows: n))
+        elif j == i + 1
             w := dev.map_range(m.d, qs[i].woff, n * rb) else err
                 return kp_fail(err)
             parts.push(KPart(w: w, fmt: f, rows: n))
