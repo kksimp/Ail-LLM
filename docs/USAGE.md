@@ -2639,7 +2639,7 @@ MoE, GroveMoE, Maion-Coder, Step 3.5, Nemotron-H with experts). Qwen 4 runs ther
 streams, the attention over the blocks that each token picks, and the n-gram layer; the usual IQ4_XS files have no product on a Mac's GPU yet and
 stay on the CPU. Inkling 2 runs there as well (`src/llm/ghyb_ink.ail`), looped or not: its attention over depth, its convolutions of keys, values and
 outputs, its bias by distance and the messages between the passes of a loop. What a layer has follows from the file. The recurrent states are in single precision and read and
-written once a pass, the keys and values in half; the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
+written once a pass, the keys and values in half (in single in Inkling 2's looped form, whose passes add half's errors up); the cache grows as with `--gpu-token q35`, and `--prefix-file` and kept starts
 work the same way. Its numbers are not the CPU's bits; its greedy tokens were the CPU's on the checked prompts (see
 [ARCHITECTURES.md](ARCHITECTURES.md#on-the-gpu-the-recurrent-layers)). K2-Horizon's files with routed values, RWKV 6 in a Qwen 2 model (`rwkv6qwen2`), PLaMo 2's mixer, latent attention in layers that share a cache or do not rotate, and
 biased matrices beside recurrent layers stay on the CPU, which says why. It needs SIMD groups of 32 lanes and heads
